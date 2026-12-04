@@ -1,7 +1,7 @@
 //! Prints a kernel body as text, in C or WGSL.
 
 use crate::form::{Load, U8_FORM};
-use crate::ir::{Expr, Intrinsic, Param, Stmt, Ty, element};
+use crate::ir::{Expr, Intrinsic, Param, Stmt, Ty, assigned, element};
 use std::collections::HashMap;
 
 /// Every name in scope and what it is.
@@ -356,7 +356,8 @@ impl<'a> Printer<'a> {
         for (at, s) in list.iter().enumerate() {
             match s {
                 Stmt::Let { name, init }
-                    if self.wide(init).is_some() && assigns(name, &list[at + 1..]) =>
+                    if self.wide(init).is_some()
+                        && assigned(&list[at + 1..]).contains(name.as_str()) =>
                 {
                     let zero = Expr::Call(Intrinsic::Zero4, Vec::new());
                     self.stmt(&Stmt::Let {
@@ -785,26 +786,6 @@ impl<'a> Printer<'a> {
             }
         }
     }
-}
-
-/// Whether a line in `rest` assigns `name` or a part.
-fn assigns(name: &str, rest: &[Stmt]) -> bool {
-    let named = |e: &Expr| matches!(e, Expr::Var(n) if n == name);
-    for s in rest {
-        let hit = match s {
-            Stmt::Assign { target, .. } => match target {
-                Expr::Field(base, _) => named(base),
-                other => named(other),
-            },
-            Stmt::For { body, .. } | Stmt::TileEach { body, .. } => assigns(name, body),
-            Stmt::If { then, els, .. } => assigns(name, then) || assigns(name, els),
-            _ => false,
-        };
-        if hit {
-            return true;
-        }
-    }
-    false
 }
 
 /// Whether `s` uses the matrix unit.

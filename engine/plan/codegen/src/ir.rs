@@ -201,6 +201,34 @@ pub(crate) fn element(form: &dyn Load) -> Ty {
     }
 }
 
+/// Names `stmts` assigns: `v` for `v.x = ..` too.
+pub(crate) fn assigned(stmts: &[Stmt]) -> std::collections::HashSet<&str> {
+    fn add<'a>(stmts: &'a [Stmt], names: &mut std::collections::HashSet<&'a str>) {
+        for s in stmts {
+            match s {
+                Stmt::Assign { target, .. } => {
+                    let mut base = target;
+                    while let Expr::Field(inner, _) = base {
+                        base = inner;
+                    }
+                    if let Expr::Var(name) = base {
+                        names.insert(name.as_str());
+                    }
+                }
+                Stmt::For { body, .. } | Stmt::TileEach { body, .. } => add(body, names),
+                Stmt::If { then, els, .. } => {
+                    add(then, names);
+                    add(els, names);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut names = std::collections::HashSet::new();
+    add(stmts, &mut names);
+    names
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Stmt {
     Let {
