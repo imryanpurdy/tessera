@@ -27,6 +27,24 @@ static inline uint ia_kept_row(
     return (phys << page_shift) | (pos & page_mask);
 }
 
+// Valid prefix length in sorted picked key ids.
+static inline uint ia_pick_stop(global const uint *row_ids, uint picks, uint keys) {
+    if (row_ids[picks - 1u] < keys) {
+        return picks;
+    }
+    uint lo = 0u;
+    uint hi = picks;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1u;
+        if (row_ids[mid] < keys) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
 static inline float ia_load_kv1(global const uchar *base, ulong off, uint fmt) {
     if (fmt == IA_F32) {
         return ((global const float *)base)[off];
@@ -56,6 +74,12 @@ static inline float4 ia_load_kv4(global const uchar *base, ulong off, uint fmt) 
     return (float4)(e4m3_f32(v.x), e4m3_f32(v.y), e4m3_f32(v.z), e4m3_f32(v.w));
 }
 
+#if defined(IA_DECODE)
+#define IA_PICK_ARGS , global const uint *ids, uint picks
+#else
+#define IA_PICK_ARGS
+#endif
+
 #define IA_ATTN_SIG \
 __attribute__((intel_reqd_sub_group_size(16))) \
 kernel void INTEL_ATTN_ENTRY( \
@@ -76,7 +100,7 @@ kernel void INTEL_ATTN_ENTRY( \
     uint kept_param, \
     uint page_shift, \
     uint page_mask, \
-    uint seqs)
+    uint seqs IA_PICK_ARGS)
 
 #if defined(IA_REDUCE)
 
@@ -175,9 +199,13 @@ IA_ATTN_SIG {
     uint gqa = heads / kv_heads;
     uint slot = slots[row];
     uint lim = min(positions[row] + 1u, keys);
-    uint chunk = (lim + splits - 1u) / splits;
+    uint n = lim;
+    if (picks > 0u) {
+        n = ia_pick_stop(ids + (ulong)row * picks, picks, keys);
+    }
+    uint chunk = (n + splits - 1u) / splits;
     uint k_start = sp * chunk;
-    uint k_end = min(k_start + chunk, lim);
+    uint k_end = min(k_start + chunk, n);
     float qscale = scale * IA_LOG2E;
     local float sm_o[IA_SGS * IA_D];
     local float sm_m[IA_SGS];
@@ -196,7 +224,11 @@ IA_ATTN_SIG {
         float m_i = -INFINITY;
         float l_i = 0.0f;
         for (uint kp = k_start + sg; kp < k_end; kp += IA_SGS) {
-            uint prow = ia_kept_row(slot, kp, kept_mode, kept_param, page_shift, page_mask, page_table);
+            uint t = (picks > 0u) ? ids[(ulong)row * picks + kp] : kp;
+            if (t >= lim) {
+                continue;
+            }
+            uint prow = ia_kept_row(slot, t, kept_mode, kept_param, page_shift, page_mask, page_table);
             ulong kv_off = ((ulong)prow * kv_heads + kvh) * IA_D;
             float qk = 0.0f;
             #pragma unroll

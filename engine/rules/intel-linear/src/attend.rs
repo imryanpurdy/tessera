@@ -22,6 +22,8 @@ tessera_lower::knob_table! {
     kernel "intel_attn";
     splits, knob 1..=64, unset;
     split_goal, knob 1..=256, dynamic;
+    split_goal_long = 128, knob 1..=256;
+    long_ctx_keys = 4096, knob 512..=1048576;
     split_min_keys = 256, knob 64..=4096;
     prefill_min_rows = 16, knob 1..=64;
 }
@@ -147,7 +149,8 @@ fn choose_splits(tune: Tune<'_>, base_groups: usize, max_keys: usize) -> usize {
     if max_keys < tune.split_min_keys() {
         return 1;
     }
-    let want = tune.split_goal(|| if max_keys >= 4096 { 128 } else { 64 });
+    let long = max_keys >= tune.long_ctx_keys();
+    let want = tune.split_goal(|| if long { tune.split_goal_long() } else { 64 });
     want.div_ceil(base_groups.max(1)).clamp(1, cap)
 }
 
@@ -173,6 +176,7 @@ struct AttnSpec {
     fmt: KvFmt,
     prefill: bool,
     splits: usize,
+    picks: usize,
 }
 
 /// Intel Xe2 FlashAttention-2 prefill and split-KV decode kernel.
@@ -249,7 +253,7 @@ fn attn_load(k: &IntelAttn, _: usize) -> Option<Load> {
 fn attn_launches(k: &IntelAttn, step: &Step) -> Vec<Launch> {
     let s = &k.0;
     let kept = &s.kept;
-    let mut args = Vec::with_capacity(18);
+    let mut args = Vec::with_capacity(20);
     for i in 0..5 {
         args.push(step.read(i));
     }
@@ -263,6 +267,15 @@ fn attn_launches(k: &IntelAttn, step: &Step) -> Vec<Launch> {
         s.heads, s.kv_heads, s.splits, kept.mode, kept.param, kept.shift, kept.mask, s.seqs,
     ] {
         args.push(Arg::count(v));
+    }
+    if !s.prefill {
+        let ids = if s.picks > 0 {
+            step.read(5)
+        } else {
+            step.read(3)
+        };
+        args.push(ids);
+        args.push(Arg::count(s.picks));
     }
     let groups = match s.prefill {
         true => s.rows.div_ceil(BQ) * s.heads,
@@ -334,19 +347,16 @@ fn reduce_launches(r: &IntelAttnReduce, step: &Step) -> Vec<Launch> {
 
 fn propose_intel_attn(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let node = tree.node(at);
-    let Term::Op(Op::Attend(a)) = &node.term else {
-        return None;
+    let a = match &node.term {
+        Term::Op(Op::Attend(a)) => a,
+        _ => return None,
     };
-    if !a.ragged || a.picked || a.sinks || a.mask != Mask::Causal || node.form.name() != "f32" {
+    if !a.ragged || a.sinks || a.rel_bias || a.mask != Mask::Causal || node.form.name() != "f32" {
         return None;
     }
-    let (q, k, v, slots, positions) = (
-        node.args[0],
-        node.args[1],
-        node.args[2],
-        node.args[3],
-        node.args[4],
-    );
+    let [q, k, v, slots, positions, ..] = node.args[..] else {
+        return None;
+    };
     let kv_form = tree.node(k).form;
     if tree.node(q).form.name() != "f32" || tree.node(v).form.name() != kv_form.name() {
         return None;
@@ -365,12 +375,28 @@ fn propose_intel_attn(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let kept = KeptInfo::resolve(tree, k, v, most)?;
+    let (picks, ids) = if a.picked {
+        let ids = *node.args.get(a.ids_arg()?)?;
+        let id_node = tree.node(ids);
+        if id_node.form.name() != "u32" {
+            return None;
+        }
+        let &[id_rows, picks] = &id_node.shape[..] else {
+            return None;
+        };
+        if id_rows != rows || picks == 0 {
+            return None;
+        }
+        (picks, ids)
+    } else {
+        (0, slots)
+    };
     let target = Target {
         rows: rows as u64,
         chip: &tree.chip,
     };
     let tune = Tune::at(&tree.knobs, target);
-    let prefill = rows >= tune.prefill_min_rows();
+    let prefill = picks == 0 && rows >= tune.prefill_min_rows();
     let keys = tree.node(k).extents[1];
     let splits = if prefill {
         1
@@ -390,14 +416,21 @@ fn propose_intel_attn(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         fmt,
         prefill,
         splits,
+        picks,
     };
     let out_len = rows * heads * width;
+    let mut reads = vec![
+        Read::Node(q),
+        Read::Node(k),
+        Read::Node(v),
+        Read::Node(slots),
+        Read::Node(positions),
+    ];
+    if picks > 0 {
+        reads.push(Read::Node(ids));
+    }
     if splits == 1 {
-        return Some(vec![Draft::new(
-            IntelAttn(spec),
-            [q, k, v, slots, positions],
-            out_len,
-        )]);
+        return Some(vec![Draft::new(IntelAttn(spec), reads, out_len)]);
     }
     let part_len = rows * heads * splits * (width + 2);
     let reduce = IntelAttnReduce {
@@ -407,17 +440,7 @@ fn propose_intel_attn(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         width,
     };
     Some(vec![
-        Draft::new(
-            IntelAttn(spec),
-            [
-                Read::Node(q),
-                Read::Node(k),
-                Read::Node(v),
-                Read::Node(slots),
-                Read::Node(positions),
-            ],
-            part_len,
-        ),
+        Draft::new(IntelAttn(spec), reads, part_len),
         Draft::new(reduce, [Read::Draft(0)], out_len),
     ])
 }
