@@ -8,8 +8,9 @@ use std::net::TcpListener;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tessera_bundle::{OverlayConfig, Overrides};
 use tessera_engine::hf::LAYERS;
 use tessera_engine::note;
@@ -18,6 +19,31 @@ use tessera_engine::turns::{Rules, Turns};
 use tessera_engine::wasm::Module;
 use tessera_engine::{Memory, Recipe};
 use tessera_tasks::api::{Info, SamplingDefaults};
+
+/// How often a waiting thread checks for news.
+const TICK: Duration = Duration::from_millis(20);
+
+/// Set by the first SIGTERM or SIGINT.
+pub(crate) static STOP: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn on_stop(_: libc::c_int) {
+    STOP.store(true, Ordering::Release);
+}
+
+/// Catches one SIGTERM and one SIGINT. A second one kills.
+#[cfg(unix)]
+pub(crate) fn catch_stop() {
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = on_stop as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    action.sa_flags = libc::SA_RESETHAND | libc::SA_RESTART;
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) };
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn catch_stop() {}
 
 /// The flags for `Options::flag` and `Options::switch`.
 pub fn flags() -> String {
@@ -371,7 +397,7 @@ pub fn open(options: Options) -> Result<Slot, String> {
     let (models, failed) = spawn_all(options);
     let slot = models.named[0].1.clone();
     loop {
-        match failed.recv_timeout(Duration::from_millis(20)) {
+        match failed.recv_timeout(TICK) {
             Ok(e) => return Err(e),
             Err(RecvTimeoutError::Timeout) if slot.get().is_none() => {}
             Err(_) => break,
@@ -507,7 +533,7 @@ fn spawn_all(mut options: Options) -> (Models, Receiver<String>) {
     )
 }
 
-/// Loads the models, then answers requests until killed.
+/// Loads the models, then answers requests until SIGTERM or SIGINT.
 pub fn run(mut options: Options) -> Result<(), String> {
     let (host, port) = (options.host.clone(), options.port);
     let port_file = options.port_file.take();
@@ -520,10 +546,13 @@ pub fn run(mut options: Options) -> Result<(), String> {
     if !options.also.is_empty() && !alone {
         return Err("--also cannot combine with ranks".into());
     }
+    let settings = tessera_frontend_settings::read();
     if options.ranks.follows() {
         let turns = Turns::new(options.seating());
-        return load(options, Slot::default(), &turns);
+        let followed = load(options, Slot::default(), &turns);
+        return followed.and(tessera_engine::close_gpu(&settings));
     }
+    catch_stop();
     let open = Arc::new(Open::default());
     options.progress = options.progress.also(open.clone());
     for more in &mut options.also {
@@ -532,7 +561,9 @@ pub fn run(mut options: Options) -> Result<(), String> {
     let key = options.api_key.take();
     let progress = options.progress.clone();
     let max_connections = options.max_connections;
+    let drain = limits.drain.clone();
     let (models, failed) = spawn_all(options);
+    let slots: Vec<Slot> = models.named.iter().map(|(_, s)| s.clone()).collect();
     let listener = TcpListener::bind((host.as_str(), port)).map_err(|e| e.to_string())?;
     let bound = listener.local_addr().map_err(|e| e.to_string())?;
     tessera_tasks::api::watch::bound(bound, max_connections);
@@ -553,8 +584,24 @@ pub fn run(mut options: Options) -> Result<(), String> {
             })
         })
         .map_err(|e| format!("spawn serve-http: {e}"))?;
-    if let Ok(e) = failed.recv() {
-        return Err(e);
+    while !serving.is_finished() {
+        if STOP.load(Ordering::Acquire) {
+            if drain.close() {
+                eprintln!("stop: refusing new requests, waiting for open ones and loads");
+            }
+            if drain.idle() && slots.iter().all(|s| s.get().is_some()) {
+                eprintln!("stop: closing the GPU queues");
+                let started = Instant::now();
+                let closed = tessera_engine::close_gpu(&settings);
+                eprintln!("stop: closed in {:.3} s", started.elapsed().as_secs_f64());
+                return closed;
+            }
+        }
+        match failed.recv_timeout(TICK) {
+            Ok(e) => return Err(e),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => std::thread::sleep(TICK),
+        }
     }
     serving
         .join()

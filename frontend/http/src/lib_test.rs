@@ -1,7 +1,9 @@
-use crate::{Body, Capped, Gate, Limits, Request, Response, run};
+use crate::{Body, Capped, Drain, Gate, Limits, Request, Response, run};
 use serde_json::json;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::mpsc;
 use tessera_testkit::{TCP_TIMEOUT, tcp_bind, tcp_connect};
 
@@ -166,4 +168,73 @@ fn large_body_reads() {
     stream.read_to_string(&mut out).unwrap();
     assert!(out.contains(r#"{"len":524288}"#), "{out}");
     assert!(out.contains(r#"{"len":2}"#), "{out}");
+}
+
+#[test]
+fn closed_drain_refuses() {
+    let listener = tcp_bind().unwrap();
+    let address = listener.local_addr().unwrap();
+    let drain = Arc::new(Drain::default());
+    let limits = Limits {
+        drain: drain.clone(),
+        head_timeout: TCP_TIMEOUT,
+        ..Limits::default()
+    };
+    std::thread::spawn(move || run(listener, limits, stub));
+    let ask = || {
+        let mut stream = tcp_connect(address).unwrap();
+        let request = b"GET /health HTTP/1.1\r\nConnection: close\r\n\r\n";
+        stream.write_all(request).unwrap();
+        let mut out = String::new();
+        stream.read_to_string(&mut out).unwrap();
+        out
+    };
+    assert!(ask().starts_with("HTTP/1.1 200"));
+    assert!(drain.idle());
+    assert!(drain.close());
+    assert!(!drain.close());
+    assert!(ask().starts_with("HTTP/1.1 503"));
+    assert!(drain.idle());
+}
+
+#[test]
+fn busy_request_drains() {
+    let listener = tcp_bind().unwrap();
+    let address = listener.local_addr().unwrap();
+    let drain = Arc::new(Drain::default());
+    let limits = Limits {
+        drain: drain.clone(),
+        head_timeout: TCP_TIMEOUT,
+        ..Limits::default()
+    };
+    let (started_tx, started_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let gate = Arc::new(Mutex::new(release_rx));
+    let started_tx = Arc::new(Mutex::new(started_tx));
+    let route = move |r: &Request| {
+        if r.path == "/slow" {
+            let _ = started_tx.lock().unwrap().send(());
+            let _ = gate.lock().unwrap().recv_timeout(TCP_TIMEOUT);
+            return Response::json(200, &json!({"done": true}));
+        }
+        stub(r)
+    };
+    std::thread::spawn(move || run(listener, limits, route));
+    let client = std::thread::spawn(move || {
+        let mut stream = tcp_connect(address).unwrap();
+        stream
+            .write_all(b"GET /slow HTTP/1.1\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut out = String::new();
+        stream.read_to_string(&mut out).unwrap();
+        out
+    });
+    let _ = started_rx.recv_timeout(TCP_TIMEOUT);
+    assert!(!drain.idle(), "the in-flight request should count as busy");
+    assert!(drain.close());
+    assert!(!drain.idle(), "closing must not drop the in-flight count");
+    let _ = release_tx.send(());
+    let out = client.join().unwrap();
+    assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+    assert!(drain.idle());
 }

@@ -3210,6 +3210,7 @@ dependencies = [
 name = "tessera-serve"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "scattered-collect",
  "serde",
  "serde_json",

@@ -286,3 +286,11 @@ fn sampling_defaults_flag() {
     assert_eq!(o.reads, Some(tessera_engine::Reads::Cached));
     assert!(o.flag("--reads", "bogus".into()).is_none());
 }
+
+#[cfg(unix)]
+#[test]
+fn sigterm_stops() {
+    crate::start::catch_stop();
+    unsafe { libc::raise(libc::SIGTERM) };
+    assert!(crate::start::STOP.load(std::sync::atomic::Ordering::Acquire));
+}

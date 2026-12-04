@@ -6,7 +6,7 @@ mod lib_test;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -100,9 +100,46 @@ impl Gate for Capped {
     }
 }
 
+/// Refuses requests once closed, and counts the ones being answered.
+#[derive(Default)]
+pub struct Drain {
+    closed: AtomicBool,
+    busy: AtomicUsize,
+}
+
+impl Drain {
+    /// Refuses new requests from now on. True the first time.
+    pub fn close(&self) -> bool {
+        !self.closed.swap(true, Ordering::SeqCst)
+    }
+
+    /// Whether no request is being answered.
+    pub fn idle(&self) -> bool {
+        self.busy.load(Ordering::SeqCst) == 0
+    }
+
+    /// Counts one request until the guard drops. `None` once closed.
+    fn enter(self: &Arc<Self>) -> Option<Busy> {
+        self.busy.fetch_add(1, Ordering::SeqCst);
+        let busy = Busy(self.clone());
+        (!self.closed.load(Ordering::SeqCst)).then_some(busy)
+    }
+}
+
+/// One request being answered.
+struct Busy(Arc<Drain>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.busy.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub struct Limits {
     /// Chooses the connections to serve.
     pub gate: Arc<dyn Gate>,
+    /// Stops requests for a shutdown.
+    pub drain: Arc<Drain>,
     pub max_body: usize,
     pub max_head: usize,
     /// Time to read one request head, or to wait idle.
@@ -119,6 +156,7 @@ impl Default for Limits {
     fn default() -> Limits {
         Limits {
             gate: Arc::new(Capped::new(64)),
+            drain: Arc::default(),
             max_body: 32 << 20,
             max_head: 64 << 10,
             head_timeout: Duration::from_secs(60),
@@ -247,6 +285,18 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
             }
             continue;
         }
+        let Some(_busy) = limits.drain.enter() else {
+            SERVER.add(1);
+            let _ = head(
+                &mut stream,
+                503,
+                "text/plain",
+                Some(0),
+                true,
+                limits.cors.as_deref(),
+            );
+            return;
+        };
         let response = route(&request);
         REQUESTS.add(1);
         match response.status {

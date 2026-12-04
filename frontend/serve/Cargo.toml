@@ -35,6 +35,9 @@ tessera-http = { workspace = true }
 scattered-collect = "0.22"
 tessera-tasks = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tessera-models = { workspace = true }
 tessera-testkit = { workspace = true }
