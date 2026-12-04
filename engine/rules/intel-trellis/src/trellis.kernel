@@ -1,0 +1,164 @@
+// Portable EXLR8 trellis decode helpers for Intel Xe2.
+
+#ifndef INTEL_TRELLIS_COMMON
+#define INTEL_TRELLIS_COMMON
+
+#define TRELLIS_HEAD 16u
+#define TRELLIS_TABLE 24u
+#define TRELLIS_INPUT_SIDE 2u
+#define TRELLIS_SIDE_MASK 0xFFFFu
+#define TRELLIS_PAGED 0x80000000u
+#define TRELLIS_INV_SQRT128 0.08838834764831844f
+#define TRELLIS_MUL1_SCALE (1774.0f / 262144.0f)
+#define TRELLIS_MUL1_OFFSET (-1329.0f / 128.0f)
+
+#define TRELLIS_MCG 0xCBAC1FEDu
+#define TRELLIS_MUL1 0x83DCD12Du
+#define TRELLIS_PMCG2 0xBCA14C51u
+#define TRELLIS_PMUL1X1 0x13755EC1u
+#define TRELLIS_PMUL1X2 0xF8D9B559u
+
+#define BOOK_MCG 0u
+#define BOOK_MUL1 1u
+#define BOOK_PMCGX 2u
+#define BOOK_PMUL1X 3u
+
+// fp16 bits to f32.
+static inline float tf16(uint h) {
+    return (float)as_half((ushort)(h & 0xFFFFu));
+}
+
+// bf16 bits to f32.
+static inline float tbf(uint h) {
+    return as_float((h & 0xFFFFu) << 16u);
+}
+
+// f32 to bf16 bits, round to nearest even.
+static inline uint tbfbits(float v) {
+    uint b = as_uint(v);
+    return (b + 0x7fffu + ((b >> 16u) & 1u)) >> 16u;
+}
+
+// Rounds to `e` exponent and `m` mantissa bits.
+static inline float tround(float x, uint e, uint m, float top) {
+    float mag = fabs(x);
+    uint bias = 1u << (e - 1u);
+    uint shift = 23u - m;
+    uint bits = as_uint(mag);
+    float step = as_float((125u + bias + m) << 23u);
+    float least = as_float((129u - bias) << 23u);
+    uint add = ((1u << (shift - 1u)) - 1u) + ((bits >> shift) & 1u);
+    float r = as_float((bits + add) & ~((1u << shift) - 1u));
+    float small = (mag * step + 8388608.0f) - 8388608.0f;
+    float out = mag < least ? small / step : fmin(r, top);
+    return x < 0.0f ? -out : out;
+}
+
+// f16 then e4m3 narrowing of a decoded weight.
+static inline float tnarrow(float v) {
+    return tround(tround(v, 5u, 10u, 65504.0f), 4u, 3u, 448.0f);
+}
+
+// Stream position of tile element `(r, c)`.
+static inline uint tslot(uint r, uint c) {
+    return 8u * (4u * (c & 7u) + ((r & 7u) >> 1u)) + 4u * (c >> 3u) + 2u * (r >> 3u) + (r & 1u);
+}
+
+// First bit of code `j`'s state, wrapping in the ring.
+static inline uint tstart(uint j, uint k2, uint book) {
+    uint ring = 128u * k2;
+    uint base = (book >= BOOK_PMCGX) ? k2 * ((j >> 1u) + 1u) + ring - 20u
+                                     : (k2 >> 1u) * (j + 1u) + ring - 16u;
+    return base >= ring ? base - ring : base;
+}
+
+// Tile of element `(row, col)` within one matrix.
+static inline ulong tlocal(uint ti, uint to, uint in_dim, uint out_dim, uint side) {
+    return (side == TRELLIS_INPUT_SIDE)
+               ? (ulong)(ti >> 3u) * (out_dim >> 1u) + (ulong)(to >> 3u) * 64u +
+                     (ulong)((ti & 7u) << 3u) + (to & 7u)
+               : (ulong)(to >> 3u) * (in_dim >> 1u) + (ulong)ti * 8u + (to & 7u);
+}
+
+// Byte offset of matrix `b`'s tiles.
+static inline ulong twbase(global const uchar *w, uint b, uint in_dim, uint out_dim, uint k2) {
+    uint side = *(global const uint *)(w + 8u);
+    if ((side & TRELLIS_PAGED) != 0u) {
+        return *(global const ulong *)(w + TRELLIS_TABLE + (ulong)b * 8u);
+    }
+    return TRELLIS_HEAD + (ulong)b * (in_dim >> 4u) * (out_dim >> 4u) * (16u * k2);
+}
+
+// Weight of a decoded state in `book`.
+static inline float tweight(uint st, uint odd, uint book) {
+    if (book == BOOK_PMUL1X) {
+        uint a = st * TRELLIS_PMUL1X1;
+        uint b = st * TRELLIS_PMUL1X2;
+        uint s = odd ? (((a >> 16u) & 255u) + (a >> 24u) + (b & 255u) + ((b >> 8u) & 255u))
+                     : ((a & 255u) + ((a >> 8u) & 255u) + ((b >> 16u) & 255u) + (b >> 24u));
+        return (float)((int)s - 510) * TRELLIS_MUL1_SCALE;
+    }
+    if (book == BOOK_PMCGX) {
+        uint a = ((st * TRELLIS_MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u;
+        uint b = ((st * TRELLIS_PMCG2) & 0x8FFF8FFFu) ^ 0x3B603B60u;
+        float raw = odd ? (tf16(a >> 16u) + tf16(b)) : (tf16(a) + tf16(b >> 16u));
+        return tnarrow(raw);
+    }
+    if (book == BOOK_MUL1) {
+        uint z = st * TRELLIS_MUL1;
+        uint sum = (z & 255u) + ((z >> 8u) & 255u) + ((z >> 16u) & 255u) + (z >> 24u);
+        return tnarrow((float)(1024u + sum) * TRELLIS_MUL1_SCALE + TRELLIS_MUL1_OFFSET);
+    }
+    uint a = ((st * TRELLIS_MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u;
+    return tnarrow(tf16(a) + tf16(a >> 16u));
+}
+
+// 128-point Walsh-Hadamard over one value per work-item.
+static inline float twht(float v, local float *sm, uint lid) {
+    for (uint mask = 1u; mask < 16u; mask <<= 1u) {
+        float o = sub_group_shuffle_xor(v, mask);
+        v = (lid & mask) ? o - v : v + o;
+    }
+    for (uint mask = 16u; mask < 128u; mask <<= 1u) {
+        sm[lid] = v;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float o = sm[lid ^ mask];
+        v = (lid & mask) ? o - v : v + o;
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    return v * TRELLIS_INV_SQRT128;
+}
+
+// Loads element `i`, as f32 or bf16.
+static inline float tloadf(global const float *p, ulong i, bool bf) {
+    return bf ? tbf(((global const ushort *)p)[i]) : p[i];
+}
+
+// Stores element `i`, as f32 or bf16.
+static inline void tstoref(global float *p, ulong i, float v, bool bf) {
+    if (bf) {
+        ((global ushort *)p)[i] = (ushort)tbfbits(v);
+    } else {
+        p[i] = v;
+    }
+}
+
+// One 16-row tile dot for a fixed column.
+
+// Partial unroll plus inline tstart keeps it spill free
+#define TRELLIS_TILE(WB, TI, SA, ACC, TO, IN, OUT, SIDE, K2, BOOK, STSH, WC, C)            \
+    do {                                                                                        \
+        global const uint *tw_ =                                                                \
+            (global const uint *)((WB) + tlocal((TI), (TO), (IN), (OUT), (SIDE)) * (16u * (K2))); \
+        _Pragma("unroll(4)")                                                                       \
+        for (uint r_ = 0u; r_ < 16u; r_++) {                                                    \
+            uint s_ = tstart(tslot(r_, (C)), (K2), (BOOK));                                                             \
+            uint q_ = s_ >> 5u, h_ = s_ & 31u;                                                  \
+            uint a_ = tw_[q_], b_ = tw_[q_ + 1u == (WC) ? 0u : q_ + 1u];                        \
+            uint win_ = h_ == 0u ? a_ : (a_ << h_) | (b_ >> (32u - h_));                        \
+            float v_ = tweight(win_ >> (STSH), r_ & 1u, (BOOK));                                \
+            (ACC) = fma(v_, (SA)[(r_) + (((TI) & 7u) << 4u)], (ACC));                           \
+        }                                                                                       \
+    } while (0)
+
+#endif

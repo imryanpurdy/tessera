@@ -1,0 +1,102 @@
+// Intel Xe2 EXLR8 dense decode kernel.
+
+#ifndef INTEL_TRELLIS_DECODE
+#define INTEL_TRELLIS_DECODE
+
+#define TRELLIS_FLAG_XBF16 1u
+#define TRELLIS_FLAG_YBF16 2u
+#define TRELLIS_FLAG_TURNED 4u
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void INTEL_TRELLIS_ENTRY(
+    global const float *x,
+    global const uchar *w,
+    global const float *suh,
+    global const float *svh,
+    global float *out,
+    uint m,
+    uint n,
+    uint k,
+    uint flags)
+{
+    uint col = get_global_id(0);
+    if (col >= n) {
+        return;
+    }
+    uint lid = get_local_id(0);
+    uint k2 = TRELLIS_K2, book = TRELLIS_BOOK;
+    uint wc = 4u * k2, st_sh = (book >= BOOK_PMCGX) ? 12u : 16u;
+    uint c = col & 15u, to = col >> 4u;
+    uint side = (*(global const uint *)(w + 8u) & TRELLIS_SIDE_MASK);
+    bool turned = (flags & TRELLIS_FLAG_TURNED) != 0u;
+    bool x_bf = (flags & TRELLIS_FLAG_XBF16) != 0u;
+    bool y_bf = (flags & TRELLIS_FLAG_YBF16) != 0u;
+    ulong wbase = twbase(w, 0u, k, n, k2);
+    uint starts[16];
+    #pragma unroll
+    for (uint r = 0u; r < 16u; r++) {
+        starts[r] = tstart(tslot(r, c), k2, book);
+    }
+    float acc[TRELLIS_ROWS];
+    #pragma unroll
+    for (uint r = 0u; r < TRELLIS_ROWS; r++) {
+        acc[r] = 0.0f;
+    }
+    local float sa[TRELLIS_ROWS][128];
+    local float sm[128];
+    uint blocks = k >> 7u;
+    for (uint b = 0u; b < blocks; b++) {
+        uint cb = b << 7u;
+        #pragma unroll
+        for (uint r = 0u; r < TRELLIS_ROWS; r++) {
+            if (r < m) {
+                float v = tloadf(x, (ulong)r * k + cb + lid, x_bf);
+                if (turned) {
+                    v *= suh[cb + lid];
+                }
+                sa[r][lid] = v;
+            } else {
+                sa[r][lid] = 0.0f;
+            }
+        }
+        if (turned) {
+            #pragma unroll
+            for (uint r = 0u; r < TRELLIS_ROWS; r++) {
+                sa[r][lid] = twht(sa[r][lid], sm, lid);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint t = 0u; t < 8u; t++) {
+            uint ti = (b << 3u) + t;
+            global const uint *tw =
+                (global const uint *)(w + wbase + tlocal(ti, to, k, n, side) * (16u * k2));
+            // Partial unroll keeps the tile dot spill free.
+            #pragma unroll(4)
+            for (uint r = 0u; r < 16u; r++) {
+                uint s = starts[r], q = s >> 5u, sh = s & 31u;
+                uint w0 = tw[q], w1 = tw[q + 1u == wc ? 0u : q + 1u];
+                uint win = sh == 0u ? w0 : (w0 << sh) | (w1 >> (32u - sh));
+                float v = tweight(win >> st_sh, r & 1u, book);
+                #pragma unroll
+                for (uint mm = 0u; mm < TRELLIS_ROWS; mm++) {
+                    acc[mm] = fma(v, sa[mm][(t << 4u) + r], acc[mm]);
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (turned) {
+        #pragma unroll
+        for (uint r = 0u; r < TRELLIS_ROWS; r++) {
+            acc[r] = twht(acc[r], sm, lid) * svh[col];
+        }
+    }
+    #pragma unroll
+    for (uint r = 0u; r < TRELLIS_ROWS; r++) {
+        if (r < m) {
+            tstoref(out, (ulong)r * n + col, acc[r], y_bf);
+        }
+    }
+}
+
+#endif
