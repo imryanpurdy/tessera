@@ -2630,6 +2630,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-intel-trellis"
+version = "0.1.0"
+
+[[package]]
 name = "tessera-interp"
 version = "0.1.0"
 dependencies = [
@@ -3057,6 +3061,7 @@ dependencies = [
  "tessera-gpukit",
  "tessera-graph",
  "tessera-intel-linear",
+ "tessera-intel-trellis",
  "tessera-interp",
  "tessera-kernels",
  "tessera-linear",
