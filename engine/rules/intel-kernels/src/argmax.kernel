@@ -1,0 +1,94 @@
+// Intel Xe2 OpenCL C argmax texts.
+
+#ifndef ARGMAX_THREADS
+#define ARGMAX_THREADS 256u
+#endif
+
+#define ARG_WARPS (ARGMAX_THREADS / 32u)
+
+static inline float arg_load(global const uchar *x, ulong at, uint bf16) {
+    if (bf16 != 0u) {
+        return peak_from_bf16(((global const ushort *)x)[at]);
+    }
+    return ((global const float *)x)[at];
+}
+
+static inline void arg_scan(
+    global const uchar *x, ulong off, uint from, uint to, uint stride,
+    uint bf16, float *best, uint *arg) {
+    uint tid = get_local_id(0);
+    for (uint i = from + tid; i < to; i += stride) {
+        peak_keep(arg_load(x, off + i, bf16), i, best, arg);
+    }
+}
+
+__attribute__((reqd_work_group_size(ARGMAX_THREADS, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void intel_argmax_row(
+    global const uchar *x, global uint *out, uint rows, uint width, uint first,
+    uint whole, uint is_bf16) {
+    local float sm_v[ARG_WARPS];
+    local uint sm_i[ARG_WARPS];
+    uint row = get_group_id(0);
+    if (row >= rows) {
+        return;
+    }
+    float best = PEAK_NEG_INF;
+    uint arg = width;
+    arg_scan(x, (ulong)row * width, 0u, width, ARGMAX_THREADS, is_bf16, &best, &arg);
+    peak_group_best(&best, &arg, sm_v, sm_i, ARG_WARPS);
+    if (get_local_id(0) == 0u) {
+        out[row] = (arg < width) ? first + arg : whole;
+    }
+}
+
+__attribute__((reqd_work_group_size(ARGMAX_THREADS, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void intel_argmax_part(
+    global const uchar *x, global uint *peaks, uint rows, uint width, uint parts,
+    uint is_bf16) {
+    local float sm_v[ARG_WARPS];
+    local uint sm_i[ARG_WARPS];
+    uint part = get_group_id(0);
+    uint row = get_group_id(1);
+    if (part >= parts || row >= rows) {
+        return;
+    }
+    uint span = (width + parts - 1u) / parts;
+    uint from = part * span;
+    uint to = min(from + span, width);
+    float best = PEAK_NEG_INF;
+    uint arg = width;
+    arg_scan(x, (ulong)row * width, from, to, ARGMAX_THREADS, is_bf16, &best, &arg);
+    peak_group_best(&best, &arg, sm_v, sm_i, ARG_WARPS);
+    if (get_local_id(0) == 0u) {
+        peaks[(ulong)row * parts + part] = arg;
+    }
+}
+
+__attribute__((reqd_work_group_size(ARGMAX_THREADS, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void intel_argmax_fin(
+    global const uchar *x, global const uint *peaks, global uint *out, uint rows,
+    uint width, uint parts, uint first, uint whole, uint is_bf16) {
+    local float sm_v[ARG_WARPS];
+    local uint sm_i[ARG_WARPS];
+    uint row = get_group_id(0);
+    if (row >= rows) {
+        return;
+    }
+    ulong off = (ulong)row * width;
+    global const uint *row_p = peaks + (ulong)row * parts;
+    float best = PEAK_NEG_INF;
+    uint arg = width;
+    for (uint p = get_local_id(0); p < parts; p += ARGMAX_THREADS) {
+        uint i = row_p[p];
+        if (i < width) {
+            peak_keep(arg_load(x, off + i, is_bf16), i, &best, &arg);
+        }
+    }
+    peak_group_best(&best, &arg, sm_v, sm_i, ARG_WARPS);
+    if (get_local_id(0) == 0u) {
+        out[row] = (arg < width) ? first + arg : whole;
+    }
+}

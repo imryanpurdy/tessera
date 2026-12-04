@@ -1,0 +1,142 @@
+// Intel Xe2 OpenCL C fused BF16 lm_head texts.
+
+#ifndef LM_WARPS
+#define LM_WARPS 4u
+#endif
+#ifndef LM_COLS
+#define LM_COLS 64u
+#endif
+#ifndef LM_ROWS
+#define LM_ROWS 8u
+#endif
+#ifndef LM_FIN_WARPS
+#define LM_FIN_WARPS 8u
+#endif
+
+#define LM_THREADS (LM_WARPS * 32u)
+#define LM_FIN_THREADS (LM_FIN_WARPS * 32u)
+
+static inline float lm_dot8(global const uchar *x_row, uint k_off, uint4 wv, uint x_bf16) {
+    uint ws[4] = {wv.x, wv.y, wv.z, wv.w};
+    float sum = 0.0f;
+    if (x_bf16 != 0u) {
+        global const uint4 *xp = (global const uint4 *)(x_row + (ulong)k_off * 2u);
+        uint4 xv = *xp;
+        uint xs[4] = {xv.x, xv.y, xv.z, xv.w};
+        #pragma unroll
+        for (uint q = 0u; q < 4u; q++) {
+            sum += as_float(xs[q] << 16u) * as_float(ws[q] << 16u);
+            sum += as_float(xs[q] & 0xffff0000u) * as_float(ws[q] & 0xffff0000u);
+        }
+    } else {
+        global const float4 *xp = (global const float4 *)(x_row + (ulong)k_off * 4u);
+        float4 a = xp[0];
+        float4 b = xp[1];
+        float xf[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+        #pragma unroll
+        for (uint q = 0u; q < 4u; q++) {
+            sum += xf[2u * q] * as_float(ws[q] << 16u);
+            sum += xf[2u * q + 1u] * as_float(ws[q] & 0xffff0000u);
+        }
+    }
+    return sum;
+}
+
+__attribute__((reqd_work_group_size(LM_THREADS, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void intel_lmhead_part(
+    global const uchar *x, global const ushort *w, global uint *pairs, uint rows,
+    uint width, uint k, uint parts, uint x_bf16, float cap) {
+    local float sm_v[LM_ROWS * LM_WARPS];
+    local uint sm_i[LM_ROWS * LM_WARPS];
+    uint part = get_group_id(0);
+    uint warp = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    uint tid = get_local_id(0);
+    ulong x_stride = (ulong)k * (x_bf16 != 0u ? 2u : 4u);
+    float inv_cap = (cap > 0.0f) ? (1.0f / cap) : 0.0f;
+    float best_v[LM_ROWS];
+    uint best_i[LM_ROWS];
+    #pragma unroll
+    for (uint m = 0u; m < LM_ROWS; m++) {
+        best_v[m] = PEAK_NEG_INF;
+        best_i[m] = width;
+    }
+    for (uint c = warp; c < LM_COLS; c += LM_WARPS) {
+        uint col = part * LM_COLS + c;
+        if (col >= width) {
+            break;
+        }
+        global const uint4 *w_row = (global const uint4 *)(w + (ulong)col * k);
+        float acc[LM_ROWS];
+        #pragma unroll
+        for (uint m = 0u; m < LM_ROWS; m++) {
+            acc[m] = 0.0f;
+        }
+        for (uint j = lane; j < (k >> 3u); j += 32u) {
+            uint4 wv = w_row[j];
+            #pragma unroll
+            for (uint m = 0u; m < LM_ROWS; m++) {
+                if (m < rows) {
+                    acc[m] += lm_dot8(x + (ulong)m * x_stride, j << 3u, wv, x_bf16);
+                }
+            }
+        }
+        #pragma unroll
+        for (uint m = 0u; m < LM_ROWS; m++) {
+            if (m >= rows) {
+                continue;
+            }
+            float sum = peak_sub_sum(acc[m]);
+            if (cap > 0.0f) {
+                sum = cap * tanh(sum * inv_cap);
+            }
+            peak_keep(sum, col, &best_v[m], &best_i[m]);
+        }
+    }
+    if (lane == 0u) {
+        #pragma unroll
+        for (uint m = 0u; m < LM_ROWS; m++) {
+            sm_v[m * LM_WARPS + warp] = best_v[m];
+            sm_i[m * LM_WARPS + warp] = best_i[m];
+        }
+    }
+    work_group_barrier(CLK_LOCAL_MEM_FENCE);
+    if (warp == 0u && lane < rows) {
+        float bv = PEAK_NEG_INF;
+        uint bi = width;
+        #pragma unroll
+        for (uint i = 0u; i < LM_WARPS; i++) {
+            peak_keep(sm_v[lane * LM_WARPS + i], sm_i[lane * LM_WARPS + i], &bv, &bi);
+        }
+        ulong dst = ((ulong)lane * parts + part) * 2u;
+        pairs[dst] = as_uint(bv);
+        pairs[dst + 1u] = bi;
+    }
+}
+
+__attribute__((reqd_work_group_size(LM_FIN_THREADS, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void intel_lmhead_fin(
+    global const uint *pairs, global uint *out, uint rows, uint width, uint parts,
+    uint first, uint whole) {
+    local float sm_v[LM_FIN_WARPS];
+    local uint sm_i[LM_FIN_WARPS];
+    uint row = get_group_id(0);
+    if (row >= rows) {
+        return;
+    }
+    global const uint *row_p = pairs + (ulong)row * parts * 2u;
+    float best = PEAK_NEG_INF;
+    uint arg = width;
+    for (uint p = get_local_id(0); p < parts; p += LM_FIN_THREADS) {
+        uint i = row_p[2u * p + 1u];
+        if (i < width) {
+            peak_keep(as_float(row_p[2u * p]), i, &best, &arg);
+        }
+    }
+    peak_group_best(&best, &arg, sm_v, sm_i, LM_FIN_WARPS);
+    if (get_local_id(0) == 0u) {
+        out[row] = (arg < width) ? first + arg : whole;
+    }
+}

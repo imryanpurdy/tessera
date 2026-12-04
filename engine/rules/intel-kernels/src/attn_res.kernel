@@ -1,0 +1,192 @@
+// Intel Xe2 OpenCL C fused depth attention residual texts.
+
+#ifndef AR_WARPS
+#define AR_WARPS 9u
+#endif
+
+#define AR_THREADS (AR_WARPS * 32u)
+
+static inline float4 attn_q4(global const uchar *query, uint q_bf16, ulong at) {
+    if (q_bf16 != 0u) {
+        global const uint2 *qp = (global const uint2 *)(query + at * 2u);
+        uint2 p = *qp;
+        return (float4)(
+            peak_from_bf16((ushort)p.x),
+            peak_from_bf16((ushort)(p.x >> 16u)),
+            peak_from_bf16((ushort)p.y),
+            peak_from_bf16((ushort)(p.y >> 16u)));
+    }
+    return vload4(0, (global const float *)(query + at * 4u));
+}
+
+static inline void attn_run(
+    global const float *joined, global const float *partial,
+    global const uchar *query, global float *out, uint rows, uint prev, uint width,
+    float eps, float scale, uint flags, uint queries, local float *red,
+    local float *rms_red, local float *s_wt) {
+    uint row = get_group_id(0);
+    if (row >= rows) {
+        return;
+    }
+    uint tid = get_local_id(0);
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    uint rms_last = flags & 1u;
+    uint q_bf16 = flags & 2u;
+    ulong p_base = (ulong)row * width;
+    ulong j_row = (ulong)row * prev * width;
+    ulong o_base = (ulong)row * queries * width;
+    float inv_rms = 1.0f;
+    if (rms_last != 0u) {
+        float sq = 0.0f;
+        for (uint c = tid * 4u; c < width; c += AR_THREADS * 4u) {
+            float4 v = vload4(0, partial + p_base + c);
+            sq += dot(v, v);
+        }
+        sq = peak_sub_sum(sq);
+        if (lane == 0u) {
+            rms_red[sg] = sq;
+        }
+        work_group_barrier(CLK_LOCAL_MEM_FENCE);
+        if (tid == 0u) {
+            float total = 0.0f;
+            for (uint w = 0u; w < AR_WARPS; w++) {
+                total += rms_red[w];
+            }
+            rms_red[0] = total;
+        }
+        work_group_barrier(CLK_LOCAL_MEM_FENCE);
+        inv_rms = rsqrt(rms_red[0] / (float)width + eps);
+    }
+    for (uint d = 0u; d < prev; d++) {
+        ulong j_off = j_row + (ulong)d * width;
+        float acc[3];
+        #pragma unroll
+        for (uint q = 0u; q < 3u; q++) {
+            acc[q] = 0.0f;
+        }
+        for (uint c = tid * 4u; c < width; c += AR_THREADS * 4u) {
+            float4 jv = vload4(0, joined + j_off + c);
+            #pragma unroll
+            for (uint q = 0u; q < 3u; q++) {
+                if (q < queries) {
+                    acc[q] += dot(jv, attn_q4(query, q_bf16, (ulong)q * width + c));
+                }
+            }
+        }
+        #pragma unroll
+        for (uint q = 0u; q < 3u; q++) {
+            if (q < queries) {
+                float s = peak_sub_sum(acc[q]);
+                if (lane == 0u) {
+                    red[(sg * 32u + d) * queries + q] = s;
+                }
+            }
+        }
+    }
+    {
+        float acc[3];
+        #pragma unroll
+        for (uint q = 0u; q < 3u; q++) {
+            acc[q] = 0.0f;
+        }
+        for (uint c = tid * 4u; c < width; c += AR_THREADS * 4u) {
+            float4 pv = vload4(0, partial + p_base + c);
+            if (rms_last != 0u) {
+                pv *= inv_rms;
+            }
+            #pragma unroll
+            for (uint q = 0u; q < 3u; q++) {
+                if (q < queries) {
+                    acc[q] += dot(pv, attn_q4(query, q_bf16, (ulong)q * width + c));
+                }
+            }
+        }
+        #pragma unroll
+        for (uint q = 0u; q < 3u; q++) {
+            if (q < queries) {
+                float s = peak_sub_sum(acc[q]);
+                if (lane == 0u) {
+                    red[(sg * 32u + prev) * queries + q] = s;
+                }
+            }
+        }
+    }
+    work_group_barrier(CLK_LOCAL_MEM_FENCE);
+    if (tid < queries) {
+        float mx = 0.0f;
+        for (uint d = 0u; d <= prev; d++) {
+            float total = 0.0f;
+            for (uint w = 0u; w < AR_WARPS; w++) {
+                total += red[(w * 32u + d) * queries + tid];
+            }
+            float s = total * scale;
+            s_wt[tid * 32u + d] = s;
+            if (d == 0u || s > mx) {
+                mx = s;
+            }
+        }
+        float total = 0.0f;
+        for (uint d = 0u; d <= prev; d++) {
+            float e = exp(s_wt[tid * 32u + d] - mx);
+            s_wt[tid * 32u + d] = e;
+            total += e;
+        }
+        float inv = 1.0f / total;
+        for (uint d = 0u; d <= prev; d++) {
+            s_wt[tid * 32u + d] *= inv;
+        }
+    }
+    work_group_barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint c = tid * 4u; c < width; c += AR_THREADS * 4u) {
+        float4 pv = vload4(0, partial + p_base + c);
+        float4 acc[3];
+        #pragma unroll
+        for (uint q = 0u; q < 3u; q++) {
+            if (q < queries) {
+                acc[q] = pv * (s_wt[q * 32u + prev] * inv_rms);
+            }
+        }
+        for (uint d = 0u; d < prev; d++) {
+            float4 jv = vload4(0, joined + j_row + (ulong)d * width + c);
+            #pragma unroll
+            for (uint q = 0u; q < 3u; q++) {
+                if (q < queries) {
+                    acc[q] = acc[q] + jv * s_wt[q * 32u + d];
+                }
+            }
+        }
+        #pragma unroll
+        for (uint q = 0u; q < 3u; q++) {
+            if (q < queries) {
+                vstore4(acc[q], 0, out + o_base + (ulong)q * width + c);
+            }
+        }
+    }
+}
+
+__attribute__((reqd_work_group_size(AR_THREADS, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void intel_attn_res_n1(
+    global const float *joined, global const float *partial,
+    global const uchar *query, global float *out, uint rows, uint prev, uint width,
+    float eps, float scale, uint flags) {
+    local float red[AR_WARPS * 32u];
+    local float rms_red[AR_WARPS];
+    local float s_wt[32];
+    attn_run(joined, partial, query, out, rows, prev, width, eps, scale, flags, 1u,
+             red, rms_red, s_wt);
+}
+
+__attribute__((reqd_work_group_size(AR_THREADS, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void intel_attn_res_n3(
+    global const float *joined, global const float *partial,
+    global const uchar *query, global float *out, uint rows, uint prev, uint width,
+    float eps, float scale, uint flags) {
+    local float red[AR_WARPS * 32u * 3u];
+    local float rms_red[AR_WARPS];
+    local float s_wt[3u * 32u];
+    attn_run(joined, partial, query, out, rows, prev, width, eps, scale, flags, 3u,
+             red, rms_red, s_wt);
+}

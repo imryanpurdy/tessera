@@ -1,0 +1,191 @@
+// Intel Xe2 OpenCL C fused dual-RMS and gate texts.
+
+#ifndef GATE_WARPS
+#define GATE_WARPS 8u
+#endif
+#ifndef GATE_VEC_REG
+#define GATE_VEC_REG 4u
+#endif
+
+#define GATE_THREADS (GATE_WARPS * 32u)
+
+static inline float gate_weight_at(global const uchar *w, uint idx, uint w_bf16) {
+    if (w_bf16 != 0u) {
+        return peak_from_bf16(((global const ushort *)w)[idx]);
+    }
+    return ((global const float *)w)[idx];
+}
+
+static inline float4 gate_weight4(global const uchar *w, uint i4, uint w_bf16) {
+    if (w_bf16 != 0u) {
+        global const uint2 *wp = (global const uint2 *)w;
+        uint2 p = wp[i4];
+        return (float4)(
+            peak_from_bf16((ushort)p.x),
+            peak_from_bf16((ushort)(p.x >> 16u)),
+            peak_from_bf16((ushort)p.y),
+            peak_from_bf16((ushort)(p.y >> 16u)));
+    }
+    return vload4(0, (global const float *)w + (ulong)i4 * 4u);
+}
+
+static inline float gate_eval(
+    global const float *h, global const float *a, global const float *b,
+    global const float *fg, global const float *mg, ulong h_base, ulong m_base,
+    ulong row_base, uint idx, float scale_a, uint mode) {
+    float hv = h[h_base + idx];
+    if (mode == 0u) {
+        return hv + scale_a * a[row_base + idx] + b[row_base + idx];
+    }
+    float mv = a[m_base + idx];
+    float fv = fg[row_base + idx];
+    float gv = mg[row_base + idx];
+    if (mode == 2u) {
+        fv = tanh(fv);
+        gv = tanh(gv);
+    }
+    return hv + scale_a * (hv * fv) + mv * gv;
+}
+
+static inline float4 gate_eval4(
+    global const float *h, global const float *a, global const float *b,
+    global const float *fg, global const float *mg, ulong h_base, ulong m_base,
+    ulong row_base, uint i4, float scale_a, uint mode) {
+    float4 hv = vload4(0, h + h_base + (ulong)i4 * 4u);
+    if (mode == 0u) {
+        float4 av = vload4(0, a + row_base + (ulong)i4 * 4u);
+        float4 bv = vload4(0, b + row_base + (ulong)i4 * 4u);
+        return hv + scale_a * av + bv;
+    }
+    float4 mv = vload4(0, a + m_base + (ulong)i4 * 4u);
+    float4 fv = vload4(0, fg + row_base + (ulong)i4 * 4u);
+    float4 gv = vload4(0, mg + row_base + (ulong)i4 * 4u);
+    if (mode == 2u) {
+        fv = (float4)(tanh(fv.x), tanh(fv.y), tanh(fv.z), tanh(fv.w));
+        gv = (float4)(tanh(gv.x), tanh(gv.y), tanh(gv.z), tanh(gv.w));
+    }
+    return hv + scale_a * (hv * fv) + mv * gv;
+}
+
+__attribute__((reqd_work_group_size(GATE_THREADS, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void intel_rms_concat_k(
+    global const float *a, global const float *b, global float *out, float eps_a,
+    float eps_b, uint rows, uint w_a, uint w_b, uint stride_a, uint off_a,
+    uint stride_b, uint off_b) {
+    local float sm[GATE_WARPS];
+    uint block = get_group_id(0);
+    uint row = block >> 1u;
+    uint side = block & 1u;
+    if (row >= rows) {
+        return;
+    }
+    uint tid = get_local_id(0);
+    global const float *src = (side == 0u) ? a : b;
+    uint w = (side == 0u) ? w_a : w_b;
+    float eps = (side == 0u) ? eps_a : eps_b;
+    ulong src_base = (side == 0u) ? ((ulong)row * stride_a + off_a) : ((ulong)row * stride_b + off_b);
+    ulong out_base = (ulong)row * (w_a + w_b) + ((side == 0u) ? 0ul : (ulong)w_a);
+    float sum = 0.0f;
+    uint vec4 = (((w | (uint)src_base | (uint)out_base) & 3u) == 0u) ? 1u : 0u;
+    if (vec4 != 0u && w <= GATE_THREADS * GATE_VEC_REG * 4u) {
+        uint w4 = w >> 2u;
+        float4 reg[GATE_VEC_REG];
+        #pragma unroll
+        for (uint j = 0u; j < GATE_VEC_REG; j++) {
+            uint i4 = j * GATE_THREADS + tid;
+            float4 v = (i4 < w4) ? vload4(0, src + src_base + (ulong)i4 * 4u) : (float4)(0.0f);
+            reg[j] = v;
+            sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+        float inv = rsqrt(peak_group_sum(sum, sm, GATE_WARPS) / (float)w + eps);
+        #pragma unroll
+        for (uint j = 0u; j < GATE_VEC_REG; j++) {
+            uint i4 = j * GATE_THREADS + tid;
+            if (i4 < w4) {
+                vstore4(reg[j] * inv, 0, out + out_base + (ulong)i4 * 4u);
+            }
+        }
+    } else {
+        for (uint i = tid; i < w; i += GATE_THREADS) {
+            float v = src[src_base + i];
+            sum += v * v;
+        }
+        float inv = rsqrt(peak_group_sum(sum, sm, GATE_WARPS) / (float)w + eps);
+        for (uint i = tid; i < w; i += GATE_THREADS) {
+            out[out_base + i] = src[src_base + i] * inv;
+        }
+    }
+}
+
+__attribute__((reqd_work_group_size(GATE_THREADS, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void intel_gate_norm_k(
+    global const float *h, global const float *a, global const float *b,
+    global const float *fg, global const float *mg, global const uchar *norm_w,
+    global float *out, float scale_a, float eps, uint rows, uint width,
+    uint stride_h, uint off_h, uint stride_m, uint off_m, uint mode, uint w_bf16) {
+    local float sm[GATE_WARPS];
+    uint row = get_group_id(0);
+    if (row >= rows) {
+        return;
+    }
+    uint tid = get_local_id(0);
+    ulong row_base = (ulong)row * width;
+    ulong h_base = (ulong)row * stride_h + off_h;
+    ulong m_base = (ulong)row * stride_m + off_m;
+    float sum = 0.0f;
+    uint vec4 = (((width | (uint)row_base | (uint)h_base | (uint)m_base) & 3u) == 0u) ? 1u : 0u;
+    if (vec4 != 0u && width <= GATE_THREADS * GATE_VEC_REG * 4u) {
+        uint w4 = width >> 2u;
+        float4 reg[GATE_VEC_REG];
+        #pragma unroll
+        for (uint j = 0u; j < GATE_VEC_REG; j++) {
+            uint i4 = j * GATE_THREADS + tid;
+            float4 v = (i4 < w4)
+                ? gate_eval4(h, a, b, fg, mg, h_base, m_base, row_base, i4, scale_a, mode)
+                : (float4)(0.0f);
+            reg[j] = v;
+            sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+        float inv = rsqrt(peak_group_sum(sum, sm, GATE_WARPS) / (float)width + eps);
+        #pragma unroll
+        for (uint j = 0u; j < GATE_VEC_REG; j++) {
+            uint i4 = j * GATE_THREADS + tid;
+            if (i4 < w4) {
+                float4 wv = gate_weight4(norm_w, i4, w_bf16);
+                vstore4(reg[j] * inv * wv, 0, out + row_base + (ulong)i4 * 4u);
+            }
+        }
+    } else {
+        for (uint i = tid; i < width; i += GATE_THREADS) {
+            float v = gate_eval(h, a, b, fg, mg, h_base, m_base, row_base, i, scale_a, mode);
+            sum += v * v;
+        }
+        float inv = rsqrt(peak_group_sum(sum, sm, GATE_WARPS) / (float)width + eps);
+        for (uint i = tid; i < width; i += GATE_THREADS) {
+            float v = gate_eval(h, a, b, fg, mg, h_base, m_base, row_base, i, scale_a, mode);
+            out[row_base + i] = v * inv * gate_weight_at(norm_w, i, w_bf16);
+        }
+    }
+}
+
+__attribute__((reqd_work_group_size(GATE_THREADS, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void intel_gate_blend_k(
+    global const float *h, global const float *a, global const float *b,
+    global const float *fg, global const float *mg, global float *out,
+    float scale_a, uint rows, uint width, uint stride_h, uint off_h,
+    uint stride_m, uint off_m, uint mode) {
+    ulong gid = (ulong)get_group_id(0) * GATE_THREADS + get_local_id(0);
+    ulong total = (ulong)rows * width;
+    if (gid >= total) {
+        return;
+    }
+    uint row = (uint)(gid / width);
+    uint idx = (uint)(gid % width);
+    ulong row_base = (ulong)row * width;
+    ulong h_base = (ulong)row * stride_h + off_h;
+    ulong m_base = (ulong)row * stride_m + off_m;
+    out[gid] = gate_eval(h, a, b, fg, mg, h_base, m_base, row_base, idx, scale_a, mode);
+}

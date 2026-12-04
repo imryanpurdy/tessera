@@ -1,0 +1,440 @@
+// Intel Xe2 OpenCL C fused router and top-k texts.
+
+#ifndef ROUTE_MAX_K
+#define ROUTE_MAX_K 32u
+#endif
+#ifndef ROUTE_PER_LANE
+#define ROUTE_PER_LANE 8u
+#endif
+#ifndef ROUTE_WIDE_WARPS
+#define ROUTE_WIDE_WARPS 8u
+#endif
+#ifndef ROUTE_WAVE512_WARPS
+#define ROUTE_WAVE512_WARPS 4u
+#endif
+
+#define ROUTE_PARAMS \
+    global const float *scores, global const uchar *bias, global float *out_gates, \
+    global uint *out_ids, float route_scale, uint rows, uint width, uint k, \
+    uint first, uint whole, uint has_bias, uint bias_bf16, uint mode_flags, \
+    uint write_ids
+
+static inline float route_score(global const float *scores, ulong at, uint bf16) {
+    if (bf16 != 0u) {
+        return peak_from_bf16(((global const ushort *)scores)[at]);
+    }
+    return scores[at];
+}
+
+static inline float route_value(
+    float sc, global const uchar *bias, uint idx, uint has_bias, uint bias_bf16,
+    uint add_bf16) {
+    if (has_bias == 0u) {
+        return sc;
+    }
+    float b = (bias_bf16 != 0u)
+        ? peak_from_bf16(((global const ushort *)bias)[idx])
+        : ((global const float *)bias)[idx];
+    float v = sc + b;
+    return (add_bf16 != 0u) ? peak_round_bf16(v) : v;
+}
+
+static inline uint route_better(float av, uint ai, float bv, uint bi) {
+    return (av > bv || (av == bv && ai < bi)) ? 1u : 0u;
+}
+
+static inline void route_store_norm(
+    global float *out_gates, ulong idx, float sc, float sum, float route_scale,
+    uint unit_bf16, uint out_bf16) {
+    float g = sc / sum;
+    if (unit_bf16 != 0u) {
+        g = peak_round_bf16(g);
+    }
+    float v = g * route_scale;
+    if (out_bf16 != 0u) {
+        ((global ushort *)out_gates)[idx] = peak_to_bf16(v);
+    } else {
+        out_gates[idx] = v;
+    }
+}
+
+static inline void route_poison(
+    global float *out_gates, global uint *out_ids, ulong out_base, uint lane,
+    uint k, uint whole, uint write_ids, uint out_bf16) {
+    if (lane < k) {
+        if (write_ids != 0u) {
+            out_ids[out_base + lane] = whole;
+        }
+        if (out_bf16 != 0u) {
+            ((global ushort *)out_gates)[out_base + lane] = peak_to_bf16(PEAK_NAN);
+        } else {
+            out_gates[out_base + lane] = PEAK_NAN;
+        }
+    }
+}
+
+static inline void route_store_gates(
+    global float *out_gates, ulong out_base, uint lane, uint k, float my_sc,
+    uint my_valid, float max_sc, float route_scale, uint mode, uint unit_bf16,
+    uint out_bf16) {
+    uint active = (lane < k && (my_valid != 0u || mode == 2u)) ? 1u : 0u;
+    float w = active ? ((mode >= 2u) ? exp(my_sc - max_sc) : my_sc) : 0.0f;
+    float sum = peak_sub_sum(w);
+    if (lane < k) {
+        route_store_norm(out_gates, out_base + lane, w, sum, route_scale, unit_bf16, out_bf16);
+    }
+}
+
+static inline ulong route_key(float v, uint idx) {
+    if (!(v > PEAK_NEG_INF)) {
+        return 0ul;
+    }
+    uint b = as_uint(v + 0.0f);
+    uint ord = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+    return ((ulong)ord << 32u) | (ulong)(0xffffffffu - idx);
+}
+
+static inline ulong peak_sub_max64(ulong key) {
+    for (uint m = get_sub_group_size() >> 1; m > 0u; m >>= 1u) {
+        uint lo = (uint)key;
+        uint hi = (uint)(key >> 32u);
+        uint olo = peak_xor_u32(lo, m);
+        uint ohi = peak_xor_u32(hi, m);
+        ulong other = ((ulong)ohi << 32u) | (ulong)olo;
+        if (other > key) {
+            key = other;
+        }
+    }
+    return key;
+}
+
+#define ROUTE_WAVE_BODY(SLOTS, ROWEXPR) \
+    uint scores_bf16 = (mode_flags >> 8u) & 1u; \
+    uint out_bf16 = (mode_flags >> 9u) & 1u; \
+    uint add_bf16 = (mode_flags >> 10u) & 1u; \
+    uint unit_bf16 = (mode_flags >> 11u) & 1u; \
+    uint mode = mode_flags & 0xffu; \
+    uint row = (ROWEXPR); \
+    if (row >= rows) { \
+        return; \
+    } \
+    uint lane = get_sub_group_local_id(); \
+    ulong base = (ulong)row * width; \
+    ulong out_base = (ulong)row * k; \
+    float reg_sc[SLOTS]; \
+    float reg_val[SLOTS]; \
+    uint lane_bad = 0u; \
+    _Pragma("unroll") \
+    for (uint j = 0u; j < (uint)(SLOTS); j++) { \
+        uint idx = j * 32u + lane; \
+        if (idx < width) { \
+            float sc = route_score(scores, base + idx, scores_bf16); \
+            if (!(sc < PEAK_POS_INF)) { \
+                lane_bad = 1u; \
+            } \
+            reg_sc[j] = sc; \
+            reg_val[j] = route_value(sc, bias, idx, has_bias, bias_bf16, add_bf16); \
+        } else { \
+            reg_sc[j] = 0.0f; \
+            reg_val[j] = PEAK_NEG_INF; \
+        } \
+    } \
+    if (mode == 3u && peak_sub_max(lane_bad) != 0u) { \
+        route_poison(out_gates, out_ids, out_base, lane, k, whole, write_ids, out_bf16); \
+        return; \
+    } \
+    float my_sc = 0.0f; \
+    float max_sc = PEAK_NEG_INF; \
+    uint my_valid = 0u; \
+    for (uint p = 0u; p < k; p++) { \
+        float bv = PEAK_NEG_INF; \
+        uint bi = 0xffffffffu; \
+        _Pragma("unroll") \
+        for (uint j = 0u; j < (uint)(SLOTS); j++) { \
+            uint idx = j * 32u + lane; \
+            float v = reg_val[j]; \
+            if (v > PEAK_NEG_INF && route_better(v, idx, bv, bi) != 0u) { \
+                bv = v; \
+                bi = idx; \
+            } \
+        } \
+        peak_sub_best(&bv, &bi); \
+        uint win_lane = bi & 31u; \
+        uint win_slot = bi >> 5u; \
+        float my_cand = 0.0f; \
+        if (bi < width && lane == win_lane) { \
+            _Pragma("unroll") \
+            for (uint j = 0u; j < (uint)(SLOTS); j++) { \
+                if (j == win_slot) { \
+                    my_cand = reg_sc[j]; \
+                    reg_val[j] = PEAK_NEG_INF; \
+                } \
+            } \
+        } \
+        float win_sc = intel_sub_group_shuffle(my_cand, win_lane); \
+        uint valid = (bi < width) ? 1u : 0u; \
+        float sc_p = valid ? win_sc : 0.0f; \
+        if ((valid != 0u || mode == 2u) && sc_p > max_sc) { \
+            max_sc = sc_p; \
+        } \
+        if (lane == p) { \
+            my_valid = valid; \
+            my_sc = sc_p; \
+        } \
+        if (lane == 0u && write_ids != 0u) { \
+            out_ids[out_base + p] = valid ? first + bi : whole; \
+        } \
+    } \
+    if (mode != 0u) { \
+        route_store_gates(out_gates, out_base, lane, k, my_sc, my_valid, max_sc, route_scale, mode, unit_bf16, out_bf16); \
+    }
+
+typedef struct {
+    uint scores_bf16;
+    uint out_bf16;
+    uint add_bf16;
+    uint unit_bf16;
+    uint mode;
+} route_mode_t;
+
+static inline route_mode_t route_decode(uint flags) {
+    route_mode_t m;
+    m.scores_bf16 = (flags >> 8u) & 1u;
+    m.out_bf16 = (flags >> 9u) & 1u;
+    m.add_bf16 = (flags >> 10u) & 1u;
+    m.unit_bf16 = (flags >> 11u) & 1u;
+    m.mode = flags & 0xffu;
+    return m;
+}
+
+static inline uint route_any_nan(local uint *sm_nan, uint warps) {
+    work_group_barrier(CLK_LOCAL_MEM_FENCE);
+    if (get_local_id(0) == 0u) {
+        uint any = 0u;
+        for (uint w = 0u; w < warps; w++) {
+            any |= sm_nan[w];
+        }
+        sm_nan[0] = any;
+    }
+    work_group_barrier(CLK_LOCAL_MEM_FENCE);
+    return sm_nan[0];
+}
+
+static inline void route_wide_run(
+    ROUTE_PARAMS, local float *sm_v, local float *sm_sc, local uint *sm_i,
+    local uint *sm_nan, local uint *sm_pick) {
+    route_mode_t md = route_decode(mode_flags);
+    uint row = get_group_id(0);
+    if (row >= rows) {
+        return;
+    }
+    uint tid = get_local_id(0);
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    uint stride = ROUTE_WIDE_WARPS * 32u;
+    ulong base = (ulong)row * width;
+    ulong out_base = (ulong)row * k;
+    uint lane_bad = 0u;
+    for (uint idx = tid; idx < width; idx += stride) {
+        float sc = route_score(scores, base + idx, md.scores_bf16);
+        if (!(sc < PEAK_POS_INF)) {
+            lane_bad = 1u;
+        }
+    }
+    if (lane == 0u) {
+        sm_nan[sg] = peak_sub_max(lane_bad);
+    }
+    uint any_nan = route_any_nan(sm_nan, ROUTE_WIDE_WARPS);
+    if (md.mode == 3u && any_nan != 0u) {
+        route_poison(out_gates, out_ids, out_base, lane, k, whole, write_ids, md.out_bf16);
+        return;
+    }
+    float my_sc = 0.0f;
+    float max_sc = PEAK_NEG_INF;
+    uint my_valid = 0u;
+    for (uint p = 0u; p < k; p++) {
+        float bv = PEAK_NEG_INF;
+        uint bi = 0xffffffffu;
+        for (uint idx = tid; idx < width; idx += stride) {
+            uint seen = 0u;
+            for (uint q = 0u; q < p; q++) {
+                if (sm_pick[q] == idx) {
+                    seen = 1u;
+                }
+            }
+            if (seen == 0u) {
+                float sc = route_score(scores, base + idx, md.scores_bf16);
+                float v = route_value(sc, bias, idx, has_bias, bias_bf16, md.add_bf16);
+                if (v > bv || (v == bv && idx < bi)) {
+                    bv = v;
+                    bi = idx;
+                }
+            }
+        }
+        peak_group_best(&bv, &bi, sm_v, sm_i, ROUTE_WIDE_WARPS);
+        if (tid == 0u) {
+            sm_pick[p] = bi;
+            sm_sc[p] = (bi < width) ? route_score(scores, base + bi, md.scores_bf16) : 0.0f;
+        }
+        work_group_barrier(CLK_LOCAL_MEM_FENCE);
+        uint valid = (bi < width) ? 1u : 0u;
+        float sc_p = valid ? sm_sc[p] : 0.0f;
+        if ((valid != 0u || md.mode == 2u) && sc_p > max_sc) {
+            max_sc = sc_p;
+        }
+        if (lane == p) {
+            my_valid = valid;
+            my_sc = sc_p;
+        }
+    }
+    if (write_ids != 0u && lane < k) {
+        uint pi = sm_pick[lane];
+        out_ids[out_base + lane] = (pi < width) ? first + pi : whole;
+    }
+    if (md.mode != 0u) {
+        route_store_gates(out_gates, out_base, lane, k, my_sc, my_valid, max_sc,
+            route_scale, md.mode, md.unit_bf16, md.out_bf16);
+    }
+}
+
+static inline void route_block_run(
+    ROUTE_PARAMS, uint row, local ulong *sm_k, local uint *sm_pick, local uint *sm_nan) {
+    route_mode_t md = route_decode(mode_flags);
+    uint tid = get_local_id(0);
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    ulong base = (ulong)row * width;
+    ulong out_base = (ulong)row * k;
+    uint lane_bad = 0u;
+    ulong key[4];
+    uint idxs[4];
+    #pragma unroll
+    for (uint j = 0u; j < 4u; j++) {
+        uint idx = tid + j * 128u;
+        idxs[j] = idx;
+        if (idx < width) {
+            float sc = route_score(scores, base + idx, md.scores_bf16);
+            if (!(sc < PEAK_POS_INF)) {
+                lane_bad = 1u;
+            }
+            key[j] = route_key(route_value(sc, bias, idx, has_bias, bias_bf16, md.add_bf16), idx);
+        } else {
+            key[j] = 0ul;
+        }
+    }
+    if (lane == 0u) {
+        sm_nan[sg] = peak_sub_max(lane_bad);
+    }
+    uint any_nan = route_any_nan(sm_nan, 4u);
+    if (md.mode == 3u && any_nan != 0u) {
+        route_poison(out_gates, out_ids, out_base, lane, k, whole, write_ids, md.out_bf16);
+        return;
+    }
+    for (uint p = 0u; p < k; p++) {
+        ulong best = 0ul;
+        #pragma unroll
+        for (uint j = 0u; j < 4u; j++) {
+            if (key[j] > best) {
+                best = key[j];
+            }
+        }
+        ulong win = peak_sub_max64(best);
+        if (lane == 0u) {
+            sm_k[sg * ROUTE_MAX_K + p] = win;
+        }
+        work_group_barrier(CLK_LOCAL_MEM_FENCE);
+        if (sg == 0u) {
+            ulong cand = (lane < 4u) ? sm_k[lane * ROUTE_MAX_K + p] : 0ul;
+            ulong mk = peak_sub_max64(cand);
+            if (lane == 0u) {
+                sm_pick[p] = (mk != 0ul) ? (0xffffffffu - (uint)mk) : width;
+            }
+        }
+        work_group_barrier(CLK_LOCAL_MEM_FENCE);
+        uint pick = sm_pick[p];
+        #pragma unroll
+        for (uint j = 0u; j < 4u; j++) {
+            if (idxs[j] == pick) {
+                key[j] = 0ul;
+            }
+        }
+    }
+    if (sg == 0u) {
+        uint wi = (lane < k) ? sm_pick[lane] : width;
+        uint valid = (wi < width) ? 1u : 0u;
+        float my_sc = valid ? route_score(scores, base + wi, md.scores_bf16) : 0.0f;
+        float max_sc = PEAK_NEG_INF;
+        for (uint p = 0u; p < k; p++) {
+            uint pi = sm_pick[p];
+            float sp = (pi < width) ? route_score(scores, base + pi, md.scores_bf16) : 0.0f;
+            if ((pi < width || md.mode == 2u) && sp > max_sc) {
+                max_sc = sp;
+            }
+        }
+        if (write_ids != 0u && lane < k) {
+            out_ids[out_base + lane] = valid ? first + wi : whole;
+        }
+        if (md.mode != 0u) {
+            route_store_gates(out_gates, out_base, lane, k, my_sc, valid, max_sc,
+                route_scale, md.mode, md.unit_bf16, md.out_bf16);
+        }
+    }
+}
+
+__attribute__((reqd_work_group_size(32, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void intel_route_wave(ROUTE_PARAMS) {
+    ROUTE_WAVE_BODY(ROUTE_PER_LANE, get_group_id(0))
+}
+
+__attribute__((reqd_work_group_size(32, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void intel_route_wave_bf16(ROUTE_PARAMS) {
+    ROUTE_WAVE_BODY(ROUTE_PER_LANE, get_group_id(0))
+}
+
+__attribute__((reqd_work_group_size(ROUTE_WAVE512_WARPS * 32u, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void intel_route_wave512(ROUTE_PARAMS) {
+    local ulong sm_k[4u * ROUTE_MAX_K];
+    local uint sm_pick[ROUTE_MAX_K];
+    local uint sm_nan[4];
+    if (get_num_groups(0) == rows && get_num_sub_groups() == 4u) {
+        route_block_run(
+            scores, bias, out_gates, out_ids, route_scale, rows, width, k, first,
+            whole, has_bias, bias_bf16, mode_flags, write_ids, get_group_id(0),
+            sm_k, sm_pick, sm_nan);
+        return;
+    }
+    {
+        ROUTE_WAVE_BODY(16u, get_group_id(0) * ROUTE_WAVE512_WARPS + get_sub_group_id())
+    }
+}
+
+__attribute__((reqd_work_group_size(ROUTE_WIDE_WARPS * 32u, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void intel_route_wide(ROUTE_PARAMS) {
+    local float sm_v[ROUTE_WIDE_WARPS];
+    local float sm_sc[ROUTE_MAX_K];
+    local uint sm_i[ROUTE_WIDE_WARPS];
+    local uint sm_nan[ROUTE_WIDE_WARPS];
+    local uint sm_pick[ROUTE_MAX_K];
+    route_wide_run(
+        scores, bias, out_gates, out_ids, route_scale, rows, width, k, first,
+        whole, has_bias, bias_bf16, mode_flags, write_ids, sm_v, sm_sc, sm_i,
+        sm_nan, sm_pick);
+}
+
+__attribute__((reqd_work_group_size(ROUTE_WIDE_WARPS * 32u, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(32)))
+__kernel void intel_route_wide_bf16(ROUTE_PARAMS) {
+    local float sm_v[ROUTE_WIDE_WARPS];
+    local float sm_sc[ROUTE_MAX_K];
+    local uint sm_i[ROUTE_WIDE_WARPS];
+    local uint sm_nan[ROUTE_WIDE_WARPS];
+    local uint sm_pick[ROUTE_MAX_K];
+    route_wide_run(
+        scores, bias, out_gates, out_ids, route_scale, rows, width, k, first,
+        whole, has_bias, bias_bf16, mode_flags, write_ids, sm_v, sm_sc, sm_i,
+        sm_nan, sm_pick);
+}

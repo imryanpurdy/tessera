@@ -1,0 +1,110 @@
+// Shared Intel Xe2 OpenCL C reduction helpers.
+
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
+
+#define PEAK_NEG_INF (as_float(0xff800000u))
+#define PEAK_POS_INF (as_float(0x7f800000u))
+#define PEAK_NAN (as_float(0x7fc00000u))
+
+static inline float peak_from_bf16(ushort h) {
+    return as_float((uint)h << 16u);
+}
+
+static inline ushort peak_to_bf16(float x) {
+    uint b = as_uint(x);
+    if ((b & 0x7fffffffu) > 0x7f800000u) {
+        return (ushort)((b >> 16u) | 0x0040u);
+    }
+    return (ushort)((b + 0x7fffu + ((b >> 16u) & 1u)) >> 16u);
+}
+
+static inline float peak_round_bf16(float x) {
+    return peak_from_bf16(peak_to_bf16(x));
+}
+
+// Keeps the larger value, breaking ties by index.
+static inline void peak_keep(float v, uint i, float *best, uint *arg) {
+    if (v > *best || (v == *best && i < *arg)) {
+        *best = v;
+        *arg = i;
+    }
+}
+
+static inline float peak_xor_f32(float v, uint m) {
+    return intel_sub_group_shuffle_xor(v, m);
+}
+
+static inline uint peak_xor_u32(uint v, uint m) {
+    return intel_sub_group_shuffle_xor(v, m);
+}
+
+// Lowest index wins a tie across one subgroup.
+static inline void peak_sub_best(float *val, uint *idx) {
+    for (uint m = get_sub_group_size() >> 1; m > 0u; m >>= 1u) {
+        float ov = peak_xor_f32(*val, m);
+        uint oi = peak_xor_u32(*idx, m);
+        peak_keep(ov, oi, val, idx);
+    }
+}
+
+static inline float peak_sub_sum(float v) {
+    for (uint m = get_sub_group_size() >> 1; m > 0u; m >>= 1u) {
+        v += peak_xor_f32(v, m);
+    }
+    return v;
+}
+
+static inline uint peak_sub_max(uint v) {
+    for (uint m = get_sub_group_size() >> 1; m > 0u; m >>= 1u) {
+        uint o = peak_xor_u32(v, m);
+        if (o > v) {
+            v = o;
+        }
+    }
+    return v;
+}
+
+// Folds subgroup peaks through local memory.
+static inline void peak_group_best(
+    float *val, uint *idx, local float *sm_v, local uint *sm_i, uint groups) {
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    peak_sub_best(val, idx);
+    if (lane == 0u) {
+        sm_v[sg] = *val;
+        sm_i[sg] = *idx;
+    }
+    work_group_barrier(CLK_LOCAL_MEM_FENCE);
+    if (get_local_id(0) == 0u) {
+        float best = sm_v[0];
+        uint arg = sm_i[0];
+        for (uint g = 1u; g < groups; g++) {
+            peak_keep(sm_v[g], sm_i[g], &best, &arg);
+        }
+        sm_v[0] = best;
+        sm_i[0] = arg;
+    }
+    work_group_barrier(CLK_LOCAL_MEM_FENCE);
+    *val = sm_v[0];
+    *idx = sm_i[0];
+}
+
+static inline float peak_group_sum(float v, local float *sm, uint groups) {
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    v = peak_sub_sum(v);
+    if (lane == 0u) {
+        sm[sg] = v;
+    }
+    work_group_barrier(CLK_LOCAL_MEM_FENCE);
+    if (get_local_id(0) == 0u) {
+        float total = 0.0f;
+        for (uint g = 0u; g < groups; g++) {
+            total += sm[g];
+        }
+        sm[0] = total;
+    }
+    work_group_barrier(CLK_LOCAL_MEM_FENCE);
+    return sm[0];
+}
