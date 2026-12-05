@@ -357,7 +357,11 @@ kernel void WY_NAME(
             uint cb = sg % rbc;
             if (rb < WY_CH / 8u) {
                 float8 dot = (float8)(0.0f);
+                #if WY_CH < 32u
+                #pragma unroll 2
+                #else
                 #pragma unroll
+                #endif
                 for (uint kb = 0u; kb < 8u; kb++) {
                     dot = WY_MAD(wy_lda(sm_a, WY_CH, rb * 8u, kb),
                                  wy_ldb(sm_b, rbc, cb, kb), dot);
@@ -569,7 +573,11 @@ kernel void WY_NAME(
             for (uint r = 0u; r < 8u; r++) {
                 acc[r] = -acc[r];
             }
+            #if WY_CH < 32u
+            #pragma unroll 2
+            #else
             #pragma unroll
+            #endif
             for (uint kb = 0u; kb < 8u; kb++) {
                 acc = WY_MAD(wy_lda(sm_a, WY_CH, rb4 * 8u, kb),
                              wy_ldb(sm_s0, 4u, cb4, kb), acc);
@@ -591,7 +599,11 @@ kernel void WY_NAME(
         // Inter-chunk output term Q S0.
         acc = (float8)(0.0f);
         if (rb4 < WY_CH / 8u) {
+            #if WY_CH < 32u
+            #pragma unroll 2
+            #else
             #pragma unroll
+            #endif
             for (uint kb = 0u; kb < 8u; kb++) {
                 acc = WY_MAD(wy_lda(sm_a, WY_CH, rb4 * 8u, kb),
                              wy_ldb(sm_s0, 4u, cb4, kb), acc);
@@ -610,7 +622,11 @@ kernel void WY_NAME(
             uint cb = sg % rbc;
             if (rb < WY_CH / 8u) {
                 float8 qk = (float8)(0.0f);
+                #if WY_CH < 32u
+                #pragma unroll 2
+                #else
                 #pragma unroll
+                #endif
                 for (uint kb = 0u; kb < 8u; kb++) {
                     qk = WY_MAD(wy_lda(sm_a, WY_CH, rb * 8u, kb),
                                 wy_ldb(sm_b, rbc, cb, kb), qk);
