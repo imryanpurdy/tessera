@@ -27,6 +27,7 @@ tessera-cuda-rocm-trellis = { workspace = true }
 tessera-device-linear = { workspace = true }
 tessera-fused = { workspace = true }
 tessera-hca = { workspace = true }
+tessera-intel-attention = { workspace = true }
 tessera-intel-linear = { workspace = true }
 tessera-intel-trellis = { workspace = true }
 tessera-kernels = { workspace = true }
