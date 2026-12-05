@@ -3,6 +3,9 @@
 #ifndef SG_COUNT
 #define SG_COUNT 8u
 #endif
+#ifndef R2_COLS
+#define R2_COLS 2u
+#endif
 #define MAX_M 8u
 
 #define GEMV_SIG \
@@ -65,6 +68,20 @@ static inline float NAME(VEC_TY wv, float4 x0, float4 x1) { \
     return fma(CONV(wv.s7), x1.w, s); \
 }
 
+#define DEFINE_DOT4(NAME, VEC_TY, CONV) \
+static inline float NAME(VEC_TY wv, float4 xv) { \
+    float s = CONV(wv.s0) * xv.x; \
+    s = fma(CONV(wv.s1), xv.y, s); \
+    s = fma(CONV(wv.s2), xv.z, s); \
+    return fma(CONV(wv.s3), xv.w, s); \
+}
+
+#define DEFINE_DOT2(NAME, VEC_TY, CONV) \
+static inline float NAME(VEC_TY wv, float2 xv) { \
+    float s = CONV(wv.s0) * xv.x; \
+    return fma(CONV(wv.s1), xv.y, s); \
+}
+
 #define CONV_F16(v) ((float)(v))
 #define CONV_FP8(v) (E4M3_LUT[(v)])
 #define CONV_F32(v) (v)
@@ -73,6 +90,14 @@ DEFINE_DOT8(dot8_bf16, ushort8, bf2f)
 DEFINE_DOT8(dot8_f16, half8, CONV_F16)
 DEFINE_DOT8(dot8_fp8, uchar8, CONV_FP8)
 DEFINE_DOT8(dot8_f32, float8, CONV_F32)
+DEFINE_DOT4(dot4_bf16, ushort4, bf2f)
+DEFINE_DOT4(dot4_f16, half4, CONV_F16)
+DEFINE_DOT4(dot4_fp8, uchar4, CONV_FP8)
+DEFINE_DOT4(dot4_f32, float4, CONV_F32)
+DEFINE_DOT2(dot2_bf16, ushort2, bf2f)
+DEFINE_DOT2(dot2_f16, half2, CONV_F16)
+DEFINE_DOT2(dot2_fp8, uchar2, CONV_FP8)
+DEFINE_DOT2(dot2_f32, float2, CONV_F32)
 
 static inline float dot2_bf16_u32(uint u, float2 xv) {
     return fma(bf2f((ushort)(u & 0xffffu)), xv.x, bf2f((ushort)(u >> 16u)) * xv.y);
@@ -265,8 +290,12 @@ DEFINE_DOT_BYTE32_X(dot_mxfp8_x, as_float((uint)bp[0] << 23u), 1u, MX_VAL)
 #define W_VEC ushort8
 #define VEC_ELEMS 8u
 #define W_LOAD(p) vload8(0, p)
+#define W_LOAD4(p) vload4(0, p)
+#define W_LOAD2(p) vload2(0, p)
 #define W_SCALAR(v) bf2f(v)
 #define W_DOT(wv, xptr) dot8_bf16(wv, vload4(0, xptr), vload4(0, (xptr) + 4u))
+#define W_DOT4(wv, xv) dot4_bf16(wv, xv)
+#define W_DOT2(wv, xv) dot2_bf16(wv, xv)
 #define FAST_BLK_PAIR 1
 #define DOT_U32_PAIR(u, xv) dot2_bf16_u32(u, xv)
 #elif defined(FORM_F16)
@@ -275,8 +304,12 @@ DEFINE_DOT_BYTE32_X(dot_mxfp8_x, as_float((uint)bp[0] << 23u), 1u, MX_VAL)
 #define W_VEC half8
 #define VEC_ELEMS 8u
 #define W_LOAD(p) vload8(0, p)
+#define W_LOAD4(p) vload4(0, p)
+#define W_LOAD2(p) vload2(0, p)
 #define W_SCALAR(v) ((float)(v))
 #define W_DOT(wv, xptr) dot8_f16(wv, vload4(0, xptr), vload4(0, (xptr) + 4u))
+#define W_DOT4(wv, xv) dot4_f16(wv, xv)
+#define W_DOT2(wv, xv) dot2_f16(wv, xv)
 #define FAST_BLK_PAIR 1
 #define DOT_U32_PAIR(u, xv) dot2_f16_u32(u, xv)
 #elif defined(FORM_FP8)
@@ -285,8 +318,12 @@ DEFINE_DOT_BYTE32_X(dot_mxfp8_x, as_float((uint)bp[0] << 23u), 1u, MX_VAL)
 #define W_VEC uchar8
 #define VEC_ELEMS 8u
 #define W_LOAD(p) vload8(0, p)
+#define W_LOAD4(p) vload4(0, p)
+#define W_LOAD2(p) vload2(0, p)
 #define W_SCALAR(v) E4M3_LUT[v]
 #define W_DOT(wv, xptr) dot8_fp8(wv, vload4(0, xptr), vload4(0, (xptr) + 4u))
+#define W_DOT4(wv, xv) dot4_fp8(wv, xv)
+#define W_DOT2(wv, xv) dot2_fp8(wv, xv)
 #define FAST_BLK_FP8 1
 #elif defined(FORM_F32)
 #define UNSCALED_FORM 1
@@ -294,8 +331,12 @@ DEFINE_DOT_BYTE32_X(dot_mxfp8_x, as_float((uint)bp[0] << 23u), 1u, MX_VAL)
 #define W_VEC float8
 #define VEC_ELEMS 8u
 #define W_LOAD(p) vload8(0, p)
+#define W_LOAD4(p) vload4(0, p)
+#define W_LOAD2(p) vload2(0, p)
 #define W_SCALAR(v) (v)
 #define W_DOT(wv, xptr) dot8_f32(wv, vload4(0, xptr), vload4(0, (xptr) + 4u))
+#define W_DOT4(wv, xv) dot4_f32(wv, xv)
+#define W_DOT2(wv, xv) dot2_f32(wv, xv)
 #elif defined(FORM_INT4)
 #define UNSCALED_FORM 0
 #define BLK_BYTES 18u
@@ -339,12 +380,41 @@ DEFINE_DOT_BYTE32_X(dot_mxfp8_x, as_float((uint)bp[0] << 23u), 1u, MX_VAL)
     }
 
 #define GEMV_FINISH_WIDE_M(acc_arr) \
-    for (uint r = 0u; r < m; r++) { \
-        float v = sub_group_reduce_add((acc_arr)[r]); \
-        if (lane == 0u) { store_epi_1(v, other, bias_p, out, r, col, n, mode); } \
+    _Pragma("unroll") \
+    for (uint r = 0u; r < MAX_M; r++) { \
+        if (r < m) { \
+            float v = sub_group_reduce_add((acc_arr)[r]); \
+            if (lane == 0u) { store_epi_1(v, other, bias_p, out, r, col, n, mode); } \
+        } \
     }
 
 #if UNSCALED_FORM
+
+static inline float tail_range(
+    global const W_ELEM *wr,
+    global const float *x,
+    uint kk,
+    uint k,
+    uint lane) {
+    float acc = 0.0f;
+    for (; kk + 64u <= k; kk += 64u) {
+        uint i = kk + lane * 4u;
+        acc += W_DOT4(W_LOAD4(wr + i), vload4(0, x + i));
+    }
+    for (; kk + 32u <= k; kk += 32u) {
+        uint i = kk + lane * 2u;
+        acc += W_DOT2(W_LOAD2(wr + i), vload2(0, x + i));
+    }
+    for (; kk + 16u <= k; kk += 16u) {
+        uint i = kk + lane;
+        acc = fma(W_SCALAR(wr[i]), x[i], acc);
+    }
+    if (kk + lane < k) {
+        uint i = kk + lane;
+        acc = fma(W_SCALAR(wr[i]), x[i], acc);
+    }
+    return acc;
+}
 
 static inline float dot_unscaled_range(
     global const float *x,
@@ -384,9 +454,7 @@ static inline float dot_unscaled_range(
         }
 #endif
         if (sg_off == 0u) {
-            for (uint i = (k & ~255u) + lane; i < k; i += 16u) {
-                acc = fma(W_SCALAR(wr[i]), x[i], acc);
-            }
+            acc += tail_range(wr, x, k & ~255u, k, lane);
         }
         return sub_group_reduce_add(acc);
     }
@@ -406,121 +474,75 @@ static inline float dot_unscaled_range(
     return sub_group_reduce_add(acc);
 }
 
-#if defined(SCHED_WIDE_R2) && defined(FAST_BLK_FP8)
+#if defined(SCHED_WIDE_R2)
+
+#if defined(FAST_BLK_FP8)
+#define R2_VEC uint4
+#define R2_XT float4
+#define R2_WORDS 4u
+#define R2_SHIFT 2u
+#define R2_LOAD(p, i) intel_sub_group_block_read4((p) + (i))
+#define R2_DOT(d, xv) dot4_fp8_u32((d), (xv))
+#define R2_XV(p, j) vload4(0, x + (((p) + (j) * 16u + lane) << 2u))
+#elif defined(FAST_BLK_PAIR)
+#define R2_VEC uint8
+#define R2_XT float2
+#define R2_WORDS 8u
+#define R2_SHIFT 1u
+#define R2_LOAD(p, i) intel_sub_group_block_read8((p) + (i))
+#define R2_DOT(d, xv) DOT_U32_PAIR((d), (xv))
+#define R2_XV(p, j) vload2(0, x + (((p) + (j) * 16u + lane) << 1u))
+#endif
 
 GEMV_SIG {
     uint sg = get_sub_group_id();
     uint lane = get_sub_group_local_id();
-    uint col0 = (get_group_id(0) * SG_COUNT + sg) * 4u;
+    uint col0 = (get_group_id(0) * SG_COUNT + sg) * R2_COLS;
     if (col0 >= n) {
         return;
     }
-    global const uchar *r0 = w_raw + (ulong)col0 * k;
-    global const uchar *r1 = (col0 + 1u < n) ? (r0 + k) : r0;
-    global const uchar *r2 = (col0 + 2u < n) ? (r0 + 2ul * k) : r0;
-    global const uchar *r3 = (col0 + 3u < n) ? (r0 + 3ul * k) : r0;
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    uint kk = 0u;
-    if ((k & 3u) == 0u) {
-        global const uint *u0 = (global const uint *)r0;
-        global const uint *u1 = (global const uint *)r1;
-        global const uint *u2 = (global const uint *)r2;
-        global const uint *u3 = (global const uint *)r3;
-        uint k4 = k >> 2u;
-        uint kk4 = 0u;
-        for (; kk4 + 64u <= k4; kk4 += 64u) {
-            uint4 v0 = intel_sub_group_block_read4(u0 + kk4);
-            uint4 v1 = intel_sub_group_block_read4(u1 + kk4);
-            uint4 v2 = intel_sub_group_block_read4(u2 + kk4);
-            uint4 v3 = intel_sub_group_block_read4(u3 + kk4);
-            uint p0[4] = {v0.x, v0.y, v0.z, v0.w};
-            uint p1[4] = {v1.x, v1.y, v1.z, v1.w};
-            uint p2[4] = {v2.x, v2.y, v2.z, v2.w};
-            uint p3[4] = {v3.x, v3.y, v3.z, v3.w};
-            #pragma unroll
-            for (uint j = 0u; j < 4u; j++) {
-                float4 xv = vload4(0, x + ((kk4 + j * 16u + lane) << 2u));
-                a0 += dot4_fp8_u32(p0[j], xv);
-                a1 += dot4_fp8_u32(p1[j], xv);
-                a2 += dot4_fp8_u32(p2[j], xv);
-                a3 += dot4_fp8_u32(p3[j], xv);
-            }
-        }
-        kk = kk4 << 2u;
-    }
-    for (uint i = kk + lane; i < k; i += 16u) {
-        float xv = x[i];
-        a0 = fma(E4M3_LUT[r0[i]], xv, a0);
-        a1 = fma(E4M3_LUT[r1[i]], xv, a1);
-        a2 = fma(E4M3_LUT[r2[i]], xv, a2);
-        a3 = fma(E4M3_LUT[r3[i]], xv, a3);
-    }
-    GEMV_STORE_4(a0, a1, a2, a3)
-}
-
-#elif defined(SCHED_WIDE_R2)
-
-GEMV_SIG {
-    uint sg = get_sub_group_id();
-    uint lane = get_sub_group_local_id();
-    uint col0 = (get_group_id(0) * SG_COUNT + sg) * 2u;
-    if (col0 >= n) {
-        return;
-    }
-    uint col1 = col0 + 1u;
-    bool has1 = col1 < n;
     global const W_ELEM *w = (global const W_ELEM *)w_raw;
-    global const W_ELEM *wr0 = w + (ulong)col0 * k;
-    global const W_ELEM *wr1 = has1 ? (w + (ulong)col1 * k) : wr0;
-    float a0 = 0.0f;
-    float a1 = 0.0f;
-#if defined(FAST_BLK_PAIR)
+    global const W_ELEM *wr[R2_COLS];
+    float a[R2_COLS];
+    #pragma unroll
+    for (uint r = 0u; r < R2_COLS; r++) {
+        wr[r] = w + (ulong)min(col0 + r, n - 1u) * k;
+        a[r] = 0.0f;
+    }
     uint kk = 0u;
-    if ((k & 1u) == 0u) {
-        global const uint *u0 = (global const uint *)wr0;
-        global const uint *u1 = (global const uint *)wr1;
-        uint k2 = k >> 1u;
-        uint kk2 = 0u;
-        for (; kk2 + 128u <= k2; kk2 += 128u) {
-            uint8 v0 = intel_sub_group_block_read8(u0 + kk2);
-            uint8 v1 = intel_sub_group_block_read8(u1 + kk2);
-            uint p0[8] = {v0.s0, v0.s1, v0.s2, v0.s3, v0.s4, v0.s5, v0.s6, v0.s7};
-            uint p1[8] = {v1.s0, v1.s1, v1.s2, v1.s3, v1.s4, v1.s5, v1.s6, v1.s7};
+#if defined(FAST_BLK_PAIR) || defined(FAST_BLK_FP8)
+    if ((k & ((1u << R2_SHIFT) - 1u)) == 0u) {
+        global const uint *u[R2_COLS];
+        #pragma unroll
+        for (uint r = 0u; r < R2_COLS; r++) {
+            u[r] = (global const uint *)wr[r];
+        }
+        uint ku = k >> R2_SHIFT;
+        uint step = R2_WORDS * 16u;
+        uint p = 0u;
+        for (; p + step <= ku; p += step) {
+            R2_VEC v[R2_COLS];
             #pragma unroll
-            for (uint j = 0u; j < 8u; j++) {
-                float2 xv = vload2(0, x + ((kk2 + j * 16u + lane) << 1u));
-                a0 += DOT_U32_PAIR(p0[j], xv);
-                a1 += DOT_U32_PAIR(p1[j], xv);
+            for (uint r = 0u; r < R2_COLS; r++) {
+                v[r] = R2_LOAD(u[r], p);
+            }
+            #pragma unroll
+            for (uint j = 0u; j < R2_WORDS; j++) {
+                R2_XT xv = R2_XV(p, j);
+                #pragma unroll
+                for (uint r = 0u; r < R2_COLS; r++) {
+                    a[r] += R2_DOT(v[r][j], xv);
+                }
             }
         }
-        kk = kk2 << 1u;
-    }
-    for (uint i = kk + lane; i < k; i += 16u) {
-        float xv = x[i];
-        a0 = fma(W_SCALAR(wr0[i]), xv, a0);
-        a1 = fma(W_SCALAR(wr1[i]), xv, a1);
-    }
-#else
-    uint step = 16u * VEC_ELEMS;
-    for (uint kk = lane * VEC_ELEMS; kk + VEC_ELEMS <= k; kk += step) {
-        W_VEC w0 = W_LOAD(wr0 + kk);
-        W_VEC w1 = W_LOAD(wr1 + kk);
-        a0 += W_DOT(w0, x + kk);
-        a1 += W_DOT(w1, x + kk);
-    }
-    uint tail = (k & ~(VEC_ELEMS - 1u)) + lane;
-    if (tail < k) {
-        float xv = x[tail];
-        a0 = fma(W_SCALAR(wr0[tail]), xv, a0);
-        a1 = fma(W_SCALAR(wr1[tail]), xv, a1);
+        kk = p << R2_SHIFT;
     }
 #endif
-    a0 = sub_group_reduce_add(a0);
-    a1 = sub_group_reduce_add(a1);
-    if (lane == 0u) {
-        store_epi_1(a0, other, bias_p, out, 0u, col0, n, mode);
-        if (has1) {
-            store_epi_1(a1, other, bias_p, out, 0u, col1, n, mode);
+    #pragma unroll
+    for (uint r = 0u; r < R2_COLS; r++) {
+        float acc = sub_group_reduce_add(a[r] + tail_range(wr[r], x, kk, k, lane));
+        if (lane == 0u && col0 + r < n) {
+            store_epi_1(acc, other, bias_p, out, 0u, col0 + r, n, mode);
         }
     }
 }
@@ -585,23 +607,25 @@ static inline float dot_scaled_range(
 #if defined(SCHED_WIDE_R2)
 
 #if SBUF_U32 == 72u
-#define PREFETCH_ROW(src_p, v_reg, t_reg, lane) \
+#define ROW_VEC uint4
+#define ROW_TAIL 8u
+#define LOAD_ROW(src_p, v_reg, t_reg, lane) \
     global const uint *s_ = (global const uint *)(src_p); \
     v_reg = intel_sub_group_block_read4(s_); \
-    t_reg = ((lane) < 8u) ? s_[64u + (lane)] : 0u;
-#define COMMIT_ROW(dst_p, v_reg, t_reg, lane) \
+    t_reg = ((lane) < ROW_TAIL) ? s_[64u + (lane)] : 0u;
+#define STORE_ROW(dst_p, v_reg, t_reg, lane) \
     intel_sub_group_block_write4(dst_p, v_reg); \
-    if ((lane) < 8u) { (dst_p)[64u + (lane)] = t_reg; } \
-    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+    if ((lane) < ROW_TAIL) { (dst_p)[64u + (lane)] = t_reg; }
 #else
-#define PREFETCH_ROW(src_p, v_reg, t_reg, lane) \
+#define ROW_VEC uint8
+#define ROW_TAIL (SBUF_U32 - 128u)
+#define LOAD_ROW(src_p, v_reg, t_reg, lane) \
     global const uint *s_ = (global const uint *)(src_p); \
     v_reg = intel_sub_group_block_read8(s_); \
-    t_reg = ((lane) < (SBUF_U32 - 128u)) ? s_[128u + (lane)] : 0u;
-#define COMMIT_ROW(dst_p, v_reg, t_reg, lane) \
+    t_reg = ((lane) < ROW_TAIL) ? s_[128u + (lane)] : 0u;
+#define STORE_ROW(dst_p, v_reg, t_reg, lane) \
     intel_sub_group_block_write8(dst_p, v_reg); \
-    if ((lane) < (SBUF_U32 - 128u)) { (dst_p)[128u + (lane)] = t_reg; } \
-    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+    if ((lane) < ROW_TAIL) { (dst_p)[128u + (lane)] = t_reg; }
 #endif
 
 GEMV_SIG {
@@ -613,9 +637,10 @@ GEMV_SIG {
     }
     uint ng = k >> 5u;
     ulong stride = (ulong)ng * BLK_BYTES;
-    local uint sw[SG_COUNT * SBUF_U32];
-    local uint *my_sw = sw + sg * SBUF_U32;
-    local const uchar *my_u8 = (local const uchar *)my_sw;
+    local uint sw[SG_COUNT * 2u * SBUF_U32];
+    local uint *my_sw = sw + sg * 2u * SBUF_U32;
+    local const uchar *a_u8 = (local const uchar *)my_sw;
+    local const uchar *b_u8 = (local const uchar *)(my_sw + SBUF_U32);
     float a0 = 0.0f;
     float a1 = 0.0f;
     float a2 = 0.0f;
@@ -640,27 +665,23 @@ GEMV_SIG {
         float sx = -8.0f * ((xs.x + xs.y) + (xs.z + xs.w));
         ulong off = (ulong)g * BLK_BYTES;
         if (rem == 16u && aligned) {
-#if SBUF_U32 == 72u
-            uint4 pv;
-#else
-            uint8 pv;
-#endif
-            uint pt;
-            { PREFETCH_ROW(wp0 + off, pv, pt, lane); }
-            COMMIT_ROW(my_sw, pv, pt, lane);
-            { PREFETCH_ROW(wp1 + off, pv, pt, lane); }
-            a0 += DOT_BLK_X(my_u8 + lane * BLK_BYTES, sx, x0, x1, x2, x3, x4, x5, x6, x7);
+            ROW_VEC pv0, pv1, pv2, pv3;
+            uint pt0, pt1, pt2, pt3;
+            { LOAD_ROW(wp0 + off, pv0, pt0, lane); }
+            { LOAD_ROW(wp1 + off, pv1, pt1, lane); }
+            STORE_ROW(my_sw, pv0, pt0, lane);
+            STORE_ROW(my_sw + SBUF_U32, pv1, pt1, lane);
             sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-            COMMIT_ROW(my_sw, pv, pt, lane);
-            { PREFETCH_ROW(wp2 + off, pv, pt, lane); }
-            a1 += DOT_BLK_X(my_u8 + lane * BLK_BYTES, sx, x0, x1, x2, x3, x4, x5, x6, x7);
+            a0 += DOT_BLK_X(a_u8 + lane * BLK_BYTES, sx, x0, x1, x2, x3, x4, x5, x6, x7);
+            a1 += DOT_BLK_X(b_u8 + lane * BLK_BYTES, sx, x0, x1, x2, x3, x4, x5, x6, x7);
             sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-            COMMIT_ROW(my_sw, pv, pt, lane);
-            { PREFETCH_ROW(wp3 + off, pv, pt, lane); }
-            a2 += DOT_BLK_X(my_u8 + lane * BLK_BYTES, sx, x0, x1, x2, x3, x4, x5, x6, x7);
+            { LOAD_ROW(wp2 + off, pv2, pt2, lane); }
+            { LOAD_ROW(wp3 + off, pv3, pt3, lane); }
+            STORE_ROW(my_sw, pv2, pt2, lane);
+            STORE_ROW(my_sw + SBUF_U32, pv3, pt3, lane);
             sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-            COMMIT_ROW(my_sw, pv, pt, lane);
-            a3 += DOT_BLK_X(my_u8 + lane * BLK_BYTES, sx, x0, x1, x2, x3, x4, x5, x6, x7);
+            a2 += DOT_BLK_X(a_u8 + lane * BLK_BYTES, sx, x0, x1, x2, x3, x4, x5, x6, x7);
+            a3 += DOT_BLK_X(b_u8 + lane * BLK_BYTES, sx, x0, x1, x2, x3, x4, x5, x6, x7);
             sub_group_barrier(CLK_LOCAL_MEM_FENCE);
         } else {
             global const uchar *wps[4] = {wp0, wp1, wp2, wp3};
@@ -670,7 +691,7 @@ GEMV_SIG {
                 stage_blocks(wps[r] + off, my_sw, rem, BLK_BYTES, SBUF_U32, lane);
                 if (lane < rem) {
                     ds[r] = DOT_BLK_X(
-                        my_u8 + lane * BLK_BYTES, sx, x0, x1, x2, x3, x4, x5, x6, x7);
+                        a_u8 + lane * BLK_BYTES, sx, x0, x1, x2, x3, x4, x5, x6, x7);
                 }
                 sub_group_barrier(CLK_LOCAL_MEM_FENCE);
             }
@@ -705,8 +726,11 @@ GEMV_SIG {
         if (lane < rem) {
             local const uchar *bp = sb_u8 + lane * BLK_BYTES;
             ulong k_off = (ulong)(g + lane) << 5u;
-            for (uint r = 0u; r < m; r++) {
-                acc[r] += DOT_BLK_G(bp, x + (ulong)r * k + k_off);
+            #pragma unroll
+            for (uint r = 0u; r < MAX_M; r++) {
+                if (r < m) {
+                    acc[r] += DOT_BLK_G(bp, x + (ulong)r * k + k_off);
+                }
             }
         }
         sub_group_barrier(CLK_LOCAL_MEM_FENCE);
