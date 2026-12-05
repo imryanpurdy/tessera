@@ -26,6 +26,7 @@ static METAL_DELTA: DeltaKernels = DeltaKernels {
     guess: GUESS,
     entries: ["dm_dec_128", "dm_delta_128", "dm_delta_64"],
     groups: [[DM_DEC_THREADS, 128], [DM_THREADS, 32]],
+    stages_state: false,
 };
 
 fn propose_delta(tree: &Tree, at: T) -> Option<Vec<Draft>> {

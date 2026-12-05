@@ -30,6 +30,7 @@ static INTEL_DELTA: DeltaKernels = DeltaKernels {
     guess: GUESS * 0.25,
     entries: ["intel_delta_dec_128", "intel_delta_128", "intel_delta_64"],
     groups: [[THREADS, 64], [THREADS, 64]],
+    stages_state: true,
 };
 
 fn propose_intel_delta(tree: &Tree, at: T) -> Option<Vec<Draft>> {

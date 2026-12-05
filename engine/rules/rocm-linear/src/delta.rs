@@ -20,6 +20,7 @@ static ROCM_DELTA: DeltaKernels = DeltaKernels {
     guess: GUESS * 0.25,
     entries: ["rocm_delta_dec_128", "rocm_delta_128", "rocm_delta_64"],
     groups: [[THREADS, 64], [THREADS, 32]],
+    stages_state: false,
 };
 
 fn propose_rocm_delta(tree: &Tree, at: T) -> Option<Vec<Draft>> {

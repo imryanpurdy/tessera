@@ -24,6 +24,8 @@ pub struct DeltaKernels {
     pub entries: [&'static str; 3],
     /// Threads and value columns per group: decode, then chunks.
     pub groups: [[usize; 2]; 2],
+    /// Stages per-thread state in shared memory.
+    pub stages_state: bool,
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -62,9 +64,14 @@ fn delta_group(k: &HandDelta) -> [usize; 2] {
 
 fn delta_needs(k: &HandDelta) -> Needs {
     let chunk = if k.dec_f4 { 16 } else { 8 };
+    let staged = if k.kernels.stages_state {
+        delta_group(k)[0] * k.site.key_width * 2
+    } else {
+        0
+    };
     Needs {
         lanes: 32,
-        group_bytes: (chunk * k.site.key_width * 2 + 65) * 4,
+        group_bytes: (chunk * k.site.key_width * 2 + 65) * 4 + staged,
         group_threads: delta_group(k)[0],
         compiler: true,
         lacks: k.kernels.lacks,

@@ -27,12 +27,14 @@ static inline float4 idl_step4(
     #pragma unroll
     for (uint g = 0u; g < i_per; g += 4u) {
         float4 k4 = vload4(0, k_row + g);
-        S[g + 0u] *= fade;
-        S[g + 1u] *= fade;
-        S[g + 2u] *= fade;
-        S[g + 3u] *= fade;
-        p0 = fma(S[g + 0u], (float4)(k4.x), fma(S[g + 1u], (float4)(k4.y), p0));
-        p1 = fma(S[g + 2u], (float4)(k4.z), fma(S[g + 3u], (float4)(k4.w), p1));
+        S[(g + 0u) * IDL_THREADS] *= fade;
+        S[(g + 1u) * IDL_THREADS] *= fade;
+        S[(g + 2u) * IDL_THREADS] *= fade;
+        S[(g + 3u) * IDL_THREADS] *= fade;
+        p0 = fma(S[(g + 0u) * IDL_THREADS], (float4)(k4.x),
+                 fma(S[(g + 1u) * IDL_THREADS], (float4)(k4.y), p0));
+        p1 = fma(S[(g + 2u) * IDL_THREADS], (float4)(k4.z),
+                 fma(S[(g + 3u) * IDL_THREADS], (float4)(k4.w), p1));
     }
     float4 chg = p0 + p1;
     chg = (float4)(idl_grp_sum(chg.x), idl_grp_sum(chg.y),
@@ -44,12 +46,14 @@ static inline float4 idl_step4(
     for (uint g = 0u; g < i_per; g += 4u) {
         float4 k4 = vload4(0, k_row + g);
         float4 q4 = vload4(0, q_row + g);
-        S[g + 0u] = fma((float4)(k4.x), chg, S[g + 0u]);
-        S[g + 1u] = fma((float4)(k4.y), chg, S[g + 1u]);
-        S[g + 2u] = fma((float4)(k4.z), chg, S[g + 2u]);
-        S[g + 3u] = fma((float4)(k4.w), chg, S[g + 3u]);
-        r0 = fma(S[g + 0u], (float4)(q4.x), fma(S[g + 1u], (float4)(q4.y), r0));
-        r1 = fma(S[g + 2u], (float4)(q4.z), fma(S[g + 3u], (float4)(q4.w), r1));
+        S[(g + 0u) * IDL_THREADS] = fma((float4)(k4.x), chg, S[(g + 0u) * IDL_THREADS]);
+        S[(g + 1u) * IDL_THREADS] = fma((float4)(k4.y), chg, S[(g + 1u) * IDL_THREADS]);
+        S[(g + 2u) * IDL_THREADS] = fma((float4)(k4.z), chg, S[(g + 2u) * IDL_THREADS]);
+        S[(g + 3u) * IDL_THREADS] = fma((float4)(k4.w), chg, S[(g + 3u) * IDL_THREADS]);
+        r0 = fma(S[(g + 0u) * IDL_THREADS], (float4)(q4.x),
+                 fma(S[(g + 1u) * IDL_THREADS], (float4)(q4.y), r0));
+        r1 = fma(S[(g + 2u) * IDL_THREADS], (float4)(q4.z),
+                 fma(S[(g + 3u) * IDL_THREADS], (float4)(q4.w), r1));
     }
     float4 out = r0 + r1;
     out = (float4)(idl_grp_sum(out.x), idl_grp_sum(out.y),
@@ -85,7 +89,7 @@ kernel void NAME( \
         if ((RESET_COND) && pos == 0u && prev != 0u) { \
             _Pragma("unroll") \
             for (uint u = 0u; u < (I_PER); u++) { \
-                S[u] = (float4)(0.0f); \
+                S[u * IDL_THREADS] = (float4)(0.0f); \
             } \
         } \
         ulong vo = (ulong)(r * heads + h) * (ulong)width + (ulong)j_col; \
@@ -155,7 +159,8 @@ IDL_SIG(NAME) { \
     uint j_col = j_tile * 64u + sg * 8u + j_sub * 4u; \
     bool active_j = (j_col < width); \
     ulong state_base = (ulong)sh * (ulong)(DK) * (ulong)width; \
-    float4 S[I_PER]; \
+    local float4 sm_S[(I_PER) * IDL_THREADS]; \
+    local float4 *S = sm_S + tid; \
     bool loaded = false; \
     uint prev = 0xFFFFFFFFu; \
     float4 last4 = (float4)(0.0f); \
@@ -198,12 +203,12 @@ IDL_SIG(NAME) { \
                 if (sm_pos[0] == 0u) { \
                     _Pragma("unroll") \
                     for (uint u = 0u; u < (I_PER); u++) { \
-                        S[u] = (float4)(0.0f); \
+                        S[u * IDL_THREADS] = (float4)(0.0f); \
                     } \
                 } else { \
                     _Pragma("unroll") \
                     for (uint u = 0u; u < (I_PER); u++) { \
-                        S[u] = vload4(0, state + state_base + (ulong)(i_base + u) * (ulong)width + (ulong)j_col); \
+                        S[u * IDL_THREADS] = vload4(0, state + state_base + (ulong)(i_base + u) * (ulong)width + (ulong)j_col); \
                     } \
                 } \
             } \
@@ -219,7 +224,7 @@ IDL_SIG(NAME) { \
     if (store && loaded && active_j) { \
         _Pragma("unroll") \
         for (uint u = 0u; u < (I_PER); u++) { \
-            vstore4(S[u], 0, keep + state_base + (ulong)(i_base + u) * (ulong)width + (ulong)j_col); \
+            vstore4(S[u * IDL_THREADS], 0, keep + state_base + (ulong)(i_base + u) * (ulong)width + (ulong)j_col); \
         } \
     } \
 }
@@ -279,17 +284,18 @@ IDL_SIG(intel_delta_dec_128) {
     uint j_col = j_tile * 64u + sg * 8u + j_sub * 4u;
     bool active_j = (j_col < width);
     ulong state_base = (ulong)sh * 128ul * (ulong)width;
-    float4 S[16];
+    local float4 sm_S[16u * IDL_THREADS];
+    local float4 *S = sm_S + tid;
     if (active_j) {
         if (sm_pos[0] == 0u) {
             #pragma unroll
             for (uint u = 0u; u < 16u; u++) {
-                S[u] = (float4)(0.0f);
+                S[u * IDL_THREADS] = (float4)(0.0f);
             }
         } else {
             #pragma unroll
             for (uint u = 0u; u < 16u; u++) {
-                S[u] = vload4(0, state + state_base + (ulong)(i_base + u) * (ulong)width + (ulong)j_col);
+                S[u * IDL_THREADS] = vload4(0, state + state_base + (ulong)(i_base + u) * (ulong)width + (ulong)j_col);
             }
         }
     }
@@ -305,7 +311,7 @@ IDL_SIG(intel_delta_dec_128) {
     }
     #pragma unroll
     for (uint u = 0u; u < 16u; u++) {
-        vstore4(S[u], 0, keep + state_base + (ulong)(i_base + u) * (ulong)width + (ulong)j_col);
+        vstore4(S[u * IDL_THREADS], 0, keep + state_base + (ulong)(i_base + u) * (ulong)width + (ulong)j_col);
     }
 }
 
