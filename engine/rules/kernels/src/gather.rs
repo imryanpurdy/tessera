@@ -22,7 +22,7 @@ fn vector_width(tree: &Tree, rows: usize, width: usize) -> u32 {
 
 /// Gather elements, pairs or quads from a table.
 #[kernel]
-fn gather(
+pub(crate) fn gather(
     #[form(form)] table: Buf<Dyn>,
     ids: Buf<U32>,
     #[form(out_form)] mut out: BufMut<Dyn>,
@@ -42,9 +42,9 @@ fn gather(
         let row = ids[(gid() / width4) as u64];
         let mut o = F32x4::zero();
         if row >= first && row - first < table_rows {
-            let local = row - first;
+            let kept = row - first;
             let col = (gid() % width4) * 4;
-            let v = table.load4(local as u64 * width as u64 + col as u64);
+            let v = table.load4(kept as u64 * width as u64 + col as u64);
             o.x = v.x;
             o.y = v.y;
             o.z = v.z;
@@ -61,8 +61,8 @@ fn gather(
         for i in (0..vector).unroll(vector) {
             let mut v = 0.0f32;
             if row >= first && row - first < table_rows {
-                let local = row - first;
-                v = table[local as u64 * width as u64 + (col + i) as u64];
+                let kept = row - first;
+                v = table[kept as u64 * width as u64 + (col + i) as u64];
             }
             out[gid() as u64 * vector as u64 + i as u64] = v;
         }

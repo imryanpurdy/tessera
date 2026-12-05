@@ -11,6 +11,8 @@ pub mod gate;
 pub mod gate_down;
 pub mod gate_mm;
 mod gather;
+#[cfg(test)]
+mod gather_test;
 mod hadamard;
 mod l2_clip;
 pub mod lmhead;
