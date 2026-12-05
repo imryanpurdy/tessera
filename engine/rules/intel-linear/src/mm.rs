@@ -1,9 +1,8 @@
 //! Intel Xe2 XMX BF16 DPAS matmul lowering rule.
 
-use tessera_device::epilogue::{has_bias2, has_other, rocm_o_bf16};
-use tessera_device::f32_only;
+use tessera_device::epilogue::{has_bias2, has_other};
 use tessera_graph::Order;
-use tessera_linear::io::{epi_accepts, push_epi_reads, weight_x_accepts};
+use tessera_linear::io::{epi_accepts, push_epi_reads, weight_x_accepts, x_accepts};
 use tessera_linear::{MatmulBase, MmDims, check_mm_base, match_epi_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
@@ -154,27 +153,35 @@ fn pick_tile(m: usize, n: usize, bm_opt: Option<usize>, bn_opt: Option<usize>) -
     }
 }
 
-fn entry_name(form: MmForm, tile: Tile) -> &'static str {
-    let key = format!("intel_mm_{}_{}", form.tag(), tile.tag());
-    Box::leak(key.into_boxed_str())
-}
-
 type SourceCache =
-    std::sync::Mutex<std::collections::HashMap<(u8, u8), (&'static str, &'static str)>>;
+    std::sync::Mutex<std::collections::HashMap<(u8, u8, u8), (&'static str, &'static str)>>;
 
-fn mm_source(form: MmForm, tile: Tile) -> Source {
-    // Cache one specialized source per (form, tile) pair.
+fn mm_source(form: MmForm, tile: Tile, x_bf16: bool, y_bf16: bool) -> Source {
+    // Cache one specialized source per form, tile and activation.
     static CACHE: std::sync::OnceLock<SourceCache> = std::sync::OnceLock::new();
     let map = CACHE.get_or_init(Default::default);
-    let key = (form as u8, tile as u8);
+    let key = (form as u8, tile as u8, x_bf16 as u8 | ((y_bf16 as u8) << 1));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     let (text, entry) = *guard.entry(key).or_insert_with(|| {
-        let entry = entry_name(form, tile);
-        let prefix = format!(
+        let act = match (x_bf16, y_bf16) {
+            (false, false) => "",
+            (true, false) => "_x",
+            (false, true) => "_y",
+            (true, true) => "_a",
+        };
+        let entry: &'static str =
+            Box::leak(format!("intel_mm_{}{act}_{}", form.tag(), tile.tag()).into_boxed_str());
+        let mut prefix = format!(
             "#define {} 1\n#define {} 1\n#define INTEL_MM_ENTRY {entry}\n",
             form.define(),
             tile.define(),
         );
+        if x_bf16 {
+            prefix.push_str("#define X_BF16 1\n");
+        }
+        if y_bf16 {
+            prefix.push_str("#define Y_BF16 1\n");
+        }
         let full = Box::leak(format!("{prefix}{COMMON}{SOURCE}").into_boxed_str());
         (full, entry)
     });
@@ -189,10 +196,10 @@ fn mm_source(form: MmForm, tile: Tile) -> Source {
     work = self.m * self.n * self.k,
     guess = GUESS,
     accepts = mm_accepts,
-    emits = f32_only,
+    emits = mm_emits,
     needs = mm_needs(self),
     order = Order::PerConfig,
-    source = mm_source(self.kind, self.tile),
+    source = mm_source(self.kind, self.tile, self.x_bf16, self.y_bf16),
     launches = mm_launches,
     shape = mm_shape(self),
     load = mm_load,
@@ -202,6 +209,8 @@ struct IntelMm {
     n: usize,
     k: usize,
     mode: u32,
+    x_bf16: bool,
+    y_bf16: bool,
     band: usize,
     tile: Tile,
     kind: MmForm,
@@ -228,23 +237,29 @@ fn mm_shape(k: &IntelMm) -> Shape {
 
 fn mm_accepts(k: &IntelMm, input: usize, form: &dyn Stored) -> bool {
     if input >= 2 {
-        return epi_accepts(k.mode, input, 2, rocm_o_bf16(k.mode), form);
+        return epi_accepts(k.mode, input, 2, k.y_bf16, form);
     }
-    weight_x_accepts(input, false, k.form, form)
+    weight_x_accepts(input, k.x_bf16, k.form, form)
+}
+
+fn mm_emits(k: &IntelMm, form: &dyn Stored) -> bool {
+    x_accepts(k.y_bf16, form)
 }
 
 fn mm_load(k: &IntelMm, _: usize) -> Option<Load> {
     let (bm, bn) = k.tile.dims();
     let tiles = k.m.div_ceil(bm) * k.n.div_ceil(bn);
     let threads = k.tile.threads();
-    let mut reads = vec![k.form.bytes(k.n * k.k) as f64, (4 * k.m * k.k) as f64];
-    push_epi_reads(&mut reads, k.mode, rocm_o_bf16(k.mode), k.m, k.n);
+    let x_elem = if k.x_bf16 { 2 } else { 4 };
+    let y_elem = if k.y_bf16 { 2 } else { 4 };
+    let mut reads = vec![k.form.bytes(k.n * k.k) as f64, (x_elem * k.m * k.k) as f64];
+    push_epi_reads(&mut reads, k.mode, k.y_bf16, k.m, k.n);
     let mut load = Load {
         threads: tiles * threads,
         group: threads,
         trips: k.k.div_ceil(k.tile.bk(k.kind)) as f64,
         reads,
-        written: (4 * k.m * k.n) as f64,
+        written: (y_elem * k.m * k.n) as f64,
         flight: 1024.0,
         group_bytes: k.tile.smem(k.kind) as f64,
         ..Load::default()
@@ -254,16 +269,8 @@ fn mm_load(k: &IntelMm, _: usize) -> Option<Load> {
 }
 
 fn mm_launches(k: &IntelMm, step: &Step) -> Vec<Launch> {
-    let other = if has_other(k.mode) {
-        step.read(2)
-    } else {
-        step.read(0)
-    };
-    let bias = if has_bias2(k.mode) {
-        step.read(3)
-    } else {
-        step.read(0)
-    };
+    let other = step.read(if has_other(k.mode) { 2 } else { 0 });
+    let bias = step.read(if has_bias2(k.mode) { 3 } else { 0 });
     let args = vec![
         step.read(0),
         step.read(1),
@@ -288,6 +295,8 @@ struct IntelSite {
     m: usize,
     n: usize,
     k: usize,
+    x_bf16: bool,
+    y_bf16: bool,
     band: usize,
     tile: Tile,
     kind: MmForm,
@@ -307,12 +316,14 @@ fn check_mm(tree: &Tree, mat: T) -> Option<Result<IntelSite, String>> {
         m,
         n,
         k,
+        x_bf16,
         form,
         ..
-    } = match check_mm_base(tree, mat, false)? {
+    } = match check_mm_base(tree, mat, true)? {
         Ok(b) => b,
         Err(e) => return Some(Err(e)),
     };
+    let y_bf16 = tree.node(mat).form.name() == "bf16";
     let target = Target {
         rows: m as u64,
         chip: &tree.chip,
@@ -352,6 +363,8 @@ fn check_mm(tree: &Tree, mat: T) -> Option<Result<IntelSite, String>> {
         m,
         n,
         k,
+        x_bf16,
+        y_bf16,
         band: tune.band(),
         tile,
         kind,
@@ -370,6 +383,8 @@ fn propose_intel_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         n: site.n,
         k: site.k,
         mode: epi.mode,
+        x_bf16: site.x_bf16,
+        y_bf16: site.y_bf16,
         band: site.band,
         tile: site.tile,
         kind: site.kind,

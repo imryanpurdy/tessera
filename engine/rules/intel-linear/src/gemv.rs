@@ -1,9 +1,8 @@
 //! Intel Xe2 SIMD16 decode GEMV lowering rule.
 
-use tessera_device::epilogue::{has_bias2, has_other, rocm_o_bf16};
-use tessera_device::f32_only;
+use tessera_device::epilogue::{has_bias2, has_other};
 use tessera_graph::{Op, Order};
-use tessera_linear::io::{epi_accepts, push_epi_reads, weight_x_accepts};
+use tessera_linear::io::{epi_accepts, push_epi_reads, weight_x_accepts, x_accepts};
 use tessera_linear::{MmDims, match_epi_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
@@ -104,22 +103,38 @@ impl Sched {
 }
 
 type GemvCache =
-    std::sync::Mutex<std::collections::HashMap<(u8, u8), (&'static str, &'static str)>>;
+    std::sync::Mutex<std::collections::HashMap<(u8, u8, u8), (&'static str, &'static str)>>;
 
-fn gemv_source(form: GemvForm, sched: Sched) -> Source {
-    // Cache one specialized source per (form, sched) pair.
+fn gemv_source(form: GemvForm, sched: Sched, x_bf16: bool, y_bf16: bool) -> Source {
+    // Cache one specialized source per form, schedule and activation.
     static CACHE: std::sync::OnceLock<GemvCache> = std::sync::OnceLock::new();
     let map = CACHE.get_or_init(Default::default);
-    let key = (form as u8, sched as u8);
+    let key = (
+        form as u8,
+        sched as u8,
+        x_bf16 as u8 | ((y_bf16 as u8) << 1),
+    );
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     let (text, entry) = *guard.entry(key).or_insert_with(|| {
         let (ftag, fdef, _, _) = form.info();
         let (stag, sdef) = sched.info();
         let sg = sched.sg_count(form);
-        let entry: &'static str = Box::leak(format!("intel_gemv_{ftag}_{stag}").into_boxed_str());
-        let prefix = format!(
+        let act = match (x_bf16, y_bf16) {
+            (false, false) => "",
+            (true, false) => "_x",
+            (false, true) => "_y",
+            (true, true) => "_a",
+        };
+        let entry: &'static str = Box::leak(format!("intel_gemv_{ftag}{act}_{stag}").into_boxed_str());
+        let mut prefix = format!(
             "#define {fdef} 1\n#define {sdef} 1\n#define SG_COUNT {sg}u\n#define INTEL_GEMV_ENTRY {entry}\n"
         );
+        if x_bf16 {
+            prefix.push_str("#define X_BF16 1\n");
+        }
+        if y_bf16 {
+            prefix.push_str("#define Y_BF16 1\n");
+        }
         let full = Box::leak(format!("{prefix}{COMMON}{SOURCE}").into_boxed_str());
         (full, entry)
     });
@@ -134,10 +149,10 @@ fn gemv_source(form: GemvForm, sched: Sched) -> Source {
     work = self.m * self.n * self.k,
     guess = GUESS,
     accepts = gemv_accepts,
-    emits = f32_only,
+    emits = gemv_emits,
     needs = gemv_needs(self),
     order = Order::PerConfig,
-    source = gemv_source(self.kind, self.sched),
+    source = gemv_source(self.kind, self.sched, self.x_bf16, self.y_bf16),
     launches = gemv_launches,
     shape = gemv_shape(self),
     load = gemv_load,
@@ -147,6 +162,8 @@ struct IntelGemv {
     n: usize,
     k: usize,
     mode: u32,
+    x_bf16: bool,
+    y_bf16: bool,
     sched: Sched,
     kind: GemvForm,
     form: &'static dyn Stored,
@@ -169,15 +186,21 @@ fn gemv_shape(k: &IntelGemv) -> Shape {
 
 fn gemv_accepts(k: &IntelGemv, input: usize, form: &dyn Stored) -> bool {
     if input >= 2 {
-        return epi_accepts(k.mode, input, 2, rocm_o_bf16(k.mode), form);
+        return epi_accepts(k.mode, input, 2, k.y_bf16, form);
     }
-    weight_x_accepts(input, false, k.form, form)
+    weight_x_accepts(input, k.x_bf16, k.form, form)
+}
+
+fn gemv_emits(k: &IntelGemv, form: &dyn Stored) -> bool {
+    x_accepts(k.y_bf16, form)
 }
 
 fn gemv_load(k: &IntelGemv, _: usize) -> Option<Load> {
     let groups = k.sched.groups(k.n, k.kind);
-    let mut reads = vec![k.form.bytes(k.n * k.k) as f64, (4 * k.m * k.k) as f64];
-    push_epi_reads(&mut reads, k.mode, rocm_o_bf16(k.mode), k.m, k.n);
+    let x_elem = if k.x_bf16 { 2 } else { 4 };
+    let y_elem = if k.y_bf16 { 2 } else { 4 };
+    let mut reads = vec![k.form.bytes(k.n * k.k) as f64, (x_elem * k.m * k.k) as f64];
+    push_epi_reads(&mut reads, k.mode, k.y_bf16, k.m, k.n);
     let step_k = if k.kind.scaled() { 512 } else { 128 };
     let trip = Ops {
         float: 8.0,
@@ -195,7 +218,7 @@ fn gemv_load(k: &IntelGemv, _: usize) -> Option<Load> {
         group: threads,
         trips: base_trips,
         reads,
-        written: (4 * k.m * k.n) as f64,
+        written: (y_elem * k.m * k.n) as f64,
         flight: 1024.0,
         group_bytes: k.sched.smem(k.kind) as f64,
         trip,
@@ -203,16 +226,8 @@ fn gemv_load(k: &IntelGemv, _: usize) -> Option<Load> {
 }
 
 fn gemv_launches(k: &IntelGemv, step: &Step) -> Vec<Launch> {
-    let other = if has_other(k.mode) {
-        step.read(2)
-    } else {
-        step.read(0)
-    };
-    let bias = if has_bias2(k.mode) {
-        step.read(3)
-    } else {
-        step.read(0)
-    };
+    let other = step.read(2 * usize::from(has_other(k.mode)));
+    let bias = step.read(3 * usize::from(has_bias2(k.mode)));
     let args = vec![
         step.read(0),
         step.read(1),
@@ -236,6 +251,8 @@ struct GemvSite {
     m: usize,
     n: usize,
     k: usize,
+    x_bf16: bool,
+    y_bf16: bool,
     sched: Sched,
     kind: GemvForm,
     form: &'static dyn Stored,
@@ -272,8 +289,24 @@ fn check_gemv(tree: &Tree, mat: T) -> Option<Result<GemvSite, String>> {
     if m == 0 || m > tune.max_m() {
         return None;
     }
-    if node.form.name() != "f32" || tree.node(x).form.name() != "f32" || !tree.leaf(w) {
-        return Some(Err("intel_gemv requires f32 io and leaf weight".into()));
+    let x_bf16 = match tree.node(x).form.name() {
+        "f32" => false,
+        "bf16" => true,
+        other => {
+            return Some(Err(format!("intel_gemv needs f32 or bf16 x, got {other}")));
+        }
+    };
+    let y_bf16 = match node.form.name() {
+        "f32" => false,
+        "bf16" => true,
+        other => {
+            return Some(Err(format!(
+                "intel_gemv needs f32 or bf16 out, got {other}"
+            )));
+        }
+    };
+    if !tree.leaf(w) {
+        return Some(Err("intel_gemv requires a leaf weight".into()));
     }
     let form = tree.node(w).form;
     let kind = match form.name() {
@@ -310,6 +343,8 @@ fn check_gemv(tree: &Tree, mat: T) -> Option<Result<GemvSite, String>> {
         m,
         n,
         k,
+        x_bf16,
+        y_bf16,
         sched,
         kind,
         form,
@@ -322,22 +357,21 @@ fn gemv_site(tree: &Tree, mat: T) -> Option<GemvSite> {
 
 fn propose_intel_gemv(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (site, epi) = match_epi_site(tree, at, gemv_site)?;
+    let (m, n, k) = (site.m, site.n, site.k);
     let kernel = IntelGemv {
-        m: site.m,
-        n: site.n,
-        k: site.k,
+        m,
+        n,
+        k,
         mode: epi.mode,
+        x_bf16: site.x_bf16,
+        y_bf16: site.y_bf16,
         sched: site.sched,
         kind: site.kind,
         form: site.form,
     };
     let mut reads = vec![Read::Node(site.x), Read::Node(site.w)];
-    if let Some(other) = epi.other {
-        reads.push(Read::Node(other));
-    }
-    if let Some(bias2) = epi.bias2 {
-        reads.push(Read::Node(bias2));
-    }
+    reads.extend(epi.other.map(Read::Node));
+    reads.extend(epi.bias2.map(Read::Node));
     Some(vec![Draft::new(kernel, reads, site.m * site.n)])
 }
 

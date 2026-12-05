@@ -22,12 +22,13 @@ fn conv_entry(taps: usize, dilation: usize) -> Option<&'static str> {
 
 static ROCM_CONV: ConvKernels = ConvKernels {
     name: "rocm_conv_rows",
-    source: rocm_conv,
+    source: |entry, _| rocm_conv(entry),
     lacks: ROCM_LACKS,
     guess: GUESS * 0.25,
     group_bytes: 256,
     entry: conv_entry,
     silu: true,
+    bf16_io: false,
 };
 
 fn propose_rocm_conv(tree: &Tree, at: T) -> Option<Vec<Draft>> {

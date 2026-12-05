@@ -1,7 +1,7 @@
 use crate::hand::{ConvKernels, HandConv};
 use tessera_lower::{Extent, Keeping, Kernel, Load, Source};
 
-fn stub_source(_: &'static str) -> Source {
+fn stub_source(_: &'static str, _: bool) -> Source {
     unreachable!()
 }
 
@@ -17,6 +17,7 @@ static TEST_KERNELS: ConvKernels = ConvKernels {
     group_bytes: 0,
     entry: stub_entry,
     silu: true,
+    bf16_io: false,
 };
 
 fn make_conv(rows: usize, keeping: Keeping) -> HandConv {

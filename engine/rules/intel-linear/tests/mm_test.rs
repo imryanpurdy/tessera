@@ -3,8 +3,8 @@
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_gpukit::testing;
-use tessera_graph::DimName::Rows;
-use tessera_graph::{Act, Dim, Stage};
+use tessera_graph::DimName::{Hidden, Rows, Seqs};
+use tessera_graph::{Act, DType, Dim, DimExpr, Graph, Stage, TensorType};
 use tessera_intel_linear as _;
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
@@ -13,8 +13,9 @@ use tessera_lower::form::named;
 use tessera_lower::{Device, Limits, Pick, Pins, Settings, lower};
 use tessera_run::open;
 use tessera_run_device as _;
-use tessera_testkit::graphs::{linear, with_stage};
+use tessera_testkit::graphs::{chain, linear, with_bf16_x, with_stage};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
+use tessera_trace::{EntryKind, Model, Port, Role};
 
 fn b70_platform() -> Platform {
     let mut limits = Limits::assumed();
@@ -184,4 +185,131 @@ fn gemv_hardware_parity() {
         (2, 128, 256),
     ];
     check_linear_parity(&plat, &settings, "intel_gemv_", &forms, &shapes, 99, 64);
+}
+
+fn port(role: Role, shape: Vec<DimExpr>, dtype: DType) -> Port {
+    Port {
+        role,
+        ty: TensorType::new(shape, dtype),
+    }
+}
+
+/// Ragged conv with a fused residual, activations in `xw`.
+fn conv_graph(width: u64, max_rows: u64, xw: DType) -> Graph {
+    let m = Model::new(vec![
+        Dim::bounded(Seqs, 4),
+        Dim::bounded(Rows, max_rows),
+        Dim::fixed(Hidden, width),
+    ]);
+    let rows: DimExpr = Rows.into();
+    let xp = port(Role::Tokens, vec![rows.clone(), Hidden.into()], xw);
+    let wp = port(Role::Tokens, vec![Hidden.into(), 4u64.into()], xw);
+    let sp = port(Role::Slots, vec![rows.clone()], DType::U32);
+    let pp = port(Role::Positions, vec![rows.clone()], DType::U32);
+    let rp = port(Role::Tokens, vec![rows, Hidden.into()], xw);
+    let [x, w, s, p, r] = m.entry(EntryKind::Step, [xp, wp, sp, pp, rp]);
+    let state = TensorType::new(vec![Seqs.into(), 3u64.into(), Hidden.into()], DType::F32);
+    let y = x.conv_rows_dynamic(&w, 1u32, &m.kept(state), [&s, &p]);
+    m.finish([(Role::Logits, &r.add(&x.add(&y).scale(0.5f32)))])
+}
+
+fn lowered(
+    plat: &Platform,
+    g: &Graph,
+    pins: Pins,
+    sizes: &[(tessera_graph::DimName, u64)],
+) -> Vec<(String, String)> {
+    let dev = Device::default().on(plat.clone()).pinned(pins);
+    let plan = lower(g, 0, sizes, &dev).unwrap();
+    plan.steps
+        .iter()
+        .map(|s| {
+            let src = s.kernel.source();
+            (s.kernel.name().to_string(), src.entry().to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn bf16_head_gemv() {
+    let plat = b70_platform();
+    let act = named("bf16").unwrap();
+    let rows = [Dim::bounded(Rows, 1)];
+    for (fname, n, k) in [
+        ("bf16", 154_880usize, 6144usize),
+        ("mxfp8", 154_880, 6144),
+        ("int4_g32", 6144, 6144),
+        ("q8_0", 2048, 6144),
+        ("q4_0", 2048, 6144),
+    ] {
+        let g = with_bf16_x(linear(&rows, k as u64, n as u64));
+        let pins = Pins::all(named(fname).unwrap()).activations(act);
+        let steps = lowered(&plat, &g, pins, &[(Rows, 1)]);
+        assert!(
+            steps
+                .iter()
+                .any(|(_, e)| e.starts_with("intel_gemv_") && e.contains("_x_")),
+            "{fname} {n}x{k} got {steps:?}"
+        );
+    }
+}
+
+#[test]
+fn bf16_chain_gemv() {
+    let plat = b70_platform();
+    let act = named("bf16").unwrap();
+    let rows = [Dim::bounded(Rows, 1)];
+    for fname in ["bf16", "mxfp8", "int4_g32"] {
+        let g = with_bf16_x(chain(&rows, 6144, 6144, 2));
+        let pins = Pins::all(named(fname).unwrap())
+            .activations(act)
+            .outputs(act);
+        let steps = lowered(&plat, &g, pins, &[(Rows, 1)]);
+        assert!(
+            steps
+                .iter()
+                .any(|(_, e)| e.starts_with("intel_gemv_") && e.contains("_a_")),
+            "{fname} got {steps:?}"
+        );
+    }
+}
+
+#[test]
+fn bf16_prefill_mm() {
+    let plat = b70_platform();
+    let act = named("bf16").unwrap();
+    let rows = [Dim::bounded(Rows, 256)];
+    for (fname, act_tag) in [("bf16", "_x_"), ("mxfp8", "_x_"), ("int4_g32", "_a_")] {
+        let g = if act_tag == "_a_" {
+            with_bf16_x(chain(&rows, 2048, 4096, 2))
+        } else {
+            with_bf16_x(linear(&rows, 2048, 4096))
+        };
+        let mut pins = Pins::all(named(fname).unwrap()).activations(act);
+        if act_tag == "_a_" {
+            pins = pins.outputs(act);
+        }
+        let steps = lowered(&plat, &g, pins, &[(Rows, 128)]);
+        assert!(
+            steps
+                .iter()
+                .any(|(_, e)| e.starts_with("intel_mm_") && e.contains(act_tag)),
+            "{fname} {act_tag} got {steps:?}"
+        );
+    }
+}
+
+#[test]
+fn bf16_conv_rows() {
+    let plat = b70_platform();
+    let act = named("bf16").unwrap();
+    for (form, dtype) in [(named("f32").unwrap(), DType::F32), (act, DType::Bf16)] {
+        let g = conv_graph(6144, 2048, dtype);
+        let pins = Pins::all(form).activations(form).outputs(form);
+        let steps = lowered(&plat, &g, pins, &[(Seqs, 4), (Rows, 2048)]);
+        assert!(
+            steps.iter().any(|(n, _)| n == "intel_conv_rows"),
+            "{form:?} got {steps:?}"
+        );
+    }
 }

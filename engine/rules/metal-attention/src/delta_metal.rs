@@ -44,12 +44,13 @@ fn conv_entry(taps: usize, dilation: usize) -> Option<&'static str> {
 
 static METAL_CONV: ConvKernels = ConvKernels {
     name: "conv_metal_rows",
-    source: fixed,
+    source: |entry, _| fixed(entry),
     lacks: LACKS,
     guess: GUESS,
     group_bytes: 64,
     entry: conv_entry,
     silu: false,
+    bf16_io: false,
 };
 
 fn propose_conv(tree: &Tree, at: T) -> Option<Vec<Draft>> {

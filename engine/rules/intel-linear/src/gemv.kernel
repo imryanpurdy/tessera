@@ -8,11 +8,11 @@
 #define GEMV_SIG \
 __attribute__((intel_reqd_sub_group_size(16))) \
 kernel void INTEL_GEMV_ENTRY( \
-    global const float *x, \
+    A_PTR x, \
     global const uchar *w_raw, \
-    global const float *other, \
+    OC_PTR other, \
     global const uchar *bias_p, \
-    global float *out, \
+    O_PTR out, \
     uint m, \
     uint n, \
     uint k, \
@@ -248,14 +248,14 @@ static inline float NAME( \
     return sc * part; \
 }
 
-#define VL4(p) vload4(0, p)
+#define VL4(p) A_LD4(p)
 #define Q8_VAL(b) ((float)(char)(b))
 #define MX_VAL(b) (E4M3_LUT[(b)])
 
-DEFINE_DOT_INT4(dot_int4_g, global const float *, 0, VL4, 0)
-DEFINE_DOT_INT4(dot_q4_0_g, global const float *, 0, VL4, 1)
-DEFINE_DOT_BYTE32(dot_q8_0_g, global const float *, VL4, load_f16_le_local(bp), 2u, Q8_VAL)
-DEFINE_DOT_BYTE32(dot_mxfp8_g, global const float *, VL4, as_float((uint)bp[0] << 23u), 1u, MX_VAL)
+DEFINE_DOT_INT4(dot_int4_g, A_PTR, 0, VL4, 0)
+DEFINE_DOT_INT4(dot_q4_0_g, A_PTR, 0, VL4, 1)
+DEFINE_DOT_BYTE32(dot_q8_0_g, A_PTR, VL4, load_f16_le_local(bp), 2u, Q8_VAL)
+DEFINE_DOT_BYTE32(dot_mxfp8_g, A_PTR, VL4, as_float((uint)bp[0] << 23u), 1u, MX_VAL)
 DEFINE_DOT_BYTE32_X(dot_q8_0_x, load_f16_le_local(bp), 2u, Q8_VAL)
 DEFINE_DOT_BYTE32_X(dot_mxfp8_x, as_float((uint)bp[0] << 23u), 1u, MX_VAL)
 
@@ -266,7 +266,7 @@ DEFINE_DOT_BYTE32_X(dot_mxfp8_x, as_float((uint)bp[0] << 23u), 1u, MX_VAL)
 #define VEC_ELEMS 8u
 #define W_LOAD(p) vload8(0, p)
 #define W_SCALAR(v) bf2f(v)
-#define W_DOT(wv, xptr) dot8_bf16(wv, vload4(0, xptr), vload4(0, (xptr) + 4u))
+#define W_DOT(wv, xptr) dot8_bf16(wv, A_LD4(xptr), A_LD4((xptr) + 4u))
 #define FAST_BLK_PAIR 1
 #define DOT_U32_PAIR(u, xv) dot2_bf16_u32(u, xv)
 #elif defined(FORM_F16)
@@ -276,7 +276,7 @@ DEFINE_DOT_BYTE32_X(dot_mxfp8_x, as_float((uint)bp[0] << 23u), 1u, MX_VAL)
 #define VEC_ELEMS 8u
 #define W_LOAD(p) vload8(0, p)
 #define W_SCALAR(v) ((float)(v))
-#define W_DOT(wv, xptr) dot8_f16(wv, vload4(0, xptr), vload4(0, (xptr) + 4u))
+#define W_DOT(wv, xptr) dot8_f16(wv, A_LD4(xptr), A_LD4((xptr) + 4u))
 #define FAST_BLK_PAIR 1
 #define DOT_U32_PAIR(u, xv) dot2_f16_u32(u, xv)
 #elif defined(FORM_FP8)
@@ -286,7 +286,7 @@ DEFINE_DOT_BYTE32_X(dot_mxfp8_x, as_float((uint)bp[0] << 23u), 1u, MX_VAL)
 #define VEC_ELEMS 8u
 #define W_LOAD(p) vload8(0, p)
 #define W_SCALAR(v) E4M3_LUT[v]
-#define W_DOT(wv, xptr) dot8_fp8(wv, vload4(0, xptr), vload4(0, (xptr) + 4u))
+#define W_DOT(wv, xptr) dot8_fp8(wv, A_LD4(xptr), A_LD4((xptr) + 4u))
 #define FAST_BLK_FP8 1
 #elif defined(FORM_F32)
 #define UNSCALED_FORM 1
@@ -295,7 +295,7 @@ DEFINE_DOT_BYTE32_X(dot_mxfp8_x, as_float((uint)bp[0] << 23u), 1u, MX_VAL)
 #define VEC_ELEMS 8u
 #define W_LOAD(p) vload8(0, p)
 #define W_SCALAR(v) (v)
-#define W_DOT(wv, xptr) dot8_f32(wv, vload4(0, xptr), vload4(0, (xptr) + 4u))
+#define W_DOT(wv, xptr) dot8_f32(wv, A_LD4(xptr), A_LD4((xptr) + 4u))
 #elif defined(FORM_INT4)
 #define UNSCALED_FORM 0
 #define BLK_BYTES 18u
@@ -347,7 +347,7 @@ DEFINE_DOT_BYTE32_X(dot_mxfp8_x, as_float((uint)bp[0] << 23u), 1u, MX_VAL)
 #if UNSCALED_FORM
 
 static inline float dot_unscaled_range(
-    global const float *x,
+    A_PTR x,
     global const W_ELEM *wr,
     uint k,
     uint sg_off,
@@ -369,7 +369,7 @@ static inline float dot_unscaled_range(
             uint d[8] = {v.s0, v.s1, v.s2, v.s3, v.s4, v.s5, v.s6, v.s7};
             #pragma unroll
             for (uint j = 0u; j < 8u; j++) {
-                acc += DOT_U32_PAIR(d[j], vload2(0, x + ((p + j * 16u + lane) << 1u)));
+                acc += DOT_U32_PAIR(d[j], A_LD2(x + ((p + j * 16u + lane) << 1u)));
             }
         }
 #else
@@ -379,13 +379,13 @@ static inline float dot_unscaled_range(
             uint d[4] = {v.x, v.y, v.z, v.w};
             #pragma unroll
             for (uint j = 0u; j < 4u; j++) {
-                acc += dot4_fp8_u32(d[j], vload4(0, x + ((p + j * 16u + lane) << 2u)));
+                acc += dot4_fp8_u32(d[j], A_LD4(x + ((p + j * 16u + lane) << 2u)));
             }
         }
 #endif
         if (sg_off == 0u) {
             for (uint i = (k & ~255u) + lane; i < k; i += 16u) {
-                acc = fma(W_SCALAR(wr[i]), x[i], acc);
+                acc = fma(W_SCALAR(wr[i]), A_AT(x, i), acc);
             }
         }
         return sub_group_reduce_add(acc);
@@ -400,7 +400,7 @@ static inline float dot_unscaled_range(
     if (sg_off == 0u) {
         uint tail = (k & ~(VEC_ELEMS - 1u)) + lane;
         if (tail < k) {
-            acc = fma(W_SCALAR(wr[tail]), x[tail], acc);
+            acc = fma(W_SCALAR(wr[tail]), A_AT(x, tail), acc);
         }
     }
     return sub_group_reduce_add(acc);
@@ -439,7 +439,7 @@ GEMV_SIG {
             uint p3[4] = {v3.x, v3.y, v3.z, v3.w};
             #pragma unroll
             for (uint j = 0u; j < 4u; j++) {
-                float4 xv = vload4(0, x + ((kk4 + j * 16u + lane) << 2u));
+                float4 xv = A_LD4(x + ((kk4 + j * 16u + lane) << 2u));
                 a0 += dot4_fp8_u32(p0[j], xv);
                 a1 += dot4_fp8_u32(p1[j], xv);
                 a2 += dot4_fp8_u32(p2[j], xv);
@@ -449,7 +449,7 @@ GEMV_SIG {
         kk = kk4 << 2u;
     }
     for (uint i = kk + lane; i < k; i += 16u) {
-        float xv = x[i];
+        float xv = A_AT(x, i);
         a0 = fma(E4M3_LUT[r0[i]], xv, a0);
         a1 = fma(E4M3_LUT[r1[i]], xv, a1);
         a2 = fma(E4M3_LUT[r2[i]], xv, a2);
@@ -488,7 +488,7 @@ GEMV_SIG {
             uint p1[8] = {v1.s0, v1.s1, v1.s2, v1.s3, v1.s4, v1.s5, v1.s6, v1.s7};
             #pragma unroll
             for (uint j = 0u; j < 8u; j++) {
-                float2 xv = vload2(0, x + ((kk2 + j * 16u + lane) << 1u));
+                float2 xv = A_LD2(x + ((kk2 + j * 16u + lane) << 1u));
                 a0 += DOT_U32_PAIR(p0[j], xv);
                 a1 += DOT_U32_PAIR(p1[j], xv);
             }
@@ -496,7 +496,7 @@ GEMV_SIG {
         kk = kk2 << 1u;
     }
     for (uint i = kk + lane; i < k; i += 16u) {
-        float xv = x[i];
+        float xv = A_AT(x, i);
         a0 = fma(W_SCALAR(wr0[i]), xv, a0);
         a1 = fma(W_SCALAR(wr1[i]), xv, a1);
     }
@@ -510,7 +510,7 @@ GEMV_SIG {
     }
     uint tail = (k & ~(VEC_ELEMS - 1u)) + lane;
     if (tail < k) {
-        float xv = x[tail];
+        float xv = A_AT(x, tail);
         a0 = fma(W_SCALAR(wr0[tail]), xv, a0);
         a1 = fma(W_SCALAR(wr1[tail]), xv, a1);
     }
@@ -551,7 +551,7 @@ GEMV_SIG {
     if (tail < k) {
         float wf = W_SCALAR(wr[tail]);
         for (uint r = 0u; r < m; r++) {
-            acc[r] = fma(wf, x[(ulong)r * k + tail], acc[r]);
+            acc[r] = fma(wf, A_AT(x, (ulong)r * k + tail), acc[r]);
         }
     }
     GEMV_FINISH_WIDE_M(acc)
@@ -562,7 +562,7 @@ GEMV_SIG {
 #else
 
 static inline float dot_scaled_range(
-    global const float *x,
+    A_PTR x,
     global const uchar *wr,
     local uint *sbuf,
     uint ng,
@@ -630,11 +630,11 @@ GEMV_SIG {
         float4 x0 = (float4)(0.0f), x1 = x0, x2 = x0, x3 = x0;
         float4 x4 = x0, x5 = x0, x6 = x0, x7 = x0;
         if (lane < rem) {
-            global const float *xp = x + ((ulong)(g + lane) << 5u);
-            x0 = vload4(0, xp);       x1 = vload4(0, xp + 4u);
-            x2 = vload4(0, xp + 8u);  x3 = vload4(0, xp + 12u);
-            x4 = vload4(0, xp + 16u); x5 = vload4(0, xp + 20u);
-            x6 = vload4(0, xp + 24u); x7 = vload4(0, xp + 28u);
+            A_PTR xp = x + ((ulong)(g + lane) << 5u);
+            x0 = A_LD4(xp);       x1 = A_LD4(xp + 4u);
+            x2 = A_LD4(xp + 8u);  x3 = A_LD4(xp + 12u);
+            x4 = A_LD4(xp + 16u); x5 = A_LD4(xp + 20u);
+            x6 = A_LD4(xp + 24u); x7 = A_LD4(xp + 28u);
         }
         float4 xs = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
         float sx = -8.0f * ((xs.x + xs.y) + (xs.z + xs.w));

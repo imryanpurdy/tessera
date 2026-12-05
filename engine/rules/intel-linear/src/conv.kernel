@@ -8,7 +8,7 @@
 static inline float4 icv_post(
     float4 last4,
     float4 cur,
-    global const float *res,
+    OC_PTR res,
     ulong at,
     uint post_mode,
     float post_scale) {
@@ -20,7 +20,7 @@ static inline float4 icv_post(
     }
     float4 val = (cur + last4) * (float4)(post_scale);
     if (post_mode == 2u) {
-        val += vload4(0, res + at);
+        val += O_LD4(res + at);
     }
     return val;
 }
@@ -117,13 +117,13 @@ static inline void icv_scan_hist(
 #define DEFINE_CONV_KERNEL(NAME, DIL, HLEN) \
 __attribute__((intel_reqd_sub_group_size(16))) \
 kernel void NAME( \
-    global const float *x, \
+    A_PTR x, \
     global const uchar *w_raw, \
     global const uint *slots, \
     global const uint *positions, \
     global const float *state, \
-    global const float *res, \
-    global float *out, \
+    OC_PTR res, \
+    O_PTR out, \
     global float *keep, \
     uint seqs, \
     uint width, \
@@ -192,7 +192,7 @@ kernel void NAME( \
             ulong at = (ulong)r * (ulong)width + (ulong)c0; \
             float4 cur = (float4)(0.0f); \
             if (pos != prev) { \
-                cur = vload4(0, x + at); \
+                cur = A_LD4(x + at); \
                 last4 = fma(hist[0], tw[0], fma(hist[DIL], tw[1], fma(hist[2u * (DIL)], tw[2], cur * tw[3]))); \
                 _Pragma("unroll") \
                 for (uint k = 0u; k + 1u < (HLEN); k++) { \
@@ -201,9 +201,9 @@ kernel void NAME( \
                 hist[(HLEN) - 1u] = cur; \
                 prev = pos; \
             } else if (post_mode == 1u || post_mode == 2u) { \
-                cur = vload4(0, x + at); \
+                cur = A_LD4(x + at); \
             } \
-            vstore4(icv_post(last4, cur, res, at, post_mode, post_scale), 0, out + at); \
+            O_ST4(out, at, icv_post(last4, cur, res, at, post_mode, post_scale)); \
         } \
         if (loaded && store) { \
             _Pragma("unroll") \
@@ -246,10 +246,10 @@ kernel void NAME( \
                                 : vload4(0, state + sbase + (ulong)(k + have) * (ulong)width); \
                         } else { \
                             uint rr = sm.rec_r[1u + ((HLEN) - 1u - k)]; \
-                            hist[k] = vload4(0, x + (ulong)rr * (ulong)width + (ulong)c0); \
+                            hist[k] = A_LD4(x + (ulong)rr * (ulong)width + (ulong)c0); \
                         } \
                     } \
-                    float4 eff_cur = vload4(0, x + (ulong)sm.eff_r * (ulong)width + (ulong)c0); \
+                    float4 eff_cur = A_LD4(x + (ulong)sm.eff_r * (ulong)width + (ulong)c0); \
                     last4 = fma(hist[0], tw[0], fma(hist[DIL], tw[1], fma(hist[2u * (DIL)], tw[2], eff_cur * tw[3]))); \
                     _Pragma("unroll") \
                     for (uint k = 0u; k + 1u < (HLEN); k++) { \
@@ -258,8 +258,8 @@ kernel void NAME( \
                     hist[(HLEN) - 1u] = eff_cur; \
                     float4 cur = (sm.eff_r == r || post_mode == 0u || post_mode == 3u) \
                         ? eff_cur \
-                        : vload4(0, x + at); \
-                    vstore4(icv_post(last4, cur, res, at, post_mode, post_scale), 0, out + at); \
+                        : A_LD4(x + at); \
+                    O_ST4(out, at, icv_post(last4, cur, res, at, post_mode, post_scale)); \
                 } \
                 prev = pos; \
                 cur_s = s; \
@@ -276,7 +276,7 @@ kernel void NAME( \
                     } \
                     float4 cur = (float4)(0.0f); \
                     if (pos != prev) { \
-                        cur = vload4(0, x + at); \
+                        cur = A_LD4(x + at); \
                         last4 = fma(hist[0], tw[0], fma(hist[DIL], tw[1], fma(hist[2u * (DIL)], tw[2], cur * tw[3]))); \
                         _Pragma("unroll") \
                         for (uint k = 0u; k + 1u < (HLEN); k++) { \
@@ -284,9 +284,9 @@ kernel void NAME( \
                         } \
                         hist[(HLEN) - 1u] = cur; \
                     } else if (post_mode == 1u || post_mode == 2u) { \
-                        cur = vload4(0, x + at); \
+                        cur = A_LD4(x + at); \
                     } \
-                    vstore4(icv_post(last4, cur, res, at, post_mode, post_scale), 0, out + at); \
+                    O_ST4(out, at, icv_post(last4, cur, res, at, post_mode, post_scale)); \
                 } \
                 prev = pos; \
             } \
@@ -334,7 +334,7 @@ kernel void NAME( \
                 : vload4(0, state + sbase + (ulong)(k + have) * (ulong)width); \
         } else { \
             uint rr = sm.rec_r[(HLEN) - 1u - k]; \
-            hist[k] = vload4(0, x + (ulong)rr * (ulong)width + (ulong)c0); \
+            hist[k] = A_LD4(x + (ulong)rr * (ulong)width + (ulong)c0); \
         } \
     } \
     _Pragma("unroll") \

@@ -13,8 +13,16 @@ static inline uint sb_idx(uint bn_blks, uint kp, uint c) {
     return ((ks * bn_blks + (c >> 4u)) * 8u + (kp & 7u)) * 16u + (c & 15u);
 }
 
+#ifdef X_BF16
+#define A_VEC4 ushort4
+#define A_E(v) (v)
+#else
+#define A_VEC4 float4
+#define A_E(v) f2bf(v)
+#endif
+
 static inline void stage_a(
-    global const float *x,
+    A_PTR x,
     local ushort *sa,
     uint r0,
     uint kb,
@@ -31,17 +39,17 @@ static inline void stage_a(
         uint col_k = kb + ck;
         uint dst = ((ck >> 4u) * bm + rl) * 16u + (ck & 15u);
         if (row < m && col_k + 4u <= k) {
-            float4 v = vload4(0, x + (ulong)row * k + col_k);
-            sa[dst + 0u] = f2bf(v.x);
-            sa[dst + 1u] = f2bf(v.y);
-            sa[dst + 2u] = f2bf(v.z);
-            sa[dst + 3u] = f2bf(v.w);
+            A_VEC4 v = vload4(0, x + (ulong)row * k + col_k);
+            sa[dst + 0u] = A_E(v.x);
+            sa[dst + 1u] = A_E(v.y);
+            sa[dst + 2u] = A_E(v.z);
+            sa[dst + 3u] = A_E(v.w);
         } else if (row < m) {
             ulong base = (ulong)row * k + col_k;
-            sa[dst + 0u] = (col_k + 0u < k) ? f2bf(x[base + 0u]) : 0u;
-            sa[dst + 1u] = (col_k + 1u < k) ? f2bf(x[base + 1u]) : 0u;
-            sa[dst + 2u] = (col_k + 2u < k) ? f2bf(x[base + 2u]) : 0u;
-            sa[dst + 3u] = (col_k + 3u < k) ? f2bf(x[base + 3u]) : 0u;
+            sa[dst + 0u] = (col_k + 0u < k) ? A_E(x[base + 0u]) : 0u;
+            sa[dst + 1u] = (col_k + 1u < k) ? A_E(x[base + 1u]) : 0u;
+            sa[dst + 2u] = (col_k + 2u < k) ? A_E(x[base + 2u]) : 0u;
+            sa[dst + 3u] = (col_k + 3u < k) ? A_E(x[base + 3u]) : 0u;
         } else {
             sa[dst + 0u] = 0u;
             sa[dst + 1u] = 0u;
@@ -213,9 +221,9 @@ DEFINE_STAGE_SCALED(stage_b_mxfp8, 33ul, as_float((uint)b[0] << 23u), {
 
 static inline void store_acc(
     float8 acc,
-    global const float *other,
+    OC_PTR other,
     global const uchar *bias_p,
-    global float *out,
+    O_PTR out,
     uint row0,
     uint col,
     uint m,
@@ -245,11 +253,11 @@ static inline void store_acc(
             if (code != EPI_NONE) {
                 float o = bv;
                 if (is_per_out) {
-                    o = (code == EPI_BIAS_ADD) ? (bv + other[idx]) : other[idx];
+                    o = (code == EPI_BIAS_ADD) ? (bv + O_AT(other, idx)) : O_AT(other, idx);
                 }
                 v = apply_epi(v, code, o);
             }
-            out[idx] = v;
+            O_ST1(out, idx, v);
         }
     }
 }
@@ -257,11 +265,11 @@ static inline void store_acc(
 #define DEFINE_MM_KERNEL(NAME, STAGE_B_AT, SCALED, BK64, BM, BN, WM, WN, TM, TN) \
 __attribute__((intel_reqd_sub_group_size(16))) \
 kernel void NAME( \
-    global const float *x, \
+    A_PTR x, \
     global const uchar *w, \
-    global const float *other, \
+    OC_PTR other, \
     global const uchar *bias_p, \
-    global float *out, \
+    O_PTR out, \
     uint m, \
     uint n, \
     uint k, \
