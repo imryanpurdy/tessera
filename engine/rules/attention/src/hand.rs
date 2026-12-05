@@ -180,6 +180,7 @@ pub struct ConvKernels {
             Keeping::Commits => 2,
         },
         self.post_mode,
+        self.kernels.bf16_io,
         self.kernels.name,
     )),
     commit = conv_commit,
@@ -399,7 +400,7 @@ fn conv_post(kernels: &ConvKernels, tree: &Tree, at: T) -> Option<(T, u32, f32, 
     matches!(node.term, Term::Op(Op::Conv(_))).then_some((at, 0, 1.0, None))
 }
 
-/// The stateful f32 conv ending at `at`, with `kernels`.
+/// The stateful conv ending at `at`, in `kernels`' io form.
 pub fn propose_conv(kernels: &'static ConvKernels, tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let want = tree.node(at).form.name();
     let bad = |n: T| tree.node(n).form.name() != want;
@@ -413,7 +414,7 @@ pub fn propose_conv(kernels: &'static ConvKernels, tree: &Tree, at: T) -> Option
         return None;
     };
     let w_form = tree.node(w).form.name();
-    if (want == "bf16" && !kernels.bf16_io) || [x, conv_id].into_iter().chain(res_id).any(bad) {
+    if (want == "bf16") != kernels.bf16_io || [x, conv_id].into_iter().chain(res_id).any(bad) {
         return None;
     }
     if !matches!(w_form, "f32" | "bf16") {

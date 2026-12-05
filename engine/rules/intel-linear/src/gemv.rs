@@ -1,6 +1,6 @@
 //! Intel Xe2 SIMD16 decode GEMV lowering rule.
 
-use tessera_device::epilogue::{has_bias2, has_other};
+use tessera_device::epilogue::{has_bias2, has_other, rocm_o_bf16};
 use tessera_graph::{Op, Order};
 use tessera_linear::io::{epi_accepts, push_epi_reads, weight_x_accepts, x_accepts};
 use tessera_linear::{MmDims, match_epi_site};
@@ -186,7 +186,7 @@ fn gemv_shape(k: &IntelGemv) -> Shape {
 
 fn gemv_accepts(k: &IntelGemv, input: usize, form: &dyn Stored) -> bool {
     if input >= 2 {
-        return epi_accepts(k.mode, input, 2, k.y_bf16, form);
+        return epi_accepts(k.mode, input, 2, rocm_o_bf16(k.mode), form);
     }
     weight_x_accepts(input, k.x_bf16, k.form, form)
 }
@@ -364,7 +364,11 @@ fn propose_intel_gemv(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         k,
         mode: epi.mode,
         x_bf16: site.x_bf16,
-        y_bf16: site.y_bf16,
+        y_bf16: if epi.mode == 0 {
+            site.y_bf16
+        } else {
+            epi.y_bf16
+        },
         sched: site.sched,
         kind: site.kind,
         form: site.form,

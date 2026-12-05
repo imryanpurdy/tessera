@@ -3,19 +3,19 @@
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_gpukit::testing;
-use tessera_graph::DimName::{Hidden, Rows, Seqs};
+use tessera_graph::DimName::{Ffn, Hidden, Rows, Seqs};
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, Stage, TensorType};
 use tessera_intel_linear as _;
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::named;
-use tessera_lower::{Device, Limits, Pick, Pins, Settings, lower};
+use tessera_lower::{Device, Limits, Pick, Pins, Settings, Source, lower};
 use tessera_run::open;
 use tessera_run_device as _;
 use tessera_testkit::graphs::{chain, linear, with_bf16_x, with_stage};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
-use tessera_trace::{EntryKind, Model, Port, Role};
+use tessera_trace::{EntryKind, Linear, Model, Port, Role, declare};
 
 fn b70_platform() -> Platform {
     let mut limits = Limits::assumed();
@@ -312,4 +312,130 @@ fn bf16_conv_rows() {
             "{form:?} got {steps:?}"
         );
     }
+}
+
+/// `x @ w + b`, with `b` a per-column weight row.
+#[derive(tessera_trace::Weights)]
+struct WB {
+    #[shape(Hidden, Ffn)]
+    w: Linear,
+    #[shape(Ffn)]
+    b: tessera_trace::Vector,
+}
+
+fn bias_graph(max_rows: u64, k: u64, n: u64) -> Graph {
+    let m = Model::new(vec![
+        Dim::bounded(Rows, max_rows),
+        Dim::fixed(Hidden, k),
+        Dim::fixed(Ffn, n),
+    ]);
+    let w: WB = declare(&m);
+    let rows: DimExpr = Rows.into();
+    let xp = port(Role::Tokens, vec![rows, Hidden.into()], DType::F32);
+    let [x] = m.entry(EntryKind::Step, [xp]);
+    let out = x.matmul(&w.w).add(w.b.stored());
+    m.finish([(Role::Logits, &out)])
+}
+
+/// Entry, read forms, write form of the first `prefix` step.
+fn step_forms(g: &Graph, pins: Pins, rows: u64, prefix: &str) -> (String, Vec<String>, String) {
+    let dev = Device::default().on(b70_platform()).pinned(pins);
+    let plan = lower(g, 0, &[(Rows, rows)], &dev).unwrap();
+    let s = plan
+        .steps
+        .iter()
+        .find(|s| s.kernel.name().starts_with(prefix))
+        .unwrap_or_else(|| panic!("{prefix} missing in plan"));
+    (
+        s.kernel.source().entry().to_string(),
+        s.reads.iter().map(|r| r.form.name().to_string()).collect(),
+        s.write.form.name().to_string(),
+    )
+}
+
+fn conv_forms(form: &str, dtype: DType) -> (u64, String, String) {
+    let f = named(form).unwrap();
+    let dev = Device::default()
+        .on(b70_platform())
+        .pinned(Pins::all(f).activations(f).outputs(f));
+    let g = conv_graph(6144, 2048, dtype);
+    let plan = lower(&g, 0, &[(Seqs, 4), (Rows, 2048)], &dev).unwrap();
+    let s = plan
+        .steps
+        .iter()
+        .find(|s| s.kernel.name() == "intel_conv_rows")
+        .expect("intel conv rows");
+    (
+        s.kernel.source().hash(),
+        s.reads[0].form.name().to_string(),
+        s.write.form.name().to_string(),
+    )
+}
+
+#[test]
+fn conv_rows_io() {
+    // f32 sites get the plain source, bf16 the flagged one.
+    let body = format!(
+        "{}{}",
+        include_str!("../src/common.kernel"),
+        include_str!("../src/conv.kernel")
+    );
+    let plain = Box::leak(body.clone().into_boxed_str());
+    let flagged = Box::leak(format!("#define X_BF16 1\n#define Y_BF16 1\n{body}").into_boxed_str());
+    let (hash, read, write) = conv_forms("f32", DType::F32);
+    assert_eq!(
+        hash,
+        Source::only(Backend::Intel, plain, "intel_conv_t4_d1").hash()
+    );
+    assert_eq!((read.as_str(), write.as_str()), ("f32", "f32"));
+    let (hash, read, write) = conv_forms("bf16", DType::Bf16);
+    assert_eq!(
+        hash,
+        Source::only(Backend::Intel, flagged, "intel_conv_t4_d1").hash()
+    );
+    assert_eq!((read.as_str(), write.as_str()), ("bf16", "bf16"));
+}
+
+#[test]
+fn gemv_bias_bf16() {
+    let bf16 = named("bf16").unwrap();
+    let g = bias_graph(8, 6144, 2048);
+    let (entry, reads, write) = step_forms(&g, Pins::all(bf16), 1, "intel_gemv_");
+    assert_eq!(write, "f32");
+    assert_eq!(reads[2], "bf16", "bias blob widened: {entry} {reads:?}");
+}
+
+#[test]
+fn mm_bias_bf16() {
+    let bf16 = named("bf16").unwrap();
+    let g = bias_graph(512, 2048, 4096);
+    let (entry, reads, write) = step_forms(&g, Pins::all(bf16), 256, "intel_mm_");
+    assert_eq!(write, "f32");
+    assert_eq!(reads[2], "bf16", "bias blob widened: {entry} {reads:?}");
+}
+
+#[test]
+fn gemv_store_f32() {
+    let bf16 = named("bf16").unwrap();
+    let g = with_bf16_x(bias_graph(8, 6144, 2048));
+    let pins = Pins::all(bf16).activations(bf16);
+    let (entry, _, write) = step_forms(&g, pins, 1, "intel_gemv_");
+    assert_eq!(write, "f32");
+    assert!(
+        !entry.contains("_y_") && !entry.contains("_a_"),
+        "{entry} stores bf16 into the f32 Add buffer"
+    );
+}
+
+#[test]
+fn mm_store_f32() {
+    let bf16 = named("bf16").unwrap();
+    let g = with_bf16_x(bias_graph(512, 2048, 4096));
+    let pins = Pins::all(bf16).activations(bf16);
+    let (entry, _, write) = step_forms(&g, pins, 256, "intel_mm_");
+    assert_eq!(write, "f32");
+    assert!(
+        !entry.contains("_y_") && !entry.contains("_a_"),
+        "{entry} stores bf16 into the f32 Add buffer"
+    );
 }

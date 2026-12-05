@@ -24,23 +24,32 @@ fn conv_source(entry: &'static str, bf16: bool) -> Source {
     Source::only(Backend::Intel, text, entry)
 }
 
-static INTEL_CONV: ConvKernels = ConvKernels {
-    name: "intel_conv_rows",
-    source: conv_source,
-    lacks: INTEL_LACKS,
-    guess: GUESS * 0.25,
-    group_bytes: 256,
-    entry: |taps, dilation| match (taps, dilation) {
+fn conv_entry(taps: usize, dilation: usize) -> Option<&'static str> {
+    match (taps, dilation) {
         (4, 1) => Some("intel_conv_t4_d1"),
         (4, 3) => Some("intel_conv_t4_d3"),
         _ => None,
-    },
-    silu: true,
-    bf16_io: true,
-};
+    }
+}
+
+const fn intel_conv(bf16_io: bool) -> ConvKernels {
+    ConvKernels {
+        name: "intel_conv_rows",
+        source: conv_source,
+        lacks: INTEL_LACKS,
+        guess: GUESS * 0.25,
+        group_bytes: 256,
+        entry: conv_entry,
+        silu: true,
+        bf16_io,
+    }
+}
+
+static INTEL_CONV_F32: ConvKernels = intel_conv(false);
+static INTEL_CONV: ConvKernels = intel_conv(true);
 
 fn propose_intel_conv(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    propose_conv(&INTEL_CONV, tree, at)
+    propose_conv(&INTEL_CONV_F32, tree, at).or_else(|| propose_conv(&INTEL_CONV, tree, at))
 }
 
 tessera_device::device_rule!(INTEL_LACKS, "intel_conv1d", propose_intel_conv);

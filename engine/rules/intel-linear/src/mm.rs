@@ -1,6 +1,6 @@
 //! Intel Xe2 XMX BF16 DPAS matmul lowering rule.
 
-use tessera_device::epilogue::{has_bias2, has_other};
+use tessera_device::epilogue::{has_bias2, has_other, rocm_o_bf16};
 use tessera_graph::Order;
 use tessera_linear::io::{epi_accepts, push_epi_reads, weight_x_accepts, x_accepts};
 use tessera_linear::{MatmulBase, MmDims, check_mm_base, match_epi_site};
@@ -237,7 +237,7 @@ fn mm_shape(k: &IntelMm) -> Shape {
 
 fn mm_accepts(k: &IntelMm, input: usize, form: &dyn Stored) -> bool {
     if input >= 2 {
-        return epi_accepts(k.mode, input, 2, k.y_bf16, form);
+        return epi_accepts(k.mode, input, 2, rocm_o_bf16(k.mode), form);
     }
     weight_x_accepts(input, k.x_bf16, k.form, form)
 }
@@ -384,7 +384,11 @@ fn propose_intel_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         k: site.k,
         mode: epi.mode,
         x_bf16: site.x_bf16,
-        y_bf16: site.y_bf16,
+        y_bf16: if epi.mode == 0 {
+            site.y_bf16
+        } else {
+            epi.y_bf16
+        },
         band: site.band,
         tile: site.tile,
         kind: site.kind,
