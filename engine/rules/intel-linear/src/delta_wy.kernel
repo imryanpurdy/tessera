@@ -1,0 +1,698 @@
+// Intel Xe2 XMX BF16 WY chunked GDN prefill kernel.
+
+#define WY_THREADS 512u
+#define WY_VT 64u
+#define WY_KEY 128u
+
+// A-layout base of row block in k block.
+static inline uint wy_a(uint m, uint row, uint kb) {
+    return (kb * m + row) * 16u;
+}
+
+// A-layout slot of row and key in shared ushorts.
+static inline uint wy_as(uint m, uint row, uint key) {
+    return ((key >> 4u) * m + row) * 16u + (key & 15u);
+}
+
+// B-layout slot of key pair and column.
+static inline uint wy_b(uint ncb, uint key, uint n) {
+    return (((key >> 4u) * ncb + (n >> 4u)) * 8u + ((key >> 1u) & 7u)) * 16u + (n & 15u);
+}
+
+// Eight rows of A read from shared ushorts.
+static inline short8 wy_lda(local const ushort *a, uint m, uint row, uint kb) {
+    return as_short8(intel_sub_group_block_read_us8(a + wy_a(m, row, kb)));
+}
+
+// Sixteen columns of B read from shared.
+static inline int8 wy_ldb(local const uint *b, uint ncb, uint cb, uint kb) {
+    return as_int8(intel_sub_group_block_read8(b + (kb * ncb + cb) * 128u));
+}
+
+
+// Stage chunk rows of a matrix into the A layout.
+static inline void wy_stage(
+    global const float *src,
+    local ushort *sa,
+    local const uint *idx,
+    uint cnt,
+    uint kvh,
+    uint kh,
+    bool guard,
+    local uint *bad)
+{
+    for (uint t = get_local_id(0); t < WY_CH * 32u; t += WY_THREADS) {
+        uint row = t >> 5u;
+        uint c4 = (t & 31u) * 4u;
+        float4 f = (float4)(0.0f);
+        if (row < cnt) {
+            f = vload4(0, src + (ulong)(idx[row] * kvh + kh) * WY_KEY + c4);
+            if (guard && !(fabs(f.x) <= 64.0f && fabs(f.y) <= 64.0f
+                           && fabs(f.z) <= 64.0f && fabs(f.w) <= 64.0f)) {
+                *bad = 1u;
+            }
+        }
+        uint dst = wy_as(WY_CH, row, c4);
+        sa[dst] = f2bf(f.x);
+        sa[dst + 1u] = f2bf(f.y);
+        sa[dst + 2u] = f2bf(f.z);
+        sa[dst + 3u] = f2bf(f.w);
+    }
+}
+
+// Pack transposed chunk keys into the B layout.
+static inline void wy_kt(
+    global const float *keys,
+    local uint *sb,
+    local const uint *idx,
+    uint cnt,
+    uint kvh,
+    uint kh)
+{
+    for (uint t = get_local_id(0); t < WY_CH * (WY_KEY / 2u); t += WY_THREADS) {
+        uint i = t / (WY_KEY / 2u);
+        uint d = (t % (WY_KEY / 2u)) * 2u;
+        float a0 = 0.0f;
+        float a1 = 0.0f;
+        if (i < cnt) {
+            ulong off = (ulong)(idx[i] * kvh + kh) * WY_KEY + d;
+            a0 = keys[off];
+            a1 = keys[off + 1u];
+        }
+        sb[wy_b(WY_CH / 16u, d, i)] = pack2_bf(a0, a1);
+    }
+}
+
+#define WY_MAD(av, bv, acc) intel_sub_group_bf16_bf16_matrix_mad_k16(av, bv, acc)
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void WY_NAME(
+    global const float *q,
+    global const float *k,
+    global const float *v,
+    global const float *decay,
+    global const float *rate,
+    global const uint *slots,
+    global const uint *positions,
+    global const float *state,
+    global float *out,
+    global float *keep,
+    float scale,
+    uint seqs,
+    uint heads,
+    uint kv_heads,
+    uint width,
+    uint rows,
+    uint store)
+{
+    local ushort sm_a[8u * WY_CH * 16u];
+    local uint sm_b[8u * (WY_CH / 16u) * 128u];
+    local ushort sm_t[WY_CH * WY_CH];
+    local uint sm_e[(WY_CH / 16u) * 4u * 128u];
+    local uint sm_s0[8u * 4u * 128u];
+    local float sm_m[WY_CH * WY_CH];
+    local uint sm_row[WY_CH];
+    local uint sm_meta[8];
+    local float sm_g[WY_CH];
+    local float sm_beta[WY_CH];
+    local float sm_eg[WY_CH];
+    local float sm_el[WY_CH];
+    local float sm_red[8u * 64u];
+    local float sm_rk[128];
+    local float sm_rq[128];
+    local float sm_rv[64];
+    local float sm_tmp[256];
+    local uint sm_flag;
+    local uint sm_bad;
+
+    uint vtiles = width / WY_VT;
+    uint gid = get_group_id(0);
+    uint jt = gid % vtiles;
+    uint sh = gid / vtiles;
+    uint s = sh / heads;
+    uint h = sh % heads;
+    if (s >= seqs || rows == 0u) {
+        return;
+    }
+    uint v_base = jt * WY_VT;
+    uint tid = get_local_id(0);
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    uint kh = h / (heads / kv_heads);
+    uint sgr = sg >> 2u;
+    uint sgc = sg & 3u;
+    uint d0 = sgr * 16u;
+    uint c0 = sgc * 16u;
+
+    if (tid == 0u) {
+        sm_meta[4] = 0u;
+        sm_meta[5] = 0xFFFFFFFFu;
+        sm_meta[6] = 0xFFFFFFFFu;
+        sm_meta[7] = 0u;
+        sm_flag = 0u;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint r = tid; r < rows; r += WY_THREADS) {
+        if (slots[r] == s) {
+            sm_flag = 1u;
+            break;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sm_flag == 0u) {
+        return;
+    }
+
+    float8 s_reg[2] = {(float8)(0.0f), (float8)(0.0f)};
+
+    while (sm_meta[7] < rows) {
+        uint cursor = sm_meta[7];
+        uint cnt = 0u;
+        uint action = 0u;
+        uint dup = 0xFFFFFFFFu;
+        bool fast = false;
+        if (cursor + WY_CH <= rows) {
+            bool ok = true;
+            if (tid < WY_CH) {
+                uint idx = cursor + tid;
+                uint po = positions[idx];
+                uint pp = (tid == 0u) ? sm_meta[5] : positions[idx - 1u];
+                ok = (slots[idx] == s) && (po != pp)
+                    && !(po == 0u && (sm_meta[4] != 0u || tid > 0u));
+            }
+            if (tid == 0u) {
+                sm_flag = 1u;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (tid < WY_CH && !ok) {
+                sm_flag = 0u;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            fast = (sm_flag != 0u);
+        }
+        if (fast) {
+            if (tid < WY_CH) {
+                sm_row[tid] = cursor + tid;
+            }
+            cnt = WY_CH;
+            if (sm_meta[4] == 0u) {
+                action = (positions[cursor] == 0u) ? 2u : 1u;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (tid == 0u) {
+                sm_meta[4] = 1u;
+                sm_meta[5] = positions[cursor + WY_CH - 1u];
+                sm_meta[6] = cursor + WY_CH - 1u;
+                sm_meta[7] = cursor + WY_CH;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        } else {
+            if (tid == 0u) {
+                uint c = 0u;
+                uint cur = cursor;
+                uint act = 0u;
+                uint loaded = sm_meta[4];
+                uint prev = sm_meta[5];
+                uint found = 0xFFFFFFFFu;
+                while (cur < rows && c < WY_CH) {
+                    if (slots[cur] != s) {
+                        cur++;
+                        continue;
+                    }
+                    uint pos = positions[cur];
+                    if (loaded == 0u) {
+                        loaded = 1u;
+                        act = (pos == 0u) ? 2u : 1u;
+                    } else if (pos == 0u && prev != 0u) {
+                        if (c > 0u) break;
+                        act = 2u;
+                    }
+                    if (pos == prev) {
+                        if (c > 0u) break;
+                        found = cur;
+                        cur++;
+                        break;
+                    }
+                    sm_row[c] = cur;
+                    c++;
+                    prev = pos;
+                    cur++;
+                }
+                sm_meta[0] = c;
+                sm_meta[1] = cur;
+                sm_meta[2] = act;
+                sm_meta[3] = found;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            cnt = sm_meta[0];
+            action = sm_meta[2];
+            dup = sm_meta[3];
+            if (dup != 0xFFFFFFFFu) {
+                if (tid < WY_VT) {
+                    uint pr = sm_meta[6];
+                    ulong dst = (ulong)(dup * heads + h) * width + v_base + tid;
+                    out[dst] = (pr != 0xFFFFFFFFu)
+                        ? out[(ulong)(pr * heads + h) * width + v_base + tid]
+                        : 0.0f;
+                }
+                barrier(CLK_GLOBAL_MEM_FENCE | CLK_LOCAL_MEM_FENCE);
+                if (tid == 0u) {
+                    sm_meta[7] = sm_meta[1];
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+                continue;
+            }
+            if (cnt == 0u) {
+                break;
+            }
+            if (tid == 0u) {
+                sm_meta[4] = 1u;
+                sm_meta[5] = positions[sm_row[cnt - 1u]];
+                sm_meta[6] = sm_row[cnt - 1u];
+                sm_meta[7] = sm_meta[1];
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+
+        if (tid == 0u) {
+            sm_bad = 0u;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (action == 2u) {
+            s_reg[0] = (float8)(0.0f);
+            s_reg[1] = (float8)(0.0f);
+        } else if (action == 1u) {
+            ulong base = ((ulong)s * heads + h) * WY_KEY * width + v_base;
+            #pragma unroll
+            for (uint i2 = 0u; i2 < 2u; i2++) {
+                #pragma unroll
+                for (uint r = 0u; r < 8u; r++) {
+                    s_reg[i2][r] =
+                        state[base + (ulong)(d0 + i2 * 8u + r) * width + c0 + lane];
+                }
+            }
+        }
+
+        // Inclusive log-decay prefix over the chunk.
+        if (tid < cnt) {
+            ulong rh = (ulong)sm_row[tid] * heads + h;
+            float raw = decay[rh];
+            sm_g[tid] = fmin(fmax(raw, -88.0f), 0.0f);
+            sm_beta[tid] = rate[rh];
+            if (!(raw <= 0.0f && raw >= -88.0f)) {
+                sm_bad = 1u;
+            }
+        } else if (tid < WY_CH) {
+            sm_g[tid] = 0.0f;
+            sm_beta[tid] = 0.0f;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (tid == 0u) {
+            float psum = 0.0f;
+            for (uint i = 0u; i < cnt; i++) {
+                psum += sm_g[i];
+                sm_g[i] = psum;
+            }
+            for (uint i = 0u; i < cnt; i++) {
+                float eg = exp(sm_g[i]);
+                float el = exp(psum - sm_g[i]);
+                sm_eg[i] = eg;
+                sm_el[i] = el;
+                if (!(fabs(eg) <= 64.0f && fabs(el) <= 64.0f
+                      && fabs(sm_beta[i]) <= 16.0f)) {
+                    sm_bad = 1u;
+                }
+            }
+            for (uint i = cnt; i < WY_CH; i++) {
+                sm_g[i] = psum;
+                sm_eg[i] = exp(psum);
+                sm_el[i] = 1.0f;
+                sm_beta[i] = 0.0f;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // Keys staged, with the transposed copy and values.
+        wy_stage(k, sm_a, sm_row, cnt, kv_heads, kh, true, &sm_bad);
+        wy_kt(k, sm_b, sm_row, cnt, kv_heads, kh);
+        for (uint t = tid; t < (WY_CH / 2u) * WY_VT; t += WY_THREADS) {
+            uint i = (t / WY_VT) * 2u;
+            uint col = t % WY_VT;
+            float a0 = 0.0f;
+            float a1 = 0.0f;
+            if (i < cnt) {
+                a0 = v[(ulong)(sm_row[i] * heads + h) * width + v_base + col];
+            }
+            if (i + 1u < cnt) {
+                a1 = v[(ulong)(sm_row[i + 1u] * heads + h) * width + v_base + col];
+            }
+            sm_e[wy_b(4u, i, col)] = pack2_bf(a0, a1);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // Strictly lower M from beta, decay and K K^T.
+        {
+            uint rbc = WY_CH / 16u;
+            uint rb = sg / rbc;
+            uint cb = sg % rbc;
+            if (rb < WY_CH / 8u) {
+                float8 dot = (float8)(0.0f);
+                #pragma unroll
+                for (uint kb = 0u; kb < 8u; kb++) {
+                    dot = WY_MAD(wy_lda(sm_a, WY_CH, rb * 8u, kb),
+                                 wy_ldb(sm_b, rbc, cb, kb), dot);
+                }
+                uint col = cb * 16u + lane;
+                #pragma unroll
+                for (uint r = 0u; r < 8u; r++) {
+                    uint i = rb * 8u + r;
+                    float kv = dot[r];
+                    float mv = 0.0f;
+                    if (col < i) {
+                        mv = sm_beta[i] * exp(sm_g[i] - sm_g[col]) * kv;
+                    }
+                    if (i < cnt && col == i
+                        && !(sm_beta[i] * kv >= -1.0f && sm_beta[i] * kv <= 2.0f)) {
+                        sm_bad = 1u;
+                    }
+                    sm_m[i * WY_CH + col] = mv;
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // Invert unit lower triangular blocks in F32.
+        if (sg < WY_CH / 16u) {
+            uint blk = sg * 16u;
+            sm_m[(blk + lane) * WY_CH + (blk + lane)] = 1.0f;
+            sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+            for (uint row = 1u; row < 16u; row++) {
+                float val = 0.0f;
+                if (lane < row) {
+                    float sum = sm_m[(blk + row) * WY_CH + (blk + lane)];
+                    for (uint kk = lane + 1u; kk < row; kk++) {
+                        sum = fma(sm_m[(blk + row) * WY_CH + (blk + kk)],
+                                  sm_m[(blk + kk) * WY_CH + (blk + lane)], sum);
+                    }
+                    val = -sum;
+                }
+                sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+                if (lane < row) {
+                    sm_m[(blk + row) * WY_CH + (blk + lane)] = val;
+                }
+                sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (WY_CH > 16u) {
+            if (tid < 256u) {
+                uint lr = tid >> 4u;
+                uint lc = tid & 15u;
+                float z = 0.0f;
+                for (uint kk = 0u; kk <= lr; kk++) {
+                    z = fma(sm_m[(16u + lr) * WY_CH + 16u + kk],
+                            sm_m[(16u + kk) * WY_CH + lc], z);
+                }
+                sm_tmp[lr * 16u + lc] = -z;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (tid < 256u) {
+                uint lr = tid >> 4u;
+                uint lc = tid & 15u;
+                float tv = 0.0f;
+                for (uint kk = lc; kk < 16u; kk++) {
+                    tv = fma(sm_tmp[lr * 16u + kk], sm_m[kk * WY_CH + lc], tv);
+                }
+                sm_m[(16u + lr) * WY_CH + lc] = tv;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+
+        // Beta-scaled inverse packed for the write GEMMs.
+        for (uint t = tid; t < (WY_CH * WY_CH) / 2u; t += WY_THREADS) {
+            uint i = t / (WY_CH / 2u);
+            uint col = (t % (WY_CH / 2u)) * 2u;
+            float t0 = sm_m[i * WY_CH + col];
+            float t1 = sm_m[i * WY_CH + col + 1u];
+            float b0 = t0 * sm_beta[col];
+            float b1 = t1 * sm_beta[col + 1u];
+            if (!(fabs(t0) <= 16.0f && fabs(t1) <= 16.0f
+                  && fabs(b0) <= 16.0f && fabs(b1) <= 16.0f)) {
+                sm_bad = 1u;
+            }
+            sm_t[wy_as(WY_CH, i, col)] = f2bf(b0);
+            sm_t[wy_as(WY_CH, i, col + 1u)] = f2bf(b1);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // Exact F32 sequential fallback for unstable chunks.
+        if (sm_bad != 0u) {
+            for (uint step = 0u; step < cnt; step++) {
+                uint row = sm_row[step];
+                float fade = exp(decay[(ulong)row * heads + h]);
+                float bval = rate[(ulong)row * heads + h];
+                if (tid < WY_KEY) {
+                    ulong off = (ulong)(row * kv_heads + kh) * WY_KEY + tid;
+                    sm_rk[tid] = k[off];
+                    sm_rq[tid] = q[off];
+                }
+                if (tid < WY_VT) {
+                    sm_rv[tid] = v[(ulong)(row * heads + h) * width + v_base + tid];
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+                float p = 0.0f;
+                #pragma unroll
+                for (uint i2 = 0u; i2 < 2u; i2++) {
+                    #pragma unroll
+                    for (uint r = 0u; r < 8u; r++) {
+                        s_reg[i2][r] *= fade;
+                        p = fma(s_reg[i2][r], sm_rk[d0 + i2 * 8u + r], p);
+                    }
+                }
+                sm_red[sgr * 64u + c0 + lane] = p;
+                barrier(CLK_LOCAL_MEM_FENCE);
+                float tot = 0.0f;
+                #pragma unroll
+                for (uint rb3 = 0u; rb3 < 8u; rb3++) {
+                    tot += sm_red[rb3 * 64u + c0 + lane];
+                }
+                float chg = (sm_rv[c0 + lane] - tot) * bval;
+                float o = 0.0f;
+                #pragma unroll
+                for (uint i2 = 0u; i2 < 2u; i2++) {
+                    #pragma unroll
+                    for (uint r = 0u; r < 8u; r++) {
+                        float kv = sm_rk[d0 + i2 * 8u + r];
+                        s_reg[i2][r] = fma(kv, chg, s_reg[i2][r]);
+                        o = fma(s_reg[i2][r], sm_rq[d0 + i2 * 8u + r], o);
+                    }
+                }
+                sm_red[sgr * 64u + c0 + lane] = o;
+                barrier(CLK_LOCAL_MEM_FENCE);
+                float ov = 0.0f;
+                #pragma unroll
+                for (uint rb3 = 0u; rb3 < 8u; rb3++) {
+                    ov += sm_red[rb3 * 64u + c0 + lane];
+                }
+                if (tid < WY_VT) {
+                    out[(ulong)(row * heads + h) * width + v_base + tid] = ov * scale;
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            continue;
+        }
+
+        // Decay-scaled keys packed for the write GEMM.
+        for (uint t = tid; t < (WY_CH / 2u) * WY_KEY; t += WY_THREADS) {
+            uint i = (t / WY_KEY) * 2u;
+            uint d = t % WY_KEY;
+            float a0 = 0.0f;
+            float a1 = 0.0f;
+            if (i < cnt) {
+                a0 = sm_eg[i] * k[(ulong)(sm_row[i] * kv_heads + kh) * WY_KEY + d];
+            }
+            if (i + 1u < cnt) {
+                a1 = sm_eg[i + 1u] * k[(ulong)(sm_row[i + 1u] * kv_heads + kh) * WY_KEY + d];
+            }
+            sm_b[wy_b(8u, i, d)] = pack2_bf(a0, a1);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // Write matrix W = T_beta K_scaled.
+        {
+            uint rb = sg >> 3u;
+            uint cb = sg & 7u;
+            if (rb < WY_CH / 8u) {
+                float8 wacc = (float8)(0.0f);
+                #pragma unroll
+                for (uint kb = 0u; kb < WY_CH / 16u; kb++) {
+                    wacc = WY_MAD(wy_lda(sm_t, WY_CH, rb * 8u, kb),
+                                  wy_ldb(sm_b, 8u, cb, kb), wacc);
+                }
+                uint col = cb * 16u + lane;
+                #pragma unroll
+                for (uint r = 0u; r < 8u; r++) {
+                    sm_a[wy_as(WY_CH, rb * 8u + r, col)] = f2bf(wacc[r]);
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // State tile packed for the value GEMMs.
+        #pragma unroll
+        for (uint i2 = 0u; i2 < 2u; i2++) {
+            #pragma unroll
+            for (uint rp = 0u; rp < 4u; rp++) {
+                uint r = rp * 2u;
+                sm_s0[(sgr * 4u + sgc) * 128u + ((i2 * 4u + rp) & 7u) * 16u + lane] =
+                    pack2_bf(s_reg[i2][r], s_reg[i2][r + 1u]);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        float8 acc = (float8)(0.0f);
+        uint rb4 = sg >> 2u;
+        uint cb4 = sg & 3u;
+        if (rb4 < WY_CH / 8u) {
+            #pragma unroll
+            for (uint kb = 0u; kb < WY_CH / 16u; kb++) {
+                acc = WY_MAD(wy_lda(sm_t, WY_CH, rb4 * 8u, kb),
+                             wy_ldb(sm_e, 4u, cb4, kb), acc);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // U_new = U - W S0 stored for later GEMMs.
+        if (rb4 < WY_CH / 8u) {
+            #pragma unroll
+            for (uint r = 0u; r < 8u; r++) {
+                acc[r] = -acc[r];
+            }
+            #pragma unroll
+            for (uint kb = 0u; kb < 8u; kb++) {
+                acc = WY_MAD(wy_lda(sm_a, WY_CH, rb4 * 8u, kb),
+                             wy_ldb(sm_s0, 4u, cb4, kb), acc);
+            }
+            uint col = cb4 * 16u + lane;
+            #pragma unroll
+            for (uint rp = 0u; rp < 4u; rp++) {
+                uint r = rp * 2u;
+                sm_e[wy_b(4u, rb4 * 8u + r, col)] = pack2_bf(-acc[r], -acc[r + 1u]);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // Queries staged, then keys transposed again.
+        wy_stage(q, sm_a, sm_row, cnt, kv_heads, kh, false, &sm_bad);
+        wy_kt(k, sm_b, sm_row, cnt, kv_heads, kh);
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // Inter-chunk output term Q S0.
+        acc = (float8)(0.0f);
+        if (rb4 < WY_CH / 8u) {
+            #pragma unroll
+            for (uint kb = 0u; kb < 8u; kb++) {
+                acc = WY_MAD(wy_lda(sm_a, WY_CH, rb4 * 8u, kb),
+                             wy_ldb(sm_s0, 4u, cb4, kb), acc);
+            }
+            #pragma unroll
+            for (uint r = 0u; r < 8u; r++) {
+                acc[r] *= sm_eg[rb4 * 8u + r];
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // Causal Q K^T attention weights packed.
+        {
+            uint rbc = WY_CH / 16u;
+            uint rb = sg / rbc;
+            uint cb = sg % rbc;
+            if (rb < WY_CH / 8u) {
+                float8 qk = (float8)(0.0f);
+                #pragma unroll
+                for (uint kb = 0u; kb < 8u; kb++) {
+                    qk = WY_MAD(wy_lda(sm_a, WY_CH, rb * 8u, kb),
+                                wy_ldb(sm_b, rbc, cb, kb), qk);
+                }
+                uint col = cb * 16u + lane;
+                #pragma unroll
+                for (uint r = 0u; r < 8u; r++) {
+                    uint i = rb * 8u + r;
+                    float a = 0.0f;
+                    if (col <= i) {
+                        a = exp(sm_g[i] - sm_g[col]) * qk[r];
+                    }
+                    sm_t[wy_as(WY_CH, i, col)] = f2bf(a);
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // Intra-chunk output added and rows written.
+        if (rb4 < WY_CH / 8u) {
+            #pragma unroll
+            for (uint kb = 0u; kb < WY_CH / 16u; kb++) {
+                acc = WY_MAD(wy_lda(sm_t, WY_CH, rb4 * 8u, kb),
+                             wy_ldb(sm_e, 4u, cb4, kb), acc);
+            }
+            uint col = cb4 * 16u + lane;
+            #pragma unroll
+            for (uint r = 0u; r < 8u; r++) {
+                uint i = rb4 * 8u + r;
+                if (i < cnt) {
+                    out[(ulong)(sm_row[i] * heads + h) * width + v_base + col] =
+                        acc[r] * scale;
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // Recurrent state decayed then advanced by keys.
+        float dlast = sm_eg[cnt - 1u];
+        #pragma unroll
+        for (uint i2 = 0u; i2 < 2u; i2++) {
+            #pragma unroll
+            for (uint r = 0u; r < 8u; r++) {
+                s_reg[i2][r] *= dlast;
+            }
+        }
+        for (uint t = tid; t < WY_KEY * (WY_CH / 4u); t += WY_THREADS) {
+            uint d = t / (WY_CH / 4u);
+            uint i4 = (t % (WY_CH / 4u)) * 4u;
+            #pragma unroll
+            for (uint q4 = 0u; q4 < 4u; q4++) {
+                uint i = i4 + q4;
+                float kv = 0.0f;
+                if (i < cnt) {
+                    kv = sm_el[i] * k[(ulong)(sm_row[i] * kv_heads + kh) * WY_KEY + d];
+                }
+                ((local ushort *)sm_b)[wy_as(WY_KEY, d, i)] = f2bf(kv);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        #pragma unroll
+        for (uint i2 = 0u; i2 < 2u; i2++) {
+            uint mr = sgr * 2u + i2;
+            #pragma unroll
+            for (uint kb = 0u; kb < WY_CH / 16u; kb++) {
+                s_reg[i2] = WY_MAD(wy_lda((local const ushort *)sm_b, WY_KEY, mr * 8u, kb),
+                                   wy_ldb(sm_e, 4u, sgc, kb), s_reg[i2]);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (store != 0u && sm_meta[4] != 0u) {
+        ulong base = ((ulong)s * heads + h) * WY_KEY * width + v_base;
+        #pragma unroll
+        for (uint i2 = 0u; i2 < 2u; i2++) {
+            #pragma unroll
+            for (uint r = 0u; r < 8u; r++) {
+                keep[base + (ulong)(d0 + i2 * 8u + r) * width + c0 + lane] =
+                    s_reg[i2][r];
+            }
+        }
+    }
+}
