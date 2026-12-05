@@ -14,7 +14,7 @@ static inline float idl_grp_sum(float x) {
 }
 
 static inline float4 idl_step4(
-    float4 *S,
+    local float4 *S,
     local const float *k_row,
     local const float *q_row,
     float4 v_in,
