@@ -145,6 +145,30 @@ fn prefill_kernel_markers() {
 }
 
 #[test]
+fn prefill_slm_rotated_epilogue() {
+    // RCA Part 2: out_s owns words 0..8192.
+    assert!(PREFILL.contains("#define XROT_OFF 8192u"));
+    assert!(PREFILL.contains("#define SLM_WORDS 12416u"));
+    assert!(PREFILL.contains("local ushort *xrot = (local ushort *)(slm + XROT_OFF);"));
+    assert!(PREFILL.contains("local uint slm[SLM_WORDS];"));
+    // RCA Part 26: ids and weights sit past xrot.
+    assert!(PREFILL.contains("#define RID_OFF 12288u"));
+    assert!(PREFILL.contains("local uint *sm_rids = slm + RID_OFF;"));
+    assert!(PREFILL.contains("local float *sm_wts = (local float *)(slm + WTS_OFF);"));
+    for k2 in 2..=6 {
+        assert!(
+            pre_bytes(k2) >= 49152,
+            "pre_bytes({k2}) must cover the xrot and id tail"
+        );
+        // Row ids run through word 12416.
+        assert!(
+            12416 <= pre_bytes(k2) / 4,
+            "pre_bytes({k2}) ends below word 12416"
+        );
+    }
+}
+
+#[test]
 fn prefill_tiles_and_fragments() {
     assert_eq!(frag_len(2, 4, 1), 2 * 4 * 4096);
     assert_eq!(frag_len(2, 4, 2), 2 * frag_len(2, 4, 1));
@@ -153,7 +177,7 @@ fn prefill_tiles_and_fragments() {
     assert_eq!(max_tiles(128, 8), 11);
     assert_eq!(max_tiles(32, 64), 32);
     assert!(pre_bytes(8) <= 65536);
-    assert!(pre_bytes(4) < pre_bytes(8));
+    assert!(pre_bytes(16) > pre_bytes(8));
 }
 
 #[test]

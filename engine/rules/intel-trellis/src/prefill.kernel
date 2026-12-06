@@ -329,7 +329,10 @@ kernel void INTEL_TRELLIS_DTR_PREP(global const float *x, global const float *su
 #define WT_WORDS (2u * WT_HALF)
 #define RID_WORDS 64u
 #define WTS_WORDS 64u
-#define SLM_WORDS (SA_WORDS + SB_WORDS + WT_WORDS + RID_WORDS + WTS_WORDS)
+#define XROT_OFF 8192u // rotated epilogue staging above out_s
+#define RID_OFF 12288u // row ids land past the xrot tail
+#define WTS_OFF (RID_OFF + RID_WORDS) // mix weights follow the ids
+#define SLM_WORDS 12416u // WTS_OFF plus the weight tail
 
 // Flat copy of a 64-K A fragment half.
 static inline void stage_a_x(local ushort *sa, global const uint *src, uint tid) {
@@ -407,8 +410,8 @@ kernel void INTEL_TRELLIS_PTR_PRE(global const float *xpre_f, global const uchar
     local ushort *sa = (local ushort *)slm;
     local uint *sb = slm + SA_WORDS;
     local uint *wt = slm + SA_WORDS + SB_WORDS;
-    local uint *sm_rids = slm + SA_WORDS + SB_WORDS + WT_WORDS;
-    local float *sm_wts = (local float *)(sm_rids + RID_WORDS);
+    local uint *sm_rids = slm + RID_OFF;
+    local float *sm_wts = (local float *)(slm + WTS_OFF);
 
     uint tid = get_local_id(0);
     uint sg = get_sub_group_id();
@@ -565,7 +568,7 @@ kernel void INTEL_TRELLIS_PTR_PRE(global const float *xpre_f, global const uchar
     barrier(CLK_LOCAL_MEM_FENCE);
 
     uint post_op = post & PTR_OP_MASK;
-    local ushort *xrot = (local ushort *)(slm + 4096u);
+    local ushort *xrot = (local ushort *)(slm + XROT_OFF);
     global const float *svp = sv + (ulong)raw * n + col_lane;
     for (uint j = 0u; j < 4u; j++) {
         uint r = sg * 4u + j;

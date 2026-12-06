@@ -77,7 +77,8 @@ pub(crate) fn pre_bytes(k2: u32) -> usize {
     let sa = 4 * PRE_BM * 16 * 2 / 4;
     let sb = 4 * (PRE_BN / 16) * 128;
     let wt = 2 * 256 * k2 as usize;
-    (sa + sb + wt + 128) * 4
+    // Cover xrot and row ids through word 12416.
+    ((sa + sb + wt + 128).max(12416)) * 4
 }
 
 fn pre_needs(bytes: usize) -> Needs {
