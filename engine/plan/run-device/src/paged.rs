@@ -16,6 +16,14 @@ use tessera_steps::paging::{
     shares,
 };
 
+/// Panics when `len` bytes at `off` escape an `alloc`-byte allocation.
+pub(crate) fn bound(what: &str, off: usize, len: usize, alloc: usize) {
+    assert!(
+        off.checked_add(len).is_some_and(|end| end <= alloc),
+        "{what} past allocation"
+    );
+}
+
 const PAGED_FLAG: u32 = 0x8000_0000;
 const RESERVE: u64 = 512 << 20;
 
@@ -358,10 +366,12 @@ impl<D: Device> Pager<D> {
             && let Some(pool) = &self.vram_pool
         {
             let hot_bytes = entry.resident * entry.spec.stride;
+            bound("paged hot copy", entry.vram_offset, hot_bytes, pool.size());
             let dst = pool.device_ptr() + entry.vram_offset as u64;
             ctx.upload(dst, &payload[..hot_bytes])?;
         }
         // Build paged descriptor: 16-byte header, hits_ptr, then delta[E].
+        bound("paged desc", 0, entry.spec.desc_size, held.span(slot));
         let mut desc = vec![0u8; entry.spec.desc_size];
         desc[..HEAD].copy_from_slice(&bytes[..HEAD]);
         let side = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) | PAGED_FLAG;
@@ -477,6 +487,12 @@ impl<D: Device> Pager<D> {
             for (m, slot) in entry.slot_of.iter().enumerate() {
                 let at = match slot {
                     Some(slot) => {
+                        bound(
+                            "reaim slot",
+                            entry.vram_offset + slot * stride,
+                            stride,
+                            used,
+                        );
                         let at = base + (entry.vram_offset + slot * stride) as u64;
                         spans.push((at, &host[m * stride..][..stride]));
                         at
@@ -485,6 +501,7 @@ impl<D: Device> Pager<D> {
                 };
                 deltas.extend(at.wrapping_sub(entry.desc_ptr).to_le_bytes());
             }
+            bound("reaim deltas", TABLE, deltas.len(), entry.spec.desc_size);
             ctx.upload_batch(&spans)?;
             ctx.upload(entry.desc_ptr + TABLE as u64, &deltas)?;
         }
@@ -526,6 +543,12 @@ impl<D: Device> Pager<D> {
             let entry = &mut self.entries[moving.weight];
             let vram_at = pool_base + (entry.vram_offset + moving.slot * entry.spec.stride) as u64;
             let hot_delta = vram_at.wrapping_sub(entry.desc_ptr);
+            bound(
+                "land delta",
+                TABLE + moving.cold * 8,
+                8,
+                entry.spec.desc_size,
+            );
             let at = entry.desc_ptr + (TABLE + moving.cold * 8) as u64;
             ctx.upload(at, &hot_delta.to_le_bytes())?;
             entry.slot_of[moving.cold] = Some(moving.slot);
@@ -537,9 +560,10 @@ impl<D: Device> Pager<D> {
 
     /// Reports hits, starts swaps. True when `plan`'s staging flips.
     pub(crate) fn maintain(&mut self, ctx: &D, plan: u64) -> Result<bool, Error> {
-        let Some(pool_base) = self.vram_pool.as_ref().map(DeviceBuffer::device_ptr) else {
+        let Some(pool) = self.vram_pool.as_ref() else {
             return Ok(false);
         };
+        let (pool_base, pool_bytes) = (pool.device_ptr(), pool.size());
         self.land(ctx, pool_base)?;
         self.hits_buf.read_bytes(&mut self.raw_hits)?;
         self.hits_buf.zero()?;
@@ -592,6 +616,13 @@ impl<D: Device> Pager<D> {
                 continue;
             };
             let stride = entry.spec.stride;
+            bound("swap delta", TABLE + hot * 8, 8, entry.spec.desc_size);
+            bound(
+                "swap slot",
+                entry.vram_offset + slot * stride,
+                stride,
+                pool_bytes,
+            );
             let desc_ptr = entry.desc_ptr;
             let host_base = entry.host_buf.device_ptr();
             // Point evicted expert back to its pinned host copy.
@@ -838,12 +869,17 @@ impl<D: Device> HostKv<D> {
                 pairs.iter().map(|&(v, h)| (v, h, 1)).collect()
             };
             for (v0, h0, len) in items {
-                let v_off = slot.form.offset(v0 as usize * elems);
-                if v_off + len * pbytes > span || h0 as usize + len > self.pages {
+                let elem_idx = (v0 as usize).checked_mul(elems)?;
+                let v_off = slot.form.offset(elem_idx);
+                let bytes = len.checked_mul(pbytes)?;
+                let v_end = v_off.checked_add(bytes)?;
+                if v_end > span || h0 as usize + len > self.pages {
                     return None;
                 }
-                let ptr = (self.host as usize + off + h0 as usize * pbytes) as *mut u8;
-                out.push((dev_base + v_off as u64, ptr, len * pbytes));
+                let host_at = off + h0 as usize * pbytes;
+                bound("page host", host_at, bytes, self.bytes);
+                let ptr = (self.host as usize + host_at) as *mut u8;
+                out.push((dev_base + v_off as u64, ptr, bytes));
             }
         }
         Some(out)
