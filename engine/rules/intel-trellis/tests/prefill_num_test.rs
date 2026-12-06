@@ -54,6 +54,9 @@ const DRIVERS: &str = r#"
 #define PRE_FRAG 4096u
 #define GUARD 128u
 #define SENT 0x7f807f80u
+#define WT_WORDS 4096u
+#define WT_HALF (256u * TRELLIS_K2)
+#define POISON 0x7f807f80u
 
 static unsigned rng = 2463534242u;
 
@@ -102,9 +105,54 @@ static int rot_main(uint rows) {
     return (bad == 0u && unwritten == 0u && spill == 0u) ? 0 : 1;
 }
 
+static uint gw[4096];
+static const uint *gexp;
+static const uchar *gb;
+static uint wt_sh[WT_WORDS];
+static __thread uint wt_v[WT_WORDS];
+static __thread uint tid, bad_v;
+static uint bad_of[THREADS];
+
+static void stage_pre(void) {
+    for (uint i = 0; i < WT_WORDS; i++) if (wt_v[i] != POISON) wt_sh[i] = wt_v[i];
+}
+
+static void stage_post(void) {
+    for (uint i = 0; i < WT_WORDS; i++) wt_v[i] = wt_sh[i];
+}
+
+static void *stage_run(void *arg) {
+    tid = (uint)(size_t)arg;
+    uint *wt = wt_v;
+    for (uint i = 0; i < WT_WORDS; i++) wt_v[i] = POISON;
+__STAGE__
+    bad_v = 0u;
+    for (uint i = 0; i < WT_HALF; i++)
+        if (wt_v[i] != gexp[i]) bad_v++;
+    bad_of[tid] = bad_v;
+    return 0;
+}
+
+static int stage_main(uint rows, const char *mode) {
+    uint nt = (rows + 63u) / 64u, ebase = strcmp(mode, "picked") == 0 ? 2048u : 0u;
+    gexp = gw + ebase;
+    gb = (const uchar *)gexp;
+    for (uint i = 0; i < 4096u; i++)
+        gw[i] = (0x3c00u + (next() & 0x01ffu)) | ((0x3c00u + ((next() >> 16) & 0x01ffu)) << 16u);
+    bar_pre = stage_pre; bar_post = stage_post;
+    uint total = 0u;
+    for (uint t = 0; t < nt; t++) {
+        for (uint i = 0; i < WT_WORDS; i++) wt_sh[i] = POISON;
+        spawn(stage_run);
+        for (uint i = 0; i < THREADS; i++) total += bad_of[i];
+    }
+    printf("stage rows=%u mode=%s tiles=%u k2=%u bad=%u\n", rows, mode, nt, (uint)TRELLIS_K2, total);
+    return total == 0u ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
-    (void)argc;
-    return rot_main((uint)atoi(argv[1]));
+    if (strcmp(argv[1], "rot") == 0) return rot_main((uint)atoi(argv[2]));
+    return stage_main((uint)atoi(argv[2]), argv[3]);
 }
 "#;
 
@@ -140,12 +188,73 @@ fn rot_block(src: &str) -> String {
     braced(&src[at..], "if (rot_out) {")
 }
 
+/// The initial weight staging plus its fence.
+fn stage_block(src: &str) -> String {
+    let store = "blk_store_k2(nw, tid, wt);";
+    let at = src.find("    uint nw[8];").expect("staging");
+    let tail = &src[at..];
+    let cut = tail.find(store).expect("staging store") + store.len();
+    let mut text = tail[..cut].to_string();
+    let mut rest = tail[cut..].trim_start();
+    while let Some(body) = rest.strip_prefix("//") {
+        rest = body.split_once('\n').map_or("", |(_, r)| r.trim_start());
+    }
+    if rest.starts_with("barrier(CLK_LOCAL_MEM_FENCE);") {
+        text.push_str("\n    barrier(CLK_LOCAL_MEM_FENCE);");
+    }
+    text
+}
+
+/// Rewrites `(uint4)(a, b, c, d)` into a compound literal.
+fn fix_ctors(body: &str) -> String {
+    let b = body.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i..].starts_with(b"(uint4)(") {
+            let open = i + 7;
+            let (mut depth, mut comma, mut j) = (0, false, open);
+            while j < b.len() {
+                match b[j] {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    b',' if depth == 1 => comma = true,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if comma {
+                out.push_str("(uint4){");
+                out.push_str(&body[open + 1..j]);
+                out.push('}');
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(b[i] as char);
+        i += 1;
+    }
+    out
+}
+
 /// The C file both harnesses compile.
 fn harness() -> String {
     let mut c = String::from(HEAD);
     c.push_str(&helper(PREFILL, "prep_pack"));
     c.push('\n');
-    c.push_str(&DRIVERS.replace("__ROT__", &rot_block(PREFILL)));
+    for name in ["blk_load_k2", "blk_store_k2"] {
+        c.push_str(&fix_ctors(&helper(PREFILL, name)));
+        c.push('\n');
+    }
+    let body = DRIVERS
+        .replace("__ROT__", &rot_block(PREFILL))
+        .replace("__STAGE__", &stage_block(PREFILL));
+    c.push_str(&body);
     c
 }
 
@@ -198,7 +307,7 @@ fn run(bin: &std::path::Path, args: &[&str]) -> String {
 fn rot_repack_round_trips() {
     let (dir, bin) = build("rot", &harness(), &["-DTRELLIS_K2=6"]);
     for rows in ["32", "64"] {
-        let text = run(&bin, &[rows]);
+        let text = run(&bin, &["rot", rows]);
         let want = format!("rot rows={rows} bad=0 unwritten=0 spill=0");
         assert!(text.contains(&want), "rows={rows}: repack mismatch: {text}");
     }
@@ -219,4 +328,25 @@ fn rot_repack_round_trips() {
         !RULE.contains("post: PTR_ROT_OUT"),
         "dense plans never pick the rotated epilogue"
     );
+}
+
+/// Staging, verbatim from the kernel, dense and picked.
+#[test]
+fn staging_is_fenced() {
+    assert!(
+        stage_block(PREFILL).contains("barrier(CLK_LOCAL_MEM_FENCE);"),
+        "intel_ptr_pre reads staged weights before a barrier"
+    );
+    let c = harness();
+    for k2 in ["4", "6", "8"] {
+        let flag = format!("-DTRELLIS_K2={k2}");
+        let (dir, bin) = build("stage", &c, &[&flag]);
+        for rows in ["32", "33", "40", "64"] {
+            for mode in ["dense", "picked"] {
+                let text = run(&bin, &["stage", rows, mode]);
+                assert!(text.contains("bad=0"), "rows={rows} {mode} k2={k2}: {text}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

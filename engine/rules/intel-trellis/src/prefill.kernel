@@ -493,6 +493,8 @@ kernel void INTEL_TRELLIS_PTR_PRE(global const float *xpre_f, global const uchar
     uint nw[8];
     blk_load_k2(gb, tid, nw);
     blk_store_k2(nw, tid, wt);
+    // Every thread reads weight words other threads staged above.
+    barrier(CLK_LOCAL_MEM_FENCE);
     uint buf = 0u;
     for (uint c0 = 0u; c0 < blk_total; c0++) {
         for (uint kh = 0u; kh < 2u; kh++) {
