@@ -5,7 +5,7 @@ use tessera_lower::{Backend, Draft, GUESS, Source, T, Tree};
 
 const KERNEL: &str = include_str!("delta.kernel");
 const INTEL_LACKS: &[Backend] = Backend::Intel.others();
-const THREADS: usize = 128;
+const THREADS: usize = 256;
 
 fn intel_delta(entry: &'static str) -> Source {
     Source::only(Backend::Intel, KERNEL, entry)

@@ -2,11 +2,12 @@
 
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 
-#define IDL_THREADS 128u
+#define IDL_THREADS 256u
 #define IDL_CHUNK 8u
 #define IDL_DEC_MAX 16u
 
 static inline float idl_grp_sum(float x) {
+    x += sub_group_shuffle_xor(x, 1u);
     x += sub_group_shuffle_xor(x, 2u);
     x += sub_group_shuffle_xor(x, 4u);
     x += sub_group_shuffle_xor(x, 8u);
@@ -29,9 +30,13 @@ static inline float4 idl_step4(
         float4 k4 = vload4(0, k_row + g);
         S[g + 0u] *= fade;
         S[g + 1u] *= fade;
+        p0 = fma(S[g + 0u], (float4)(k4.x), fma(S[g + 1u], (float4)(k4.y), p0));
+    }
+    #pragma unroll
+    for (uint g = 0u; g < i_per; g += 4u) {
+        float4 k4 = vload4(0, k_row + g);
         S[g + 2u] *= fade;
         S[g + 3u] *= fade;
-        p0 = fma(S[g + 0u], (float4)(k4.x), fma(S[g + 1u], (float4)(k4.y), p0));
         p1 = fma(S[g + 2u], (float4)(k4.z), fma(S[g + 3u], (float4)(k4.w), p1));
     }
     float4 chg = p0 + p1;
@@ -46,10 +51,15 @@ static inline float4 idl_step4(
         float4 q4 = vload4(0, q_row + g);
         S[g + 0u] = fma((float4)(k4.x), chg, S[g + 0u]);
         S[g + 1u] = fma((float4)(k4.y), chg, S[g + 1u]);
-        S[g + 2u] = fma((float4)(k4.z), chg, S[g + 2u]);
-        S[g + 3u] = fma((float4)(k4.w), chg, S[g + 3u]);
         r0 = fma(S[g + 0u], (float4)(q4.x), fma(S[g + 1u], (float4)(q4.y), r0));
-        r1 = fma(S[g + 2u], (float4)(q4.z), fma(S[g + 3u], (float4)(q4.w), r1));
+    }
+    #pragma unroll
+    for (uint g = 0u; g < i_per; g += 4u) {
+        float4 k4 = vload4(0, k_row + g);
+        float4 q4 = vload4(0, q_row + g);
+        S[g + 2u] = fma((float4)(k4.x), chg, S[g + 2u]);
+        S[g + 3u] = fma((float4)(k4.y), chg, S[g + 3u]);
+        r1 = fma(S[g + 2u], (float4)(q4.x), fma(S[g + 3u], (float4)(q4.y), r1));
     }
     float4 out = r0 + r1;
     out = (float4)(idl_grp_sum(out.x), idl_grp_sum(out.y),
@@ -107,7 +117,7 @@ kernel void NAME( \
 
 #define DEFINE_DELTA_CHUNK(NAME, DK, I_PER, DK4, C_STEP, K4_MASK, K4_SHIFT) \
 IDL_SIG(NAME) { \
-    local uint first_sg[8]; \
+    local uint first_sg[16]; \
     local uint sm_r[IDL_CHUNK]; \
     local uint sm_pos[IDL_CHUNK]; \
     local float sm_fade[IDL_CHUNK]; \
@@ -142,17 +152,16 @@ IDL_SIG(NAME) { \
     barrier(CLK_LOCAL_MEM_FENCE); \
     uint cursor = rows; \
     _Pragma("unroll") \
-    for (uint i = 0u; i < 8u; i++) { \
+    for (uint i = 0u; i < 16u; i++) { \
         cursor = min(cursor, first_sg[i]); \
     } \
     if (cursor >= rows) { \
         return; \
     } \
     uint kh = h / (heads / kv_heads); \
-    uint j_sub = lane & 1u; \
-    uint i_part = lane >> 1u; \
+    uint i_part = lane; \
     uint i_base = i_part * (I_PER); \
-    uint j_col = j_tile * 64u + sg * 8u + j_sub * 4u; \
+    uint j_col = j_tile * 64u + sg * 4u; \
     bool active_j = (j_col < width); \
     ulong state_base = (ulong)sh * (ulong)(DK) * (ulong)width; \
     float4 S[I_PER]; \
@@ -187,6 +196,7 @@ IDL_SIG(NAME) { \
         } \
         uint k4 = tid & (K4_MASK); \
         uint c0 = tid >> (K4_SHIFT); \
+        _Pragma("unroll 1") \
         for (uint c = c0; c < cnt; c += (C_STEP)) { \
             ulong kq_off = (ulong)(sm_r[c] * kv_heads + kh) * (ulong)(DK) + (ulong)(k4 * 4u); \
             vstore4(vload4(0, k + kq_off), 0, sm_k + c * (DK) + k4 * 4u); \
@@ -268,27 +278,26 @@ IDL_SIG(intel_delta_dec_128) {
     }
     uint k4 = tid & 31u;
     uint c0 = tid >> 5u;
-    for (uint c = c0; c < cnt; c += 4u) {
+    for (uint c = c0; c < cnt; c += 8u) {
         ulong kq_off = (ulong)(sm_r[c] * kv_heads + kh) * 128ul + (ulong)(k4 * 4u);
         vstore4(vload4(0, k + kq_off), 0, sm_k + c * 128u + k4 * 4u);
         vstore4(vload4(0, q + kq_off), 0, sm_q + c * 128u + k4 * 4u);
     }
-    uint j_sub = lane & 1u;
-    uint i_part = lane >> 1u;
-    uint i_base = i_part * 16u;
-    uint j_col = j_tile * 64u + sg * 8u + j_sub * 4u;
+    uint i_part = lane;
+    uint i_base = i_part * 8u;
+    uint j_col = j_tile * 64u + sg * 4u;
     bool active_j = (j_col < width);
     ulong state_base = (ulong)sh * 128ul * (ulong)width;
-    float4 S[16];
+    float4 S[8];
     if (active_j) {
         if (sm_pos[0] == 0u) {
             #pragma unroll
-            for (uint u = 0u; u < 16u; u++) {
+            for (uint u = 0u; u < 8u; u++) {
                 S[u] = (float4)(0.0f);
             }
         } else {
             #pragma unroll
-            for (uint u = 0u; u < 16u; u++) {
+            for (uint u = 0u; u < 8u; u++) {
                 S[u] = vload4(0, state + state_base + (ulong)(i_base + u) * (ulong)width + (ulong)j_col);
             }
         }
@@ -299,15 +308,15 @@ IDL_SIG(intel_delta_dec_128) {
     }
     uint prev = 0xFFFFFFFFu;
     float4 last4 = (float4)(0.0f);
-    IDL_RUN_STEPS(128u, 16u, (c > 0u))
+    IDL_RUN_STEPS(128u, 8u, (c > 0u))
     if (!store) {
         return;
     }
     #pragma unroll
-    for (uint u = 0u; u < 16u; u++) {
+    for (uint u = 0u; u < 8u; u++) {
         vstore4(S[u], 0, keep + state_base + (ulong)(i_base + u) * (ulong)width + (ulong)j_col);
     }
 }
 
-DEFINE_DELTA_CHUNK(intel_delta_128, 128u, 16u, 32u, 4u, 31u, 5u)
-DEFINE_DELTA_CHUNK(intel_delta_64, 64u, 8u, 16u, 8u, 15u, 4u)
+DEFINE_DELTA_CHUNK(intel_delta_128, 128u, 8u, 32u, 8u, 31u, 5u)
+DEFINE_DELTA_CHUNK(intel_delta_64, 64u, 4u, 16u, 16u, 15u, 4u)
