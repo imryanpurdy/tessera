@@ -652,20 +652,14 @@ kernel void INTEL_TRELLIS_PTR_PRE(global const float *xpre_f, global const uchar
     if (rot_out) {
         barrier(CLK_LOCAL_MEM_FENCE);
         global uint *dstp = (global uint *)out + ((ulong)t * nblk + ob) * PRE_FRAG;
-        uint g = sg & 7u;
-        uint h = sg >> 3;
+        // Same fragment layout prep_pack writes: one 4-ushort quad per thread.
+        uint row = sg * 4u + (lane >> 2u);
+        uint quad = (lane & 3u) << 1u;
         for (uint ks = 0u; ks < 8u; ks++) {
-            uint row = g * 8u + (lane >> 1);
-            uint kk = ks * 16u + h * 8u + (lane & 1u) * 8u;
-            local const ushort *sp = xrot + row * 128u + kk;
-            dstp[((ulong)ks * 64u + row) * 8u + (kk >> 1)] =
-                (uint)sp[0] | ((uint)sp[1] << 16u);
-            dstp[((ulong)ks * 64u + row) * 8u + (kk >> 1) + 1u] =
-                (uint)sp[2] | ((uint)sp[3] << 16u);
-            dstp[((ulong)ks * 64u + row) * 8u + (kk >> 1) + 2u] =
-                (uint)sp[4] | ((uint)sp[5] << 16u);
-            dstp[((ulong)ks * 64u + row) * 8u + (kk >> 1) + 3u] =
-                (uint)sp[6] | ((uint)sp[7] << 16u);
+            local const ushort *sp = xrot + row * 128u + ks * 16u + (lane & 3u) * 4u;
+            ulong woff = ((ulong)ks * 64u + row) * 8u + quad;
+            dstp[woff] = (uint)sp[0] | ((uint)sp[1] << 16u);
+            dstp[woff + 1u] = (uint)sp[2] | ((uint)sp[3] << 16u);
         }
     }
 }
