@@ -3,6 +3,7 @@ use tessera_intel_trellis as _;
 
 /// The kernel text these tests compile, verbatim.
 const PREFILL: &str = include_str!("../src/prefill.kernel");
+const COMMON: &str = include_str!("../src/trellis.kernel");
 /// The rules that pick the rotated epilogue.
 const RULE: &str = include_str!("../src/prefill.rs");
 /// OpenCL names and a mutex plus condvar barrier.
@@ -23,6 +24,11 @@ static inline void bar_wait(void) { pthread_mutex_lock(&bar_mu); int g = bar_gen
 static inline void wg_barrier(void) { if (bar_pre) bar_pre(); bar_wait(); if (bar_post) bar_post(); }
 #define barrier(x) wg_barrier()
 "#;
+/// Host bit-cast builtins over the kernel's own half converter.
+const SHIM: &str = r#"#define TRELLIS_BOOK 4
+static float half_to_f32(uint h); static inline float as_half(ushort h) { return half_to_f32(h); }
+static inline uint as_uint(float f) { uint u; memcpy(&u, &f, 4); return u; }
+static inline float as_float(uint u) { float f; memcpy(&f, &u, 4); return f; }"#;
 /// Both drivers, dispatched on the first argument.
 const DRIVERS: &str = r#"#define PRE_FRAG 4096u
 #define GUARD 128u
@@ -57,7 +63,18 @@ static int stage_main(uint rows, const char *mode) {
     for (uint k = 0; k < nt; k++) { for (uint i = 0; i < WT_WORDS; i++) wt_sh[i] = POISON; spawn(stage_run); for (uint i = 0; i < THREADS; i++) total += bad_of[i]; }
     printf("stage rows=%u mode=%s tiles=%u k2=%u bad=%u\n", rows, mode, nt, (uint)TRELLIS_K2, total); return total == 0u ? 0 : 1;
 }
-int main(int argc, char **argv) { return strcmp(argv[1], "rot") == 0 ? rot_main((uint)atoi(argv[2])) : stage_main((uint)atoi(argv[2]), argv[3]); }
+static uint dtw[WT_WORDS];
+static int dec_main(void) {
+    uint bad = 0u;
+    for (uint i = 0; i < WT_WORDS; i++) dtw[i] = next();
+    for (uint j = 0; j < 16u; j++) {
+        uint wc = 4u * TRELLIS_K2, s = tstart(j, TRELLIS_K2, TRELLIS_BOOK), h = s & 31u, q = s >> 5u;
+        uint w0 = dtw[q], w1 = dtw[q + 1u == wc ? 0u : q + 1u];
+        bad += as_uint(elem_val(dtw, j)) != as_uint(tweight((h ? (w0 << h) | (w1 >> (32u - h)) : w0) >> 12u, j & 1u, TRELLIS_BOOK));
+    }
+    printf("dec bad=%u\n", bad); return bad == 0u ? 0 : 1;
+}
+int main(int argc, char **argv) { return strcmp(argv[1], "rot") == 0 ? rot_main((uint)atoi(argv[2])) : strcmp(argv[1], "dec") == 0 ? dec_main() : stage_main((uint)atoi(argv[2]), argv[3]); }
 "#;
 
 /// The source between `marker` and its matching closing brace.
@@ -155,12 +172,18 @@ fn harness() -> String {
     let prep = braced(PREFILL, "static inline void prep_pack(");
     let load = fix_ctors(&braced(PREFILL, "static inline void blk_load_k2("));
     let store = fix_ctors(&braced(PREFILL, "static inline void blk_store_k2("));
+    let defs = &COMMON[COMMON.find("#define INTEL_TRELLIS_COMMON\n").unwrap() + 29
+        ..COMMON.find("// fp16 bits").unwrap()];
+    let mid = &COMMON
+        [COMMON.find("static inline float tf16(").unwrap()..COMMON.find("// Sum of two").unwrap()];
+    let code = &PREFILL[PREFILL.find("static inline float half_to_f32(").unwrap()
+        ..PREFILL.find("// Tile element order").unwrap()];
     let rot_at = PREFILL.rfind("    if (rot_out) {").expect("repack");
     let rot = braced(&PREFILL[rot_at..], "if (rot_out) {");
     let body = DRIVERS
         .replace("__ROT__", &rot)
         .replace("__STAGE__", &stage_block(PREFILL));
-    format!("{HEAD}{prep}\n{load}\n{store}\n{body}")
+    format!("{HEAD}{defs}\n{SHIM}\n{mid}\n{code}\n{prep}\n{load}\n{store}\n{body}")
 }
 /// Repack and prep_pack, verbatim from the kernel.
 #[test]
@@ -180,6 +203,11 @@ fn rot_repack() {
     assert!(PREFILL.contains("uint row = sg * 4u + (lane >> 2u);"));
     assert!(PREFILL.contains("uint quad = (lane & 3u) << 1u;"));
     assert!(RULE.contains("let gate_post = PTR_ROT_OUT") && !RULE.contains("post: PTR_ROT_OUT"));
+}
+/// BOOK_PMUL1X tiles decode on the e4m3 pair layout.
+#[test]
+fn book4_pair_decode() {
+    assert!(run_c("dec", &harness(), "-DTRELLIS_K2=6", &[&["dec"]])[0].contains("dec bad=0"));
 }
 /// Staging, verbatim from the kernel, dense and picked.
 #[test]

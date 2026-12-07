@@ -46,7 +46,8 @@ kernel void intel_trellis_mix(
         return;
     }
     uint b = meta[1u + 3u * t], off = meta[2u + 3u * t], nr = meta[3u + 3u * t];
-    uint raw = first + b;
+    uint raw = b;
+    (void)first;
     uint row = TRELLIS_TABLE + MIX_ROW * b;
     ulong at = *(global const ulong *)(w + row);
     uint k2 = 2u * (*(global const uint *)(w + row + 8u));

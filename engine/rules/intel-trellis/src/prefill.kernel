@@ -115,6 +115,9 @@ static inline float book_val(uint win, uint j) {
     uint z = st * T_MUL1;
     uint sum = (z & 255u) + ((z >> 8u) & 255u) + ((z >> 16u) & 255u) + (z >> 24u);
     return narrow_f32((float)(1024u + sum) * T_MUL1_SCALE + T_MUL1_OFFSET);
+#elif TRELLIS_BOOK == 4
+    // e4m3_pair layout, as decode.kernel reads it.
+    return tweight(win >> 12u, j & 1u, TRELLIS_BOOK);
 #else
     return tweight_fast(win >> 16u, j & 1u, TRELLIS_BOOK);
 #endif
@@ -122,7 +125,7 @@ static inline float book_val(uint win, uint j) {
 
 // One element of a staged 16x16 tile.
 static inline float elem_val(local const uint *tw, uint j) {
-#if (TRELLIS_BOOK == 2) || (TRELLIS_BOOK == 3)
+#if (TRELLIS_BOOK == 2) || (TRELLIS_BOOK == 3) || (TRELLIS_BOOK == 4)
     const uint ring = 128u * TRELLIS_K2;
     const uint wc = 4u * TRELLIS_K2;
     uint base = TRELLIS_K2 * ((j >> 1u) + 1u) + ring - 20u;
@@ -289,7 +292,8 @@ kernel void INTEL_TRELLIS_PTR_PREP(global const float *x, global const uint *met
     uint tid = get_local_id(0);
     if (tid < nr) sm_rids[tid] = order[off + tid] / repeat;
     barrier(CLK_LOCAL_MEM_FENCE);
-    uint e = first + b;
+    uint e = b;
+    (void)first;
     uint nblk = k >> 7;
     ulong slot_stride = (ulong)max_t * nblk * PRE_FRAG;
     ulong tile_off = ((ulong)t * nblk + c0) * PRE_FRAG;
@@ -367,7 +371,8 @@ static inline void stage_b_trellis(local uint *sb, local const uint *wt, uint u0
             sb[(ks * 8u + nb) * 128u + p * 16u + lane] = pack2_bf(v0, v1);
         }
 #else
-#if TRELLIS_K2 > 4u
+// The e4m3-narrowed codebook raises dequant register pressure like PMCGX.
+#if (TRELLIS_K2 > 4u) || (TRELLIS_BOOK == BOOK_PMUL1X)
 #pragma unroll 1
 #endif
         for (uint p = 0u; p < 8u; p++) {
@@ -452,7 +457,8 @@ kernel void INTEL_TRELLIS_PTR_PRE(global const float *xpre_f, global const uchar
         return;
     }
 
-    uint raw = first + b;
+    uint raw = b;
+    (void)first;
     uint ek;
     global const uchar *mat = expert_mat(w, n, k, bits, b, &ek);
     if (ek != TRELLIS_K2) return;
@@ -668,6 +674,7 @@ kernel void INTEL_TRELLIS_PTR_PRE(global const float *xpre_f, global const uchar
 
 // Weighted sum of per-expert partials into token outputs.
 __attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void INTEL_TRELLIS_PTR_MIX(global const float *part, global const float *wts,
                                   global float *out, uint total_rows, uint out_dim,
                                   uint k_top, uint flags) {

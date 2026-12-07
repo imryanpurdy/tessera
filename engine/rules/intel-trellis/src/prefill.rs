@@ -262,6 +262,7 @@ pub(crate) struct PickedPrep {
     pub count: usize,
     pub first: usize,
     pub repeat: usize,
+    pub su_firsts: [usize; 2],
     pub x_bf16: bool,
     pub k2: u32,
     pub book: u32,
@@ -285,7 +286,14 @@ fn ptr_prep_accepts(k: &PickedPrep, input: usize, form: &dyn Stored) -> bool {
 
 fn ptr_prep_launches(k: &PickedPrep, step: &Step) -> Vec<Launch> {
     let counts = [k.total_rows, k.hidden, k.count, k.repeat, k.first, PRE_BM];
-    prep_launch(step, 4, &counts, k.x_bf16, ptr_prep_shape(k))
+    let su = |i: usize| Arg::at(step.reads[i + 2], k.su_firsts[i] * k.hidden);
+    let mut args = vec![step.read(0), step.read(1), su(0), su(1)];
+    args.extend(counts.iter().map(|&c| Arg::count(c)));
+    args.push(Arg::value(&u32::from(k.x_bf16)));
+    vec![Launch {
+        args,
+        shape: ptr_prep_shape(k),
+    }]
 }
 
 fn ptr_prep_load(k: &PickedPrep, _: usize) -> Option<Load> {
@@ -329,6 +337,8 @@ pub(crate) struct PreMma {
     pub k: usize,
     pub count: usize,
     pub first: usize,
+    pub sv_first: usize,
+    pub aux_first: usize,
     pub bits: u32,
     pub turned: u32,
     pub post: u32,
@@ -389,6 +399,8 @@ fn pre_launches(k: &PreMma, step: &Step) -> Vec<Launch> {
         filler.clone()
     };
     let aux = if k.post & PTR_ROT_OUT != 0 {
+        Arg::at(step.reads[5], k.aux_first * k.n)
+    } else if k.post & PTR_MIX_OUT != 0 {
         step.read(5)
     } else {
         filler.clone()
@@ -412,7 +424,7 @@ fn pre_launches(k: &PreMma, step: &Step) -> Vec<Launch> {
     ];
     let mut args = reads(step, 2);
     args.push(meta);
-    args.push(step.read(3));
+    args.push(Arg::at(step.reads[3], k.sv_first * k.n));
     args.extend(tail);
     vec![Launch {
         args,
@@ -604,6 +616,8 @@ fn propose_dense_pre(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         k: plan.k,
         count: 1,
         first: 0,
+        sv_first: 0,
+        aux_first: 0,
         bits: plan.k2,
         turned: 1,
         post: PTR_TILE_OUT,
@@ -651,6 +665,8 @@ pub(crate) struct PickedPlan {
     pub count: usize,
     pub first: usize,
     pub repeat: usize,
+    pub su_firsts: [usize; 3],
+    pub sv_firsts: [usize; 3],
     pub k_top: usize,
     pub x_bf16: bool,
     pub out_bf16: bool,
@@ -685,6 +701,7 @@ pub(crate) fn picked_drafts(plan: &PickedPlan) -> Vec<Draft> {
         count: plan.count,
         first: plan.first,
         repeat: plan.repeat,
+        su_firsts: [plan.su_firsts[0], plan.su_firsts[1]],
         x_bf16: plan.x_bf16,
         k2: plan.gk2,
         book: plan.gbook,
@@ -695,6 +712,8 @@ pub(crate) fn picked_drafts(plan: &PickedPlan) -> Vec<Draft> {
         k: plan.hidden,
         count: plan.count,
         first: plan.first,
+        sv_first: plan.sv_firsts[0],
+        aux_first: 0,
         bits: plan.uk2,
         turned: 1,
         post: PTR_TILE_OUT,
@@ -712,6 +731,8 @@ pub(crate) fn picked_drafts(plan: &PickedPlan) -> Vec<Draft> {
         k: plan.hidden,
         count: plan.count,
         first: plan.first,
+        sv_first: plan.sv_firsts[1],
+        aux_first: plan.su_firsts[2],
         bits: plan.gk2,
         turned: 1,
         post: gate_post,
@@ -728,6 +749,8 @@ pub(crate) fn picked_drafts(plan: &PickedPlan) -> Vec<Draft> {
         k: plan.ffn,
         count: plan.count,
         first: plan.first,
+        sv_first: plan.sv_firsts[2],
+        aux_first: 0,
         bits: plan.dk2,
         turned: 1,
         post: 0,

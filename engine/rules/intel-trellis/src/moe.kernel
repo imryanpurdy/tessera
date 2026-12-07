@@ -45,7 +45,7 @@ kernel void intel_trellis_fc1(
     if (rid < first || rid - first >= count) {
         return;
     }
-    uint raw = rid, b = rid - first;
+    uint raw = rid - first, b = raw;
     bool x_bf = (flags & TRELLIS_X_BF16) != 0u;
     bool up_capf = (flags & TRELLIS_UP_CAP) != 0u;
     bool up_bf = (flags & TRELLIS_UP_BF16) != 0u;
@@ -59,14 +59,14 @@ kernel void intel_trellis_fc1(
     uint ust = (TRELLIS_UBOOK >= BOOK_PMCGX) ? 12u : 16u;
     uint gside = (*(global const uint *)(gw + 8u) & TRELLIS_SIDE_MASK);
     uint uside = (*(global const uint *)(uw + 8u) & TRELLIS_SIDE_MASK);
-    ulong gbase = twbase(gw, b, hidden, ffn, TRELLIS_GK2);
-    ulong ubase = twbase(uw, b, hidden, ffn, TRELLIS_UK2);
+    global const uchar *gbase = gw + twbase(gw, b, hidden, ffn, TRELLIS_GK2);
+    global const uchar *ubase = uw + twbase(uw, b, hidden, ffn, TRELLIS_UK2);
     local float sa[128];
     local float sa_u[128];
     local float sm[128];
     float gacc = 0.0f, uacc = 0.0f;
     for (uint cb = 0u; cb < hidden; cb += 128u) {
-        float xv = tloadf(x, (ulong)(rid / repeat) * hidden + cb + lid, x_bf);
+        float xv = tloadf(x, (ulong)(slot / repeat) * hidden + cb + lid, x_bf);
         sa[lid] = twht(xv * gsu[(ulong)raw * hidden + cb + lid], sm, lid);
         sa_u[lid] = twht(xv * usu[(ulong)raw * hidden + cb + lid], sm, lid);
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -144,8 +144,8 @@ kernel void intel_trellis_down(
         if (rid < first || rid - first >= count) {
             continue;
         }
-        uint raw = rid, b = rid - first;
-        ulong dbase = twbase(dw, b, ffn, out_dim, TRELLIS_DK2);
+        uint raw = rid - first, b = raw;
+        global const uchar *dbase = dw + twbase(dw, b, ffn, out_dim, TRELLIS_DK2);
         float sacc = 0.0f;
         for (uint cb = 0u; cb < ffn; cb += 128u) {
             sa[lid] = mid[(ulong)slot * ffn + cb + lid];
