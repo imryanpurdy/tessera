@@ -4,9 +4,10 @@ use crate::arx::{
 };
 use crate::p2p::{
     CROSS, CROSSOVER, HC_POST_BF16_ENTRY, HC_POST_ENTRY, LARGE_GRID, MAX_BYTES, ONE_SHOT_MAX,
-    RESIDENT_PAYLOAD, SLOT_BYTES, SUM_NORM_BF16_ENTRY, SUM_NORM_ENTRY, Schedule, ack_offset,
-    area_bytes, intel_sched, intel_source, pick, resident_ranges,
-    resolve_knobs as p2p_resolve_knobs, resolved_grids, source, spin_limit, wire_bytes,
+    SLOT_BYTES, SUM_NORM_BF16_ENTRY, SUM_NORM_ENTRY, Schedule, ack_offset, area_bytes,
+    fused_by_wire, intel_sched, intel_source, pick, resident_payload, resident_ranges,
+    resolve_knobs as p2p_resolve_knobs, resolved_grids, source, spin_limit, touched_ranges,
+    wire_bytes,
 };
 use tessera_device::{Backend, Options, flatten};
 use tessera_lower::Knobs;
@@ -34,20 +35,83 @@ fn fused_entries_are_intel_only() {
 }
 
 #[test]
-fn resident_ranges_cover_touched_bytes() {
-    let ranges = resident_ranges(4, RESIDENT_PAYLOAD);
-    // Two ring parities, four slots, payload + tail page, then the acks.
-    assert_eq!(ranges.len(), 2 * 4 * 2 + 1);
-    assert_eq!(ranges[0], (0, RESIDENT_PAYLOAD));
-    assert_eq!(ranges[1], (MAX_BYTES, 4096));
-    assert_eq!(ranges[2], (SLOT_BYTES, RESIDENT_PAYLOAD));
-    assert!(ranges.contains(&(4 * SLOT_BYTES, RESIDENT_PAYLOAD)));
-    assert_eq!(*ranges.last().unwrap(), (ack_offset(4), 4096));
-    let area = area_bytes(4);
-    for (off, len) in &ranges {
-        assert!(off + len <= area, "range {off}+{len} past {area}");
-        assert_eq!(off % 4096, 0, "range {off} is not page aligned");
+fn fused_kernels_follow_wire_not_io() {
+    let (f32_kernel, bf16_kernel) = (Some("sum_norm"), Some("sum_norm_bf16"));
+    // bf16 io over an f32 wire must not invoke a WIRE_BF16 kernel: the wire
+    // form picks the entry and the io form rides the sched bit.
+    assert_eq!(
+        fused_by_wire(&f32_kernel, &bf16_kernel, DType::F32),
+        Some(&"sum_norm")
+    );
+    assert_eq!(
+        fused_by_wire(&f32_kernel, &bf16_kernel, DType::Bf16),
+        Some(&"sum_norm_bf16")
+    );
+    assert_eq!(fused_by_wire(&f32_kernel, &bf16_kernel, DType::F16), None);
+    assert_eq!(fused_by_wire(&f32_kernel, &bf16_kernel, DType::Fp8), None);
+    let (missing, present): (Option<&str>, Option<&str>) = (None, Some("hc_post_bf16"));
+    assert_eq!(fused_by_wire(&missing, &present, DType::F32), None);
+    assert_eq!(
+        fused_by_wire(&missing, &present, DType::Bf16),
+        Some(&"hc_post_bf16")
+    );
+}
+
+#[test]
+fn resident_ranges_align_and_coalesce() {
+    let nr = 4u32;
+    let area = area_bytes(nr);
+    let payload = resident_payload(ONE_SHOT_MAX);
+    let touched = touched_ranges(nr, payload);
+    // The kernel page already aligns every range, so coalescing only merges
+    // the adjacent ones and covers exactly the touched bytes.
+    let touched_bytes: usize = touched.iter().map(|&(_, len)| len).sum();
+    let page4k = resident_ranges(nr, payload, 4096);
+    assert_eq!(
+        page4k.iter().map(|&(_, len)| len).sum::<usize>(),
+        touched_bytes
+    );
+    // 4 KiB up to the widest page zeVirtualMemQueryPageSize reports on Xe2.
+    for page in [4 * 1024, 64 * 1024, 2 * 1024 * 1024] {
+        let limit = area.next_multiple_of(page);
+        let ranges = resident_ranges(nr, payload, page);
+        assert!(!ranges.is_empty());
+        for pair in ranges.windows(2) {
+            assert!(
+                pair[0].0 + pair[0].1 < pair[1].0,
+                "page {page}: ranges touch"
+            );
+        }
+        for &(off, len) in &ranges {
+            assert_eq!(off % page, 0, "page {page}: start {off} unaligned");
+            assert_eq!(len % page, 0, "page {page}: len {len} unaligned");
+            assert!(off + len <= limit, "page {page}: {off}+{len} past {limit}");
+        }
+        for &(off, len) in &touched {
+            assert!(
+                ranges.iter().any(|&(a, l)| a <= off && off + len <= a + l),
+                "page {page}: touched {off}+{len} uncovered"
+            );
+        }
     }
+    // A whole-slot payload coalesces with its tail page, and slots sharing a
+    // page merge; the payload prefix never reaches the tail, so it cannot.
+    for page in [4 * 1024, 64 * 1024, 2 * 1024 * 1024] {
+        let whole = resident_ranges(nr, MAX_BYTES, page);
+        assert!(
+            whole.len() < touched.len(),
+            "page {page}: nothing coalesced"
+        );
+        assert!(
+            whole
+                .iter()
+                .any(|&(a, l)| a <= ack_offset(nr) && ack_offset(nr) + 4096 <= a + l),
+            "page {page}: ack block uncovered"
+        );
+    }
+    // Raising the one-shot knob keeps its one-shot pushes resident.
+    assert_eq!(resident_payload(ONE_SHOT_MAX), 2 * ONE_SHOT_MAX);
+    assert_eq!(resident_payload(ONE_SHOT_MAX * 2), 4 * ONE_SHOT_MAX);
 }
 
 #[test]

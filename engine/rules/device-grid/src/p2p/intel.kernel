@@ -368,15 +368,21 @@ static inline bool spin_ge(
     if (get_local_id(0) == 0u) {
         ulong spin = 1ul;
         uint steps = 1u;
+        // `spin` can advance by more than one per turn, so the cap is checked
+        // against an explicit counter instead of `spin & 255`.
+        ulong next_check = 256ul;
         while (load_acq_sys(p) < want) {
             if (load_fault(fault) != 0u) {
                 *stop = 1;
                 break;
             }
-            if ((spin & 255ul) == 0ul && max_spins != 0ul && spin > max_spins) {
-                cas_fault(fault, STATUS_TIMEOUT);
-                *stop = 1;
-                break;
+            if (spin >= next_check) {
+                next_check += 256ul;
+                if (max_spins != 0ul && spin > max_spins) {
+                    cas_fault(fault, STATUS_TIMEOUT);
+                    *stop = 1;
+                    break;
+                }
             }
             spin += spin_delay(spin, steps);
             steps = steps < P2P_SPIN_BACKOFF_MAX ? (steps << 1u) : P2P_SPIN_BACKOFF_MAX;

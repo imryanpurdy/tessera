@@ -131,6 +131,56 @@ fn fuse_ar_checks() {
     assert!(alias(8192, true, slot(2, 8192, true)).is_some());
     assert!(alias(8256, false, slot(2, 8256, false)).is_some());
 
+    // The fused kernel re-reads src while writing out and save, so either
+    // overlapping src corrupts the r == me summand.
+    let v_full = [1, 6144, v[2]];
+    let over_src = pl(
+        vec![
+            st(&[s0], s1, &[], ""),
+            st(
+                &[s1, s2, s3],
+                s0,
+                &[Slot::floats(4, 6144)],
+                "block_add_norm_save",
+            ),
+        ],
+        None,
+    );
+    assert!(
+        check_add_norm(
+            &over_src,
+            &over_src.steps[0],
+            1,
+            &over_src.steps[1],
+            &v_full,
+            p_id
+        )
+        .is_none()
+    );
+    let save_src = pl(
+        vec![
+            st(&[s0], s1, &[], ""),
+            st(
+                &[s1, s2, s3],
+                Slot::floats(4, 6144),
+                &[s0],
+                "block_add_norm_save",
+            ),
+        ],
+        None,
+    );
+    assert!(
+        check_add_norm(
+            &save_src,
+            &save_src.steps[0],
+            1,
+            &save_src.steps[1],
+            &v_full,
+            p_id
+        )
+        .is_none()
+    );
+
     // Three-slot direct schedule avoids consecutive and wrap-around reuse.
     for count in [2usize, 3, 4, 5, 17, 278] {
         let sched: Vec<usize> = (0..count).map(|i| direct_slot(i, count)).collect();
@@ -231,6 +281,15 @@ fn fuse_ar_hc_post_checks() {
         "intel_hc_post",
     );
     assert!(check_hc_post(&p, &p.steps[0], 1, &aliased, &vals, ptr).is_none());
+    // out overlapping the all-reduce source corrupts the fused re-read of
+    // the r == me summand, which the unfused consumer never does.
+    let over_src = st(
+        &[hyper, Slot::floats(1, hidden), inj],
+        src,
+        &[],
+        "intel_hc_post",
+    );
+    assert!(check_hc_post(&p, &p.steps[0], 1, &over_src, &vals, ptr).is_none());
     // Counts must describe the all-reduce output exactly.
     assert!(
         check_hc_post(

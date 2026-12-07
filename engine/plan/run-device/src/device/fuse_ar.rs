@@ -406,6 +406,11 @@ pub(super) fn check_add_norm(
     if rows.checked_mul(width) != Some(ar_out.len) || weight.len != width {
         return None;
     }
+    // The fused kernel re-reads `src` while writing `out` and `save`, which
+    // the unfused consumer never does, so overlapping them corrupts the sum.
+    if slot_overlaps(out, src) || save.is_some_and(|s| slot_overlaps(s, src)) {
+        return None;
+    }
     // Uncached BF16 re-reads residual, so overlapping save corrupts it.
     if save.zip(resid).is_some_and(|(s, r)| {
         slot_overlaps(s, r) && ((io_bf16 && width > 8192) || !slot_same(s, r))
@@ -515,8 +520,11 @@ pub(super) fn check_hc_post(
         return None;
     }
     // `inj` is read once per row; writing over it would corrupt later lanes.
+    // The fused kernel also re-reads `src` while writing `out`, so an
+    // overlapping `out` corrupts the r == me summand.
     if slot_overlaps(out, hyper)
         || slot_overlaps(out, inj)
+        || slot_overlaps(out, src)
         || !slot_dead_after(plan, next_i, ar_out)
     {
         return None;

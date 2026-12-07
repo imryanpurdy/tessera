@@ -731,6 +731,23 @@ impl Device for Context {
         unsafe { (self.0.api.evict)(self.0.context.raw(), self.0.device, ptr as *mut c_void, len) };
     }
 
+    fn resident_page(&self, size: usize) -> usize {
+        // zeContextMakeMemoryResident needs ranges aligned to the page size
+        // this query reports; a failed query falls back to the smallest
+        // Level Zero device page and residency stays best effort.
+        let state = &self.0;
+        let mut page = 0usize;
+        let queried = check(
+            unsafe { (state.api.page_size)(state.context.raw(), state.device, size, &mut page) },
+            "zeVirtualMemQueryPageSize",
+        );
+        if queried.is_ok() && page.is_power_of_two() {
+            page
+        } else {
+            64 * 1024
+        }
+    }
+
     fn stats(&self, kernel: &Kernel) -> Option<KernelStats> {
         let mut props = ze::KernelProps::default();
         check(
