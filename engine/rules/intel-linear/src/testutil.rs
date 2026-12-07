@@ -11,7 +11,7 @@ use tessera_lower::{Limits, Pick, Settings, Shape, View, lower};
 use tessera_run::{Run, open};
 pub use tessera_testkit::Noise;
 pub use tessera_testkit::graphs::{linear, ragged_delta, with_stage};
-use tessera_testkit::{cosine_f32, max_abs_diff, unit_keys};
+use tessera_testkit::{cosine_f32, delta_inputs, max_abs_diff};
 use tessera_trace::{EntryKind, Model, Port, Taps, TensorType, Weights};
 
 fn b70_limits(group_bytes: usize) -> Platform {
@@ -167,42 +167,14 @@ pub fn check_delta_parity(
     seed: u64,
     tol: f32,
 ) {
-    let [heads, kv, dk, dv] = dims;
+    let [_, _, dk, _] = dims;
     let g = ragged_delta(seqs, dims, 32);
     let mut draws = Noise(seed);
     let mut store = Store::default();
     let mut runner: Option<Box<dyn Run>> = None;
     for (slots, pos) in batches {
         let n = slots.len();
-        let q = unit_keys(vec![n, kv as usize, dk as usize], dk as usize, &mut draws);
-        let k = unit_keys(vec![n, kv as usize, dk as usize], dk as usize, &mut draws);
-        let v = Tensor::f32(
-            vec![n, heads as usize, dv as usize],
-            (0..n * heads as usize * dv as usize)
-                .map(|_| draws.draw())
-                .collect(),
-        );
-        let decay = Tensor::f32(
-            vec![n, heads as usize],
-            (0..n * heads as usize)
-                .map(|_| -draws.draw().abs())
-                .collect(),
-        );
-        let rate = Tensor::f32(
-            vec![n, heads as usize],
-            (0..n * heads as usize)
-                .map(|_| (draws.draw() + 1.0) * 0.5)
-                .collect(),
-        );
-        let inputs = [
-            q,
-            k,
-            v,
-            decay,
-            rate,
-            Tensor::u32(vec![n], slots.clone()),
-            Tensor::u32(vec![n], pos.clone()),
-        ];
+        let inputs = delta_inputs(dims, slots.clone(), pos.clone(), &mut draws);
         let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
         let plan = lower(&g, 0, &[(Seqs, seqs), (Rows, n as u64)], dev).unwrap();
         let want_entry = match (dk, n as u64) {
