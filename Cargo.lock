@@ -2793,6 +2793,7 @@ dependencies = [
  "tessera-linear",
  "tessera-lower",
  "tessera-mem",
+ "tessera-testkit",
 ]
 
 [[package]]
