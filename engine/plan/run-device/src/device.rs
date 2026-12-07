@@ -263,6 +263,41 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         launch: &Call,
         sub: Option<(Slot, u64)>,
     ) -> Result<(), Error> {
+        if std::env::var("TESSERA_CONVDBG").is_ok()
+            && self.base.plan.steps[step].kernel.name().contains("conv")
+        {
+            let mut dump = String::new();
+            for (i, a) in launch.args.iter().enumerate() {
+                match a {
+                    tessera_steps::Arg::Buffer(slot, ext) => dump.push_str(&format!(
+                        " a{i}=B(slot{},off{},len{},ext{:?},ptr{:x})",
+                        slot.buffer, slot.offset, slot.len, ext,
+                        self.buffer(*slot).device_ptr()
+                    )),
+                    tessera_steps::Arg::KeptHost(slot) => {
+                        dump.push_str(&format!(" a{i}=KH(slot{})", slot.buffer))
+                    }
+                    tessera_steps::Arg::Size(ext) => {
+                        dump.push_str(&format!(" a{i}=S({ext:?})"))
+                    }
+                    tessera_steps::Arg::Value(v) => {
+                        let u = if v.len() == 4 {
+                            u32::from_le_bytes([v[0], v[1], v[2], v[3]]) as usize
+                        } else {
+                            0
+                        };
+                        dump.push_str(&format!(" a{i}=V({u})"))
+                    }
+                }
+            }
+            eprintln!(
+                "CONVDBG fire plan={} step={step} name={} shape={:?} resident={}{dump}",
+                self.base.plan.id,
+                self.base.plan.steps[step].kernel.name(),
+                launch.shape,
+                self.resident[step]
+            );
+        }
         let left = self.gated.get();
         if left == 1 {
             self.ctx.release();

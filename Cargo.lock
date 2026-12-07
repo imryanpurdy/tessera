@@ -3071,6 +3071,7 @@ dependencies = [
  "tessera-device-grid",
  "tessera-engine",
  "tessera-engine-settings",
+ "tessera-frontend-settings",
  "tessera-graph",
  "tessera-interp",
  "tessera-lower",

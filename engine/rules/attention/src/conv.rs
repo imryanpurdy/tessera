@@ -452,6 +452,16 @@ fn rows_load(k: &ConvRows, _: usize) -> Option<Load> {
     Some(load)
 }
 
+fn convdbg(k: &ConvRows, ls: &[Launch]) {
+    if std::env::var("TESSERA_CONVDBG").is_ok() {
+        eprintln!(
+            "CONVDBG plan span={} seqs={} rows={:?} width={} taps={} dil={} dyn={} post={} keep={:?} launches={:#?}",
+            k.span, k.seqs, k.rows, k.width, k.taps, k.dilation, k.dynamic, k.post,
+            k.keeping, ls
+        );
+    }
+}
+
 fn rows_launches(k: &ConvRows, step: &Step) -> Vec<Launch> {
     let jobs = k.seqs * k.width;
     let rows = k.keeping.rows(k.rows);
@@ -477,10 +487,12 @@ fn rows_launches(k: &ConvRows, step: &Step) -> Vec<Launch> {
         shape: Shape::Line(jobs),
     };
     if !k.span {
+        convdbg(k, &[launch.clone()]);
         return vec![launch];
     }
     launch.args.push(Arg::count(1));
     if k.keeping == Keeping::Commits {
+        convdbg(k, &[launch.clone()]);
         return vec![launch];
     }
     // Every output first: the state launch may overwrite its reads.
@@ -489,6 +501,7 @@ fn rows_launches(k: &ConvRows, step: &Step) -> Vec<Launch> {
     outputs.args[9] = Arg::size(all);
     outputs.shape = Shape::line(all);
     *outputs.args.last_mut().expect("phase arg") = Arg::count(0);
+    convdbg(k, &[outputs.clone(), launch.clone()]);
     vec![outputs, launch]
 }
 
