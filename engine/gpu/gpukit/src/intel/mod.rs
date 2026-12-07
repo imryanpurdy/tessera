@@ -124,9 +124,6 @@ struct State {
     queues: Mutex<Queues>,
     ipc_exports: Mutex<Vec<ze::Export>>,
     context: Arc<Owned>,
-    /// The driver owning `device` and `context`. `zeVirtualMemQueryPageSize`
-    /// takes a driver handle, not a context, so it must outlive `Context::new`.
-    driver: Handle,
     device: Handle,
     group: u32,
     timer_hz: f64,
@@ -311,7 +308,6 @@ impl Context {
             queues,
             ipc_exports: Mutex::new(Vec::new()),
             context,
-            driver,
             device,
             group,
             timer_hz,
@@ -742,7 +738,9 @@ impl Device for Context {
         let state = &self.0;
         let mut page = 0usize;
         let queried = check(
-            unsafe { (state.api.page_size)(state.driver, state.device, size, &mut page) },
+            unsafe {
+                (state.api.page_size)(ze::Ctx(state.context.raw()), state.device, size, &mut page)
+            },
             "zeVirtualMemQueryPageSize",
         );
         if queried.is_ok() && page.is_power_of_two() {
@@ -907,14 +905,9 @@ pub fn cached_context() -> Result<&'static Context, Error> {
 
 #[cfg(test)]
 mod tests {
-    /// `zeVirtualMemQueryPageSize` is a driver-level query
-    /// `(hDriver, hDevice, size, *mut pageSize)`: handing it the context handle
-    /// fails the query, and residency then silently falls back to the smallest
-    /// page. Both handles are the same opaque `Handle`, so the type system
-    /// cannot catch the swap; the guard is that `State` retains the driver
-    /// `Context::new` enumerated, and that `resident_page` queries with it.
+    /// `zeVirtualMemQueryPageSize` takes a context handle, not a driver handle.
     #[test]
-    fn page_query_asks_the_driver() {
+    fn page_query_takes_context() {
         let src = include_str!("mod.rs");
         let body = src
             .split("fn resident_page")
@@ -923,12 +916,14 @@ mod tests {
             .expect("resident_page body");
         let tight: String = body.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
-            tight.contains("(state.api.page_size)(state.driver,state.device,size,&mutpage)"),
-            "the page query must pass the retained driver handle"
+            tight.contains(
+                "(state.api.page_size)(ze::Ctx(state.context.raw()),state.device,size,&mutpage)"
+            ),
+            "the page query must pass the context handle"
         );
         assert!(
-            !tight.contains("page_size)(state.context"),
-            "the page query must not pass the context handle"
+            !tight.contains("state.driver"),
+            "the page query must not pass a driver handle"
         );
         let state = src
             .split("struct State")
@@ -936,8 +931,19 @@ mod tests {
             .and_then(|rest| rest.split("impl Drop for State").next())
             .expect("State fields");
         assert!(
-            state.contains("driver: Handle,"),
-            "State must retain the driver handle past Context::new"
+            !state.contains("driver: Handle,"),
+            "State must not keep a driver handle to query with"
+        );
+        let Ok(ddi) = std::fs::read_to_string("/usr/include/level_zero/ze_ddi.h") else {
+            return;
+        };
+        let at = ddi
+            .find("ze_pfnVirtualMemQueryPageSize_t")
+            .expect("ddi entry");
+        let decl: String = ddi[at..].chars().take(200).collect();
+        assert!(
+            decl.contains("ze_context_handle_t"),
+            "the DDI entry takes a context handle"
         );
     }
 }
