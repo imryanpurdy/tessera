@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::LocalKey;
 
@@ -328,10 +328,6 @@ struct Inner<A: Api> {
     lane_events: Mutex<Vec<usize>>,
     /// Made on first use.
     gate: Mutex<Option<Gate<A>>>,
-    /// Tickets issued for queued async work on this context.
-    queued: AtomicU64,
-    /// Highest queued ticket known complete after `synchronize()`.
-    finished: AtomicU64,
 }
 
 // The driver is thread-safe. Calls set the device first.
@@ -386,8 +382,6 @@ impl<A: Api> Context<A> {
             lanes: Mutex::new(Vec::new()),
             lane_events: Mutex::new(Vec::new()),
             gate: Mutex::new(None),
-            queued: AtomicU64::new(0),
-            finished: AtomicU64::new(0),
         }))
     }
 
@@ -437,7 +431,6 @@ impl<A: Api> Context<A> {
 
     /// Waits for the default stream and active lane streams.
     pub fn synchronize(&self) -> Result<(), Error> {
-        let target = self.0.queued.load(Ordering::Acquire).min(u64::MAX - 1);
         let extra: Vec<usize> = self
             .0
             .lanes
@@ -450,9 +443,7 @@ impl<A: Api> Context<A> {
                 a.wait(s as Handle)?;
             }
             Ok(())
-        })?;
-        self.0.finished.fetch_max(target, Ordering::Release);
-        Ok(())
+        })
     }
 
     fn stream_of(&self, api: &A, lane: u8) -> Result<Handle, Error> {

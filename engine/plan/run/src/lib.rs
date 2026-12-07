@@ -15,9 +15,6 @@ mod overrides_test;
 pub mod rank;
 pub mod run;
 pub mod sizer;
-pub mod slice;
-#[cfg(test)]
-mod slice_test;
 pub mod testing;
 mod watch;
 
@@ -27,7 +24,6 @@ pub use loopback::Loopback;
 pub use overrides::{set_flattener, text as kernel_text};
 pub use rank::{AddNorm, Rank, RankRun, SliceOp, Sum, sum_wire};
 pub use run::{Base, Outcome, Reload, Run};
-pub use slice::{SliceOut, SlicedPlan};
 pub use tessera_engine_comm::{Backed, HostPool};
 pub use tessera_gpukit::device::KernelAttrs;
 pub use tessera_gpukit::sample::{Drawn, NO_DRAFT, SampleRow, VerifyRow};

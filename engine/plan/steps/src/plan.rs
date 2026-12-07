@@ -106,14 +106,6 @@ impl Step {
         self.kernel.launches(self)
     }
 
-    /// Returns `layer.<n>` prefix from a lowered step site.
-    pub fn layer_tag(site: Option<&str>) -> Option<&str> {
-        let head = site?.split(['@', ':']).next()?;
-        let rest = head.strip_prefix("layer.")?;
-        let end = rest.find('.').unwrap_or(rest.len());
-        (end > 0).then_some(&head[..6 + end])
-    }
-
     /// Bytes it reads and writes.
     pub fn bytes(&self) -> usize {
         let read: usize = self.reads.iter().map(|r| r.bytes()).sum();
@@ -318,9 +310,6 @@ pub struct Output {
     pub shape: Vec<usize>,
 }
 
-/// Layer boundary step and its live byte spans.
-pub type LayerLive = (usize, Vec<(u32, usize, usize)>);
-
 /// Equal plans run alike, whatever their ids.
 #[derive(Clone, Debug, Default, derive_more::PartialEq)]
 pub struct Plan {
@@ -363,9 +352,6 @@ pub struct Plan {
     pub outputs: Vec<Output>,
     /// Fixed plan row count, or `None` when runtime-bound.
     pub batch_rows: Option<u64>,
-    /// Exact SSA-live transient spans at layer boundaries.
-    #[partial_eq(skip)]
-    pub layer_live: Vec<LayerLive>,
 }
 
 static IDS: AtomicU64 = AtomicU64::new(1);

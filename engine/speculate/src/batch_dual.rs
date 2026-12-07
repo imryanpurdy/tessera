@@ -99,27 +99,12 @@ impl<'a> BatchMtp<'a> {
         }
     }
 
-    fn drop_sliced_growth(&mut self, before: usize) {
-        if self.has_sliced() && self.core.kept.as_ref().map_or(0, |k| k.pool_pages()) != before {
-            let idx = self.prefilling.iter().position(|s| s.sliced.is_some());
-            if let Some(seq) = idx.and_then(|i| self.prefilling.remove(i)) {
-                self.pause_prefill_seq(seq);
-            }
-        }
-    }
-
     pub(crate) fn ensure_pages(&mut self, rows: &[Row]) -> Result<(), Error> {
-        let before = self.core.kept.as_ref().map_or(0, |k| k.pool_pages());
-        let res = dual_ensure_pages(&mut self.core, self.drafter, rows);
-        self.drop_sliced_growth(before);
-        res
+        dual_ensure_pages(&mut self.core, self.drafter, rows)
     }
 
     pub(crate) fn ensure_slot_pages(&mut self, slot: u32, need: usize) -> Result<(), Error> {
-        let before = self.core.kept.as_ref().map_or(0, |k| k.pool_pages());
-        let res = dual_ensure_slot_pages(&mut self.core, self.drafter, slot, need);
-        self.drop_sliced_growth(before);
-        res
+        dual_ensure_slot_pages(&mut self.core, self.drafter, slot, need)
     }
 
     /// Pairs a dual-tapped target with DFlash and MTP drafters.

@@ -222,19 +222,7 @@ impl DraftCore {
         if feeds.len() != inputs.len() {
             return Err(RunError::InputCount.into());
         }
-        // Host writes run before queued D2D copies.
-        for (at, (slot, feed)) in inputs.iter().copied().zip(feeds).enumerate() {
-            match feed {
-                Some(tensor) => {
-                    if tensor.len() != slot.len || tensor.dtype() != slot.form.dtype() {
-                        return Err(RunError::InputShape(at).into());
-                    }
-                    self.runner.write(slot, tensor.view())?;
-                }
-                None if d2d.iter().any(|c| c.input == at) => {}
-                None => return Err(RunError::InputShape(at).into()),
-            }
-        }
+        // D2D copies run before host writes.
         for &copy in d2d {
             let slot = *inputs
                 .get(copy.input)
@@ -245,6 +233,18 @@ impl DraftCore {
                 return Err(RunError::InputShape(copy.input).into());
             }
             fill_d2d(&mut *self.runner, slot, copy)?;
+        }
+        for (at, (slot, feed)) in inputs.into_iter().zip(feeds).enumerate() {
+            match feed {
+                Some(tensor) => {
+                    if tensor.len() != slot.len || tensor.dtype() != slot.form.dtype() {
+                        return Err(RunError::InputShape(at).into());
+                    }
+                    self.runner.write(slot, tensor.view())?;
+                }
+                None if d2d.iter().any(|c| c.input == at) => {}
+                None => return Err(RunError::InputShape(at).into()),
+            }
         }
         let range = 0..self.runner.plan().steps.len();
         if wait {
