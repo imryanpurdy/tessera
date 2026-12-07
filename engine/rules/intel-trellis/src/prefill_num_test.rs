@@ -1,11 +1,11 @@
-use std::{fs, path::Path, process::Command};
-use tessera_intel_trellis as _;
+use crate::{COMMON as CRATE_COMMON, PREFILL as CRATE_PREFILL};
+use std::{fs, process::Command};
 
 /// The kernel text these tests compile, verbatim.
-const PREFILL: &str = include_str!("../src/prefill.kernel");
-const COMMON: &str = include_str!("../src/trellis.kernel");
+const PREFILL: &str = include_str!("prefill.kernel");
+const COMMON: &str = include_str!("trellis.kernel");
 /// The rules that pick the rotated epilogue.
-const RULE: &str = include_str!("../src/prefill.rs");
+const RULE: &str = include_str!("prefill.rs");
 /// OpenCL names and a mutex plus condvar barrier.
 const HEAD: &str = r#"#include <math.h>
 #include <pthread.h>
@@ -134,7 +134,7 @@ fn fix_ctors(body: &str) -> String {
 /// Compiles and runs one C harness command.
 fn run_c(tag: &str, c: &str, flag: &str, cases: &[&[&str]]) -> Vec<String> {
     let id = std::process::id();
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{tag}-{id}"));
+    let dir = tessera_testkit::scratch(&format!("{tag}-{id}"));
     fs::create_dir_all(&dir).unwrap();
     let (src, bin) = (dir.join("p.c"), dir.join("p"));
     fs::write(&src, c).unwrap();
@@ -203,6 +203,8 @@ fn rot_repack() {
     assert!(PREFILL.contains("uint row = sg * 4u + (lane >> 2u);"));
     assert!(PREFILL.contains("uint quad = (lane & 3u) << 1u;"));
     assert!(RULE.contains("let gate_post = PTR_ROT_OUT") && !RULE.contains("post: PTR_ROT_OUT"));
+    // The crate ships the very text these harnesses compile.
+    assert!(CRATE_PREFILL.contains(PREFILL) && CRATE_COMMON == COMMON);
 }
 /// BOOK_PMUL1X tiles decode on the e4m3 pair layout.
 #[test]

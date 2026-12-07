@@ -6,6 +6,8 @@ mod moe_decode;
 #[cfg(test)]
 mod plan_test;
 mod prefill;
+#[cfg(test)]
+mod prefill_num_test;
 mod tune;
 
 use tessera_device::Backend;
