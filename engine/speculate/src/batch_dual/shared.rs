@@ -2,10 +2,10 @@ use super::interleave::{Cooldown, Interleave};
 use crate::batch_spec::{ActiveSeq, Admitted, BatchCore};
 use crate::mtp_draft::MtpDrafter;
 use crate::spec_len::{CostModel, SpecLen};
-use tessera_engine_hooks::adaptive::{BatchAdaptive, SlotRates};
 use tessera_engine_hooks::{
     Error, ExactAdopt, Hooks, Kept, Lanes, Row, TapsBuf, TapsIn, VerifyOut,
 };
+use tessera_speculate_core::adaptive::{BatchAdaptive, SlotRates};
 
 /// Paged drafter peer synchronized with target kept KV growth.
 pub trait KeptPeer {
@@ -120,7 +120,9 @@ fn sync_kept_copies(
         )?;
         if !copies.is_empty() {
             core.target.copy_kept_pages(page, &copies, None)?;
-            peer.peer_copy_pages(page, &copies)?;
+            if peer.peer_lanes().is_some() {
+                peer.peer_copy_pages(page, &copies)?;
+            }
         }
         Ok(())
     })

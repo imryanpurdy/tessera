@@ -14,13 +14,13 @@ use crate::speculate::{Drafter, TapJob};
 use std::collections::VecDeque;
 use std::time::Instant;
 use tessera_engine_hooks::Sink;
-use tessera_engine_hooks::adaptive::{BatchAdaptive, ModeTokens, SlotRates};
-use tessera_engine_hooks::guide::spec::GuidedSeq;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
     EXACT_TAIL_SPLIT, Error, ExactAdopt, GumbelKey, Hooks, Request, Row, SlotSnaps, TapsBuf,
     TapsIn, TokenLogprob, VerifyRows,
 };
+use tessera_speculate_core::adaptive::{BatchAdaptive, ModeTokens, SlotRates};
+use tessera_speculate_core::guided::GuidedSeq;
 
 mod guided;
 
@@ -316,7 +316,7 @@ impl<'a> BatchDFlash<'a> {
         let can_spec = act
             .guided
             .as_ref()
-            .is_none_or(|g| g.can_speculate(self.core.target));
+            .is_none_or(|g| g.can_speculate(self.core.target, !act.request.fast_greedy()));
         let active_idx = self.active.len();
         let (slot, anchor, gumbel) = (act.slot, act.anchor, act.sampler.gumbel_key(0));
         self.drafter.ttt.reset_slot(slot);

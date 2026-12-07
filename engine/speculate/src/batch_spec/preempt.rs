@@ -5,12 +5,12 @@ use crate::batch_dual::{BatchDfSeq, taps_slice};
 use crate::draft_vocab::DraftVocabState;
 use crate::spec_loop::span;
 use crate::suffix::SuffixState;
-use tessera_engine_hooks::guide::spec::GuidedSeq;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
     Error, ExactAdopt, Request, Row, Sink, SlicedPrefill, TapsBuf, TapsSlice, VisualPrompt,
 };
 use tessera_lower::Wants;
+use tessera_speculate_core::guided::GuidedSeq;
 
 /// Decoding state preserved while a preempted `ActiveSeq` re-prefills its history.
 pub(crate) struct ResumeState {
@@ -396,14 +396,10 @@ impl BatchMtp<'_> {
         };
         let vram = skip / page;
         let local_hit = match self.core.target.kv_prefix_local(&tokens[..limit], skip) {
-            Some((tv, t_hit)) if tv == vram => {
-                if self.drafter.lanes().is_some() {
-                    match self.drafter.kv_prefix_local(tokens, skip) {
-                        Some((dv, d_hit)) if dv == vram => t_hit.min(d_hit),
-                        _ => 0,
-                    }
-                } else {
-                    t_hit
+            Some((tv, t_hit)) if tv == vram && self.drafter.lanes().is_some() => {
+                match self.drafter.kv_prefix_local(tokens, skip) {
+                    Some((dv, d_hit)) if dv == vram => t_hit.min(d_hit),
+                    _ => 0,
                 }
             }
             _ => 0,
