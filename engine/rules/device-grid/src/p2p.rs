@@ -437,6 +437,35 @@ pub(crate) fn fused_by_wire<'a, T>(
     }
 }
 
+/// Whether the fused `hc_post` consumer can execute `a`.
+///
+/// The one-shot push lays down whole vec4 columns and stores the remaining
+/// `n - base` elements as plain `f32` in the slot tail, while `hc_post_body`
+/// reads its peers scalar-wise (`norm_peer1`, one `ushort`/`float` per index)
+/// whenever `hidden % 4 != 0`. The two layouts only agree on a whole number of
+/// vec4 columns, so any other hidden width declines the fusion and the unfused
+/// all-reduce plus separate post-mix run instead. `check_hc_post` in the
+/// planner gates on the same condition.
+pub(crate) fn hc_post_fusable(a: &HcPostSum) -> bool {
+    let Some(len) = a.rows.checked_mul(a.hidden) else {
+        return false;
+    };
+    let Some(hyper_len) = a
+        .rows
+        .checked_mul(a.hc)
+        .and_then(|v| v.checked_mul(a.hidden))
+    else {
+        return false;
+    };
+    a.rows != 0
+        && a.hc != 0
+        && a.hidden != 0
+        && a.hidden.is_multiple_of(4)
+        && matches!(a.wire, DType::F32 | DType::Bf16)
+        && len <= u32::MAX as usize
+        && hyper_len <= u32::MAX as usize
+}
+
 /// How long drop waits for peers' final acks.
 const DRAIN: Duration = Duration::from_secs(2);
 
@@ -905,28 +934,12 @@ where
 
     /// Queues the fused all-reduce + hyper-connection post-mix, or declines.
     fn launch_hc_post(&mut self, a: HcPostSum) -> Result<bool, Error> {
-        if !self.fused_hc_post || self.broken {
+        if !self.fused_hc_post || self.broken || !hc_post_fusable(&a) {
             return Ok(false);
         }
         let Some(len) = a.rows.checked_mul(a.hidden) else {
             return Ok(false);
         };
-        let Some(hyper_len) = a
-            .rows
-            .checked_mul(a.hc)
-            .and_then(|v| v.checked_mul(a.hidden))
-        else {
-            return Ok(false);
-        };
-        if a.rows == 0
-            || a.hc == 0
-            || a.hidden == 0
-            || !matches!(a.wire, DType::F32 | DType::Bf16)
-            || len > u32::MAX as usize
-            || hyper_len > u32::MAX as usize
-        {
-            return Ok(false);
-        }
         let bytes = len * if a.io_bf16 { 2 } else { 4 };
         let wbytes = wire_bytes(len, a.wire);
         if wbytes > wire_chunk(a.wire) {

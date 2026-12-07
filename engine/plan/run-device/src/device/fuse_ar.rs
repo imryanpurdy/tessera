@@ -512,6 +512,12 @@ pub(super) fn check_hc_post(
     if rows == 0 || hc == 0 || hidden == 0 {
         return None;
     }
+    // The fused consumer reads peers vec4-wise, so a hidden width that is not
+    // a whole number of vec4 columns declines; `P2p::launch_hc_post` gates on
+    // the same condition, and the unfused consumer still runs either way.
+    if !hidden.is_multiple_of(4) {
+        return None;
+    }
     let hyper_len = rows.checked_mul(hc)?.checked_mul(hidden)?;
     if rows.checked_mul(hidden) != Some(ar_out.len)
         || hyper_len != hyper.len

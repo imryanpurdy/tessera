@@ -5,13 +5,14 @@ use crate::arx::{
 use crate::p2p::{
     CROSS, CROSSOVER, HC_POST_BF16_ENTRY, HC_POST_ENTRY, LARGE_GRID, MAX_BYTES, ONE_SHOT_MAX,
     SLOT_BYTES, SUM_NORM_BF16_ENTRY, SUM_NORM_ENTRY, Schedule, ack_offset, area_bytes,
-    fused_by_wire, intel_sched, intel_source, pick, resident_payload, resident_ranges,
-    resolve_knobs as p2p_resolve_knobs, resolved_grids, source, spin_limit, touched_ranges,
-    wire_bytes,
+    fused_by_wire, hc_post_fusable, intel_sched, intel_source, pick, resident_payload,
+    resident_ranges, resolve_knobs as p2p_resolve_knobs, resolved_grids, source, spin_limit,
+    touched_ranges, wire_bytes,
 };
 use tessera_device::{Backend, Options, flatten};
 use tessera_lower::Knobs;
 use tessera_mem::DType;
+use tessera_run::HcPostSum;
 
 #[test]
 fn fused_entries_are_intel_only() {
@@ -55,6 +56,47 @@ fn fused_kernels_follow_wire_not_io() {
         fused_by_wire(&missing, &present, DType::Bf16),
         Some(&"hc_post_bf16")
     );
+}
+
+#[test]
+fn fused_hc_post_requires_vec4_hidden() {
+    let args = |hidden| HcPostSum {
+        from: 1,
+        hyper: 2,
+        inj: 3,
+        out: 4,
+        rows: 2,
+        hc: 4,
+        hidden,
+        flags: 0,
+        wire: DType::F32,
+        io_bf16: false,
+    };
+    // The push writes whole vec4 columns, so those widths fuse.
+    assert!(hc_post_fusable(&args(6144)));
+    assert!(hc_post_fusable(&args(4)));
+    // A width that is not a multiple of four would have the scalar peer read
+    // reinterpret the f32 tail the push wrote; decline to the unfused path.
+    assert!(!hc_post_fusable(&args(6143)));
+    assert!(!hc_post_fusable(&args(1)));
+    assert!(!hc_post_fusable(&args(0)));
+    // The remaining declines match the launch gate.
+    let mut rows = args(6144);
+    rows.rows = 0;
+    assert!(!hc_post_fusable(&rows));
+    let mut hc = args(6144);
+    hc.hc = 0;
+    assert!(!hc_post_fusable(&hc));
+    let mut wire = args(6144);
+    wire.wire = DType::F16;
+    assert!(!hc_post_fusable(&wire));
+    // Counts the kernel passes as u32 must fit.
+    let mut huge = args(4096);
+    huge.rows = 1 << 21;
+    assert!(!hc_post_fusable(&huge));
+    assert!(hc_post_fusable(&args(4096)));
+    // An overflowing length declines instead of wrapping into the launch.
+    assert!(!hc_post_fusable(&args(usize::MAX)));
 }
 
 #[test]

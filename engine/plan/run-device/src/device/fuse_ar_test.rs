@@ -218,6 +218,45 @@ fn fuse_ar_checks() {
 }
 
 #[test]
+fn fuse_ar_hc_post_requires_vec4_hidden() {
+    let slot = |b, w, bf16| Slot {
+        form: if bf16 { BF16_FORM } else { F32_FORM },
+        ..Slot::floats(b, w)
+    };
+    let ptr = |s: Slot| s.buffer as u64 + 10;
+    let hc = 4usize;
+    let case = |hidden: usize| {
+        let (src, ar) = (slot(0, hidden, false), slot(1, hidden, false));
+        let (hyper, inj, out) = (
+            slot(2, hc * hidden, false),
+            slot(3, hc, false),
+            slot(4, hc * hidden, false),
+        );
+        let p = pl(
+            vec![
+                st(&[src], ar, &[], ""),
+                st(&[hyper, ar, inj], out, &[], "intel_hc_post"),
+            ],
+            None,
+        );
+        (p, [1u32, hc as u32, hidden as u32])
+    };
+    // A whole number of vec4 columns: the layout the fused consumer reads.
+    let (p, vals) = case(6144);
+    assert_eq!(
+        check_hc_post(&p, &p.steps[0], 1, &p.steps[1], &vals, ptr).map(|g| g.hidden),
+        Some(6144)
+    );
+    // `hidden % 4 != 0` declines so the planner and `P2p::launch_hc_post`
+    // agree: the fused peer read would reinterpret the f32 tail the push
+    // wrote, so the plan keeps the unfused all-reduce plus separate post-mix.
+    let (p, vals) = case(6143);
+    assert!(check_hc_post(&p, &p.steps[0], 1, &p.steps[1], &vals, ptr).is_none());
+    let (p, vals) = case(1);
+    assert!(check_hc_post(&p, &p.steps[0], 1, &p.steps[1], &vals, ptr).is_none());
+}
+
+#[test]
 fn fuse_ar_hc_post_checks() {
     let slot = |b, w, bf16| Slot {
         form: if bf16 { BF16_FORM } else { F32_FORM },
