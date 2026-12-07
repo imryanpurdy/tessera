@@ -3,12 +3,52 @@ use crate::arx::{
     resolve_knobs as arx_resolve_knobs, sum_chunk, use_pipe_gather, use_single_lane,
 };
 use crate::p2p::{
-    CROSS, CROSSOVER, LARGE_GRID, SLOT_BYTES, Schedule, ack_offset, area_bytes, intel_source, pick,
+    CROSS, CROSSOVER, HC_POST_BF16_ENTRY, HC_POST_ENTRY, LARGE_GRID, MAX_BYTES, ONE_SHOT_MAX,
+    RESIDENT_PAYLOAD, SLOT_BYTES, SUM_NORM_BF16_ENTRY, SUM_NORM_ENTRY, Schedule, ack_offset,
+    area_bytes, intel_sched, intel_source, pick, resident_ranges,
     resolve_knobs as p2p_resolve_knobs, resolved_grids, source, spin_limit, wire_bytes,
 };
 use tessera_device::{Backend, Options, flatten};
 use tessera_lower::Knobs;
 use tessera_mem::DType;
+
+#[test]
+fn fused_entries_are_intel_only() {
+    let intel = intel_source();
+    for entry in [
+        SUM_NORM_ENTRY,
+        SUM_NORM_BF16_ENTRY,
+        HC_POST_ENTRY,
+        HC_POST_BF16_ENTRY,
+    ] {
+        assert!(
+            intel.contains(entry),
+            "{entry} missing from the Intel source"
+        );
+        assert!(
+            !source().contains(entry),
+            "{entry} leaked into the CUDA source"
+        );
+    }
+    assert!(intel.contains("#ifdef P2P_INTEL"));
+}
+
+#[test]
+fn resident_ranges_cover_touched_bytes() {
+    let ranges = resident_ranges(4, RESIDENT_PAYLOAD);
+    // Two ring parities, four slots, payload + tail page, then the acks.
+    assert_eq!(ranges.len(), 2 * 4 * 2 + 1);
+    assert_eq!(ranges[0], (0, RESIDENT_PAYLOAD));
+    assert_eq!(ranges[1], (MAX_BYTES, 4096));
+    assert_eq!(ranges[2], (SLOT_BYTES, RESIDENT_PAYLOAD));
+    assert!(ranges.contains(&(4 * SLOT_BYTES, RESIDENT_PAYLOAD)));
+    assert_eq!(*ranges.last().unwrap(), (ack_offset(4), 4096));
+    let area = area_bytes(4);
+    for (off, len) in &ranges {
+        assert!(off + len <= area, "range {off}+{len} past {area}");
+        assert_eq!(off % 4096, 0, "range {off} is not page aligned");
+    }
+}
 
 #[test]
 fn p2p_kernel_flattens() {
@@ -85,6 +125,22 @@ fn p2p_layout_and_schedule() {
             "elems={elems} wire={wire:?}"
         );
     }
+}
+
+#[test]
+fn one_shot_select() {
+    let c = ONE_SHOT_MAX;
+    assert_eq!(intel_sched(true, 0, 1, 4, c, c), 4);
+    assert_eq!(intel_sched(true, 0, 1, 4, c + 1, c), 2);
+    assert_eq!(intel_sched(true, 0, 1, 4, 5120, 0), 2);
+    assert_eq!(intel_sched(true, 0, LARGE_GRID, 4, 5120, c), 2);
+    assert_eq!(intel_sched(true, 2, 1, 4, 5120, c), 2);
+    assert_eq!(intel_sched(true, 0, 1, 8, 5120, c), 2);
+    assert_eq!(intel_sched(false, 0, 1, 4, 5120, c), 0);
+    assert_eq!(
+        p2p_resolve_knobs(&Knobs::default(), "sm_121").one_shot_max,
+        c
+    );
 }
 
 #[test]

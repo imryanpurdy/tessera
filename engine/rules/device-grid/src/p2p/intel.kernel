@@ -345,12 +345,30 @@ static inline void store_peer4(ulong slot_ptr, uint j, float4 v, const uint wire
     ((__global float4*)slot_ptr)[j] = v;
 }
 
+// Upper bound on the delay inserted between two peer-flag polls.
+#define P2P_SPIN_BACKOFF_MAX 64u
+
+// Delays the next peer-flag poll so a long wait stops hammering the
+// PCIe/memory fabric with sys-scope acquire loads. The chain is a serialized
+// 64-bit dependency seeded from a runtime value, so IGC keeps it without
+// inline asm, scratch memory or volatile spills; the high bit feeds the poll
+// counter, which keeps the chain observable.
+static inline ulong spin_delay(ulong spin, uint steps) {
+    ulong acc = spin | 1ul;
+    for (uint i = 0u; i < steps; i++) {
+        acc = acc * 6364136223846793005ul + 1442695040888963407ul;
+    }
+    return acc >> 63u;
+}
+
 // Thread 0 spins to want or the spin cap.
 static inline bool spin_ge(
     __global const ulong* p, ulong want, ulong max_spins,
     __global uint* fault, __local int* stop) {
     if (get_local_id(0) == 0u) {
-        for (ulong spin = 1ul; load_acq_sys(p) < want; spin++) {
+        ulong spin = 1ul;
+        uint steps = 1u;
+        while (load_acq_sys(p) < want) {
             if (load_fault(fault) != 0u) {
                 *stop = 1;
                 break;
@@ -360,6 +378,9 @@ static inline bool spin_ge(
                 *stop = 1;
                 break;
             }
+            spin += spin_delay(spin, steps);
+            steps = steps < P2P_SPIN_BACKOFF_MAX ? (steps << 1u) : P2P_SPIN_BACKOFF_MAX;
+            spin++;
         }
     }
     work_group_barrier(CLK_LOCAL_MEM_FENCE);

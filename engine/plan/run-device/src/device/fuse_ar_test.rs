@@ -1,4 +1,4 @@
-use super::fuse_ar::{bind_args, check_add_norm, direct_slot, slot_dead_after};
+use super::fuse_ar::{bind_args, check_add_norm, check_hc_post, direct_slot, slot_dead_after};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::kernels::AllReduce;
 use tessera_lower::{
@@ -165,4 +165,99 @@ fn fuse_ar_checks() {
         })
         .collect();
     assert_eq!(ptrs, vec![0x3000, 0x8000_0000 + 32]);
+}
+
+#[test]
+fn fuse_ar_hc_post_checks() {
+    let slot = |b, w, bf16| Slot {
+        form: if bf16 { BF16_FORM } else { F32_FORM },
+        ..Slot::floats(b, w)
+    };
+    let (hidden, hc) = (6144usize, 4usize);
+    let vals = [1u32, hc as u32, hidden as u32];
+    let ptr = |s: Slot| s.buffer as u64 + 10;
+    let case = |hyper_b, y_b, inj_b, out_b| {
+        let src = slot(0, hidden, y_b);
+        let ar = slot(1, hidden, y_b);
+        let hyper = slot(2, hc * hidden, hyper_b);
+        let inj = slot(3, hc, inj_b);
+        let out = slot(4, hc * hidden, out_b);
+        let p = pl(
+            vec![
+                st(&[src], ar, &[], ""),
+                st(&[hyper, ar, inj], out, &[], "intel_hc_post"),
+            ],
+            None,
+        );
+        (p, (src, hyper, inj, out))
+    };
+    // Uniform f32: flags 0, three counts.
+    let (p, (_, _, _, _)) = case(false, false, false, false);
+    let g = check_hc_post(&p, &p.steps[0], 1, &p.steps[1], &vals, ptr).unwrap();
+    assert_eq!(
+        (
+            g.from, g.hyper, g.inj, g.out, g.rows, g.hc, g.hidden, g.flags, g.io_bf16, g.wire
+        ),
+        (10, 12, 13, 14, 1, hc, hidden, 0, false, DType::F32)
+    );
+    // Uniform bf16: flags 0xF, three counts.
+    let (p, _) = case(true, true, true, true);
+    let g = check_hc_post(&p, &p.steps[0], 1, &p.steps[1], &vals, ptr).unwrap();
+    assert_eq!((g.flags, g.io_bf16), (0xF, true));
+    // Mixed hyper/out bf16 over f32 injection needs the flags argument.
+    let (p, _) = case(true, true, false, true);
+    assert!(check_hc_post(&p, &p.steps[0], 1, &p.steps[1], &vals, ptr).is_none());
+    let mut four = vals.to_vec();
+    four.push(0b1011);
+    let g = check_hc_post(&p, &p.steps[0], 1, &p.steps[1], &four, ptr).unwrap();
+    assert_eq!(g.flags, 0b1011);
+    four[3] = 0;
+    assert!(check_hc_post(&p, &p.steps[0], 1, &p.steps[1], &four, ptr).is_none());
+    // y must be the all-reduce output slot.
+    let (p, (src, hyper, inj, out)) = case(false, false, false, false);
+    let swapped = st(&[hyper, inj, src], out, &[], "intel_hc_post");
+    assert!(check_hc_post(&p, &p.steps[0], 1, &swapped, &vals, ptr).is_none());
+    // inj written through the same slot as out would corrupt later lanes.
+    let inj_alias = Slot {
+        buffer: 4,
+        offset: 0,
+        len: hc,
+        ..inj
+    };
+    let aliased = st(
+        &[hyper, Slot::floats(1, hidden), inj_alias],
+        out,
+        &[],
+        "intel_hc_post",
+    );
+    assert!(check_hc_post(&p, &p.steps[0], 1, &aliased, &vals, ptr).is_none());
+    // Counts must describe the all-reduce output exactly.
+    assert!(
+        check_hc_post(
+            &p,
+            &p.steps[0],
+            1,
+            &p.steps[1],
+            &[1, hc as u32, hidden as u32 - 4],
+            ptr
+        )
+        .is_none()
+    );
+    assert!(
+        check_hc_post(
+            &p,
+            &p.steps[0],
+            1,
+            &p.steps[1],
+            &[1, hc as u32 + 1, hidden as u32],
+            ptr
+        )
+        .is_none()
+    );
+    // A plain hc_post (not the Intel fused entry) never matches.
+    let other = st(&[hyper, Slot::floats(1, hidden), inj], out, &[], "hc_post");
+    assert!(check_hc_post(&p, &p.steps[0], 1, &other, &vals, ptr).is_none());
+    // A live all-reduce output blocks the fold.
+    let live = pl(p.steps, Some(Slot::floats(1, hidden)));
+    assert!(check_hc_post(&live, &live.steps[0], 1, &live.steps[1], &vals, ptr).is_none());
 }

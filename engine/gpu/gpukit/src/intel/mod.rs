@@ -708,6 +708,29 @@ impl Device for Context {
         unsafe { (self.0.api.ipc_close)(self.0.context.raw(), ptr as *const c_void) };
     }
 
+    fn make_resident(&self, ptr: u64, len: usize) -> Result<(), Error> {
+        // The pointer must not be in flight; at import time nothing is.
+        let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
+        queues.wait(self.0.api)?;
+        check(
+            unsafe {
+                (self.0.api.make_resident)(
+                    self.0.context.raw(),
+                    self.0.device,
+                    ptr as *mut c_void,
+                    len,
+                )
+            },
+            "zeContextMakeMemoryResident",
+        )
+    }
+
+    fn evict(&self, ptr: u64, len: usize) {
+        let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = queues.wait(self.0.api);
+        unsafe { (self.0.api.evict)(self.0.context.raw(), self.0.device, ptr as *mut c_void, len) };
+    }
+
     fn stats(&self, kernel: &Kernel) -> Option<KernelStats> {
         let mut props = ze::KernelProps::default();
         check(

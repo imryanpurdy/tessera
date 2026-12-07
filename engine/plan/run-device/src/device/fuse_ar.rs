@@ -9,7 +9,7 @@ use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_lower::kernels::AllReduce;
 use tessera_lower::{Arg, Extent, Plan, Slot, Step};
 use tessera_run::rank::{Sum, wire};
-use tessera_run::{AddNorm, Error};
+use tessera_run::{AddNorm, Error, HcPostSum};
 
 pub(super) fn slot_overlaps(a: Slot, b: Slot) -> bool {
     a.buffer == b.buffer && a.start() < b.start() + b.bytes() && b.start() < a.start() + a.bytes()
@@ -56,6 +56,17 @@ pub(super) fn run_cross<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
             args.from = p;
         }
         if grid.sum_add_norm(args)? {
+            return Ok(Some(next_rel));
+        }
+    }
+    if !sync.has_wait(at + 1)
+        && direct.write_subst(at + 1).is_none()
+        && let Some((next_rel, mut args)) = match_hc_post(runner, order, at)?
+    {
+        if let Some(p) = direct.ar_from(at) {
+            args.from = p;
+        }
+        if grid.sum_hc_post(args)? {
             return Ok(Some(next_rel));
         }
     }
@@ -296,14 +307,7 @@ pub(super) fn match_add_norm_pair<D: Device + Launch<Kernel = <D as Device>::Ker
     let Some(&(next_rel, Some(next_i), next)) = order.get(norm_at) else {
         return Ok(None);
     };
-    if (!split_lane0 && next.lane != step.lane)
-        || (split_lane0 && next.lane != 0)
-        || runner.resident[next_i]
-        || runner.step_marked[next_i]
-        || next.kernel.crosses()
-        || next.kernel.staged().is_some()
-        || runner.has_override(next_i)
-    {
+    if !fusable_next(runner, step, next, next_i, split_lane0) {
         return Ok(None);
     }
     let launches = runner.base.launches(next_i)?;
@@ -313,6 +317,29 @@ pub(super) fn match_add_norm_pair<D: Device + Launch<Kernel = <D as Device>::Ker
     let vals: Vec<u32> = launches[0].args.iter().filter_map(Arg::u32).collect();
     let ptr = |s: Slot| runner.buffer(s).device_ptr() + s.at(0) as u64;
     Ok(check_add_norm(&runner.base.plan, step, next_i, next, &vals, ptr).map(|a| (next_rel, a)))
+}
+
+/// Gates shared by every consumer the peephole may fold into an all-reduce.
+/// `split_lane0` requires the consumer on lane 0 (the split-phase wait lane)
+/// instead of on the all-reduce's own lane.
+fn fusable_next<D: Device>(
+    runner: &Runner<D>,
+    step: &Step,
+    next: &Step,
+    next_i: usize,
+    split_lane0: bool,
+) -> bool {
+    let lane_ok = if split_lane0 {
+        next.lane == 0
+    } else {
+        next.lane == step.lane
+    };
+    lane_ok
+        && !runner.resident[next_i]
+        && !runner.step_marked[next_i]
+        && !next.kernel.crosses()
+        && next.kernel.staged().is_none()
+        && !runner.has_override(next_i)
 }
 
 pub(super) fn check_add_norm(
@@ -396,6 +423,114 @@ pub(super) fn check_add_norm(
         eps,
         wire: wire(step),
         w_bf16,
+        io_bf16,
+    })
+}
+
+/// The Intel hyper-connection post-mix kernel: the real all-reduce consumer on
+/// Flash-Next and GLM-5.3-Flash.
+const HC_POST: &str = "intel_hc_post";
+
+/// Matches an `AllReduce` followed by an Intel hyper-connection post-mix.
+pub(super) fn match_hc_post<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
+    runner: &Runner<D>,
+    order: &[(usize, Option<usize>, &Step)],
+    at: usize,
+) -> Result<Option<(usize, HcPostSum)>, Error> {
+    let (_, Some(_), step) = order[at] else {
+        return Ok(None);
+    };
+    if step.kernel.name() != AllReduce::NAME || step.reads.len() != 1 {
+        return Ok(None);
+    }
+    let Some(&(next_rel, Some(next_i), next)) = order.get(at + 1) else {
+        return Ok(None);
+    };
+    if next.kernel.name() != HC_POST || !fusable_next(runner, step, next, next_i, false) {
+        return Ok(None);
+    }
+    let launches = runner.base.launches(next_i)?;
+    if launches.len() != 1 {
+        return Ok(None);
+    }
+    let vals: Vec<u32> = launches[0].args.iter().filter_map(Arg::u32).collect();
+    let ptr = |s: Slot| runner.buffer(s).device_ptr() + s.at(0) as u64;
+    Ok(check_hc_post(&runner.base.plan, step, next_i, next, &vals, ptr).map(|a| (next_rel, a)))
+}
+
+pub(super) fn check_hc_post(
+    plan: &Plan,
+    step: &Step,
+    next_i: usize,
+    next: &Step,
+    vals: &[u32],
+    ptr: impl Fn(Slot) -> u64,
+) -> Option<HcPostSum> {
+    if next.kernel.name() != HC_POST || next.reads.len() != 3 || !next.also.is_empty() {
+        return None;
+    }
+    let (src, ar_out) = (step.reads[0], step.write);
+    let io_bf16 = match (src.form.name(), ar_out.form.name()) {
+        ("f32", "f32") => false,
+        ("bf16", "bf16") => true,
+        _ => return None,
+    };
+    let io_name = if io_bf16 { "bf16" } else { "f32" };
+    // `intel_hc_post` launches `(hyper, y, inj)`; `y` is the all-reduce output.
+    let (hyper, y, inj) = (next.reads[0], next.reads[1], next.reads[2]);
+    if !slot_same(y, ar_out) || y.form.name() != io_name {
+        return None;
+    }
+    let out = next.write;
+    let bf = |name: &str| match name {
+        "f32" => Some(false),
+        "bf16" => Some(true),
+        _ => None,
+    };
+    let (hyper_b, inj_b, out_b) = (
+        bf(hyper.form.name())?,
+        bf(inj.form.name())?,
+        bf(out.form.name())?,
+    );
+    let flags = u8::from(hyper_b)
+        | (u8::from(io_bf16) << 1)
+        | (u8::from(inj_b) << 2)
+        | (u8::from(out_b) << 3);
+    // Three counts mean a uniform entry (flags baked in); four carry them.
+    if !matches!(vals.len(), 3 | 4) || (vals.len() == 4 && vals[3] as u8 != flags) {
+        return None;
+    }
+    if vals.len() == 3 && flags != 0 && flags != 0xF {
+        return None;
+    }
+    let (rows, hc, hidden) = (vals[0] as usize, vals[1] as usize, vals[2] as usize);
+    if rows == 0 || hc == 0 || hidden == 0 {
+        return None;
+    }
+    let hyper_len = rows.checked_mul(hc)?.checked_mul(hidden)?;
+    if rows.checked_mul(hidden) != Some(ar_out.len)
+        || hyper_len != hyper.len
+        || rows.checked_mul(hc) != Some(inj.len)
+    {
+        return None;
+    }
+    // `inj` is read once per row; writing over it would corrupt later lanes.
+    if slot_overlaps(out, hyper)
+        || slot_overlaps(out, inj)
+        || !slot_dead_after(plan, next_i, ar_out)
+    {
+        return None;
+    }
+    Some(HcPostSum {
+        from: ptr(src),
+        hyper: ptr(hyper),
+        inj: ptr(inj),
+        out: ptr(out),
+        rows,
+        hc,
+        hidden,
+        flags,
+        wire: wire(step),
         io_bf16,
     })
 }
