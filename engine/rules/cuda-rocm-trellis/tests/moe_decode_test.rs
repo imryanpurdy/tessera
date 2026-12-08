@@ -214,10 +214,11 @@ fn decode_moe_selection() {
         ("trellis_k3_mul1", "k3_mul1"),
         ("trellis_k4_mul1", "k4_mul1"),
         ("trellis_k1p5_pmul1x_f16", "k1p5_pmul1x_f16"),
+        ("trellis_k4p5_pmul1x_f16", "k4p5_pmul1x_f16"),
         ("trellis_k2p5_pmcgx", "k2_gen"),
         ("trellis_k2p5_pmul1x_f16", "k2_gen"),
         ("trellis_k4_pmul1x", "k4_pmul1x"),
-        ("trellis_mix_pmul1x", "gen"),
+        ("trellis_mix_pmul1x", "pmul1x"),
     ] {
         let d = mk_dev(Compute::Bf16, fname, false);
         assert_eq!(
@@ -241,6 +242,11 @@ fn decode_moe_selection() {
     let p_k15 = || moe_pins("trellis_k1p5_pmul1x_f16", false);
     for (pins, want, smems) in [
         (p_k15(), [e_f, e_d], [14_384, 10_272]),
+        (
+            p_k15().pin("w", named("trellis_k4p5_pmul1x_f16").unwrap()),
+            ["dec_fc1_k4p5_gen_v3", e_d],
+            [26_672, 10_272],
+        ),
         (
             p_k15().pin("w", k2p5),
             ["dec_fc1_k2_gen_v3", e_d],
@@ -406,6 +412,7 @@ fn decode_moe_cuda_parity() {
         ("k1p5_pmul1x_f16", 512, 7, &[1, 2, 4, 8]),
         ("k1p5_pmul1x_f16", 256, 55, &[1, 2, 4, 8]),
         ("k2p5_pmul1x_f16", 256, 3, &[1, 6]),
+        ("k4p5_pmul1x_f16", 256, 3, &[1, 4, 8]),
         ("k3_pmul1x", 512, 3, &[1, 4]),
         ("k2_pmul1x", 256, 17, &[1, 8]),
         ("mix_pmul1x", 256, 35, &[1, 6]),
@@ -699,37 +706,37 @@ fn decode_splitk_cuda() {
 fn decode_splitk_sm_units() {
     // Low-SM chips avoid over-splitting while high-SM chips split K.
     let g = decode_moe_graph(cfg([256, 10, 2560, 640], [true, true], None, false));
-    let fc1_across = |name: &str, units: usize, bw: f64, rows: u64, knob: u64| -> usize {
-        let mut plat = sm120_platform();
-        (plat.name, plat.units, plat.bandwidth) = (name.into(), units, bw);
-        let mut dev = dev_on(&plat, Compute::Bf16, "trellis_k3_pmcgx", false);
-        if knob > 0 {
-            dev.knobs
-                .set("picked_trellis_decode:fc1_split_k", knob)
-                .unwrap();
+    let fc1 = |g: &Graph, n: &str, u: usize, bw: f64, f: &str, r: u64, k: u64| {
+        let mut d = dev_on(&sm120(n, u, bw), Compute::Bf16, f, f != "trellis_k3_pmcgx");
+        if k > 0 {
+            d.knobs.set("picked_trellis_decode:fc1_split_k", k).unwrap();
         }
-        let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
-        let step = plan
+        let p = lower(g, 0, &[(Rows, r)], &d).unwrap();
+        let s = p
             .steps
             .iter()
             .find(|s| s.kernel.name() == "picked_trellis_dec_fc1")
             .unwrap();
-        let launches = step.kernel.launches(step);
-        assert_eq!(launches.len(), 1);
-        match launches[0].shape {
+        match s.kernel.launches(s)[0].shape {
             Shape::Grid { across, .. } => across,
-            _ => panic!("expected grid launch"),
+            _ => 0,
         }
     };
-    let base = (640 / 128) * 2;
-    for r in [1u64, 3, 4, 6, 8] {
-        assert_eq!(fc1_across("NVIDIA GB10", 48, 273e9, r, 0), base);
-    }
-    assert_eq!(fc1_across("NVIDIA sm_120", 48, 273e9, 1, 0), base);
-    assert_eq!(fc1_across("NVIDIA sm_120", 170, 1792e9, 1, 0), base * 5);
-    assert_eq!(fc1_across("NVIDIA sm_120", 170, 1792e9, 3, 0), base * 4);
-    assert_eq!(fc1_across("NVIDIA GB10", 48, 273e9, 1, 4), base * 4);
-    assert_eq!(fc1_across("NVIDIA sm_120", 170, 1792e9, 1, 1), base);
+    let (b, k3, mx) = (10, "trellis_k3_pmcgx", "trellis_mix_pmul1x");
+    assert_eq!(
+        [1, 3, 4, 6, 8].map(|r| fc1(&g, "NVIDIA GB10", 48, 273e9, k3, r, 0)),
+        [b; 5]
+    );
+    assert_eq!(fc1(&g, "NVIDIA sm_120", 48, 273e9, k3, 1, 0), b);
+    assert_eq!(fc1(&g, "NVIDIA sm_120", 170, 1792e9, k3, 1, 0), b * 5);
+    assert_eq!(fc1(&g, "NVIDIA sm_120", 170, 1792e9, k3, 3, 0), b * 4);
+    assert_eq!(fc1(&g, "NVIDIA GB10", 48, 273e9, k3, 1, 4), b * 4);
+    assert_eq!(fc1(&g, "NVIDIA sm_120", 170, 1792e9, k3, 1, 1), b);
+    let g4 = decode_moe_graph(cfg([256, 8, 6144, 512], [false, false], None, true));
+    assert_eq!(
+        [1, 2, 4, 8].map(|r| fc1(&g4, "NVIDIA sm_120", 188, 1792e9, mx, r, 0)),
+        [40, 40, 32, 32]
+    );
 }
 
 #[test]
@@ -774,6 +781,28 @@ fn decode_abi_override_isolation() {
             ov.scan(e, false, String::new),
             Some(Pending::Compile { .. })
         ));
+    }
+    // Narrow overrides must not bind the wide FC1.
+    let pins = moe_pins("trellis_k2p5_pmul1x_f16", false)
+        .pin("w", named("trellis_k4p5_pmul1x_f16").unwrap());
+    let wide = lower(&g, 0, &[(Rows, 1)], &base.pinned(pins)).unwrap();
+    let [actual, down] = plan_entries(&wide)[..] else {
+        panic!("mixed decode")
+    };
+    assert_eq!(
+        [actual, down],
+        ["dec_fc1_k4p5_gen_v3", "dec_down_s_k2_gen_v3"]
+    );
+    let narrow = "dec_fc1_k2_gen_v3";
+    for (ext, data) in [("cu", "INVALID;"), ("launch.toml", "threads = 128")] {
+        for key in [down, narrow] {
+            std::fs::write(dir.join(format!("{key}.{ext}")), data).unwrap();
+            assert!(ov.scan(key, false, String::new).is_some());
+        }
+        assert!(ov.scan(actual, false, String::new).is_none());
+        for key in [down, narrow] {
+            std::fs::remove_file(dir.join(format!("{key}.{ext}"))).unwrap();
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

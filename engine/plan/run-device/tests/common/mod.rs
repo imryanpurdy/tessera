@@ -31,7 +31,8 @@ struct StampOp {
 #[derive(Default)]
 pub struct MockState {
     pub events: Vec<String>,
-    pub fail_alloc: Option<usize>,
+    pub fail_capture: bool,
+    pub capture_msg: Option<String>,
     pub fail_finish: usize,
     pub grid_running: bool,
     pub attr_calls: Vec<(u32, u32)>,
@@ -51,7 +52,6 @@ pub struct MockState {
     pub compiles: usize,
     pub captures: usize,
     pub replays: usize,
-    pub d2d_copies: usize,
     pub hand_job: u64,
     pub stamp_clock: u64,
     pub fixed_stats: Option<(u32, u32, u32)>,
@@ -176,14 +176,6 @@ fn run_stamp(mem: &mut HashMap<u64, Vec<u8>>, clock: &mut u64, op: StampOp) {
 impl MockState {
     fn alloc_buf(&mut self, size: usize) -> Result<u64, GpuError> {
         assert!(!self.grid_running, "alloc while grid ran");
-        if let Some(left) = self.fail_alloc {
-            if left == 0 {
-                self.fail_alloc = None;
-                self.events.push("alloc_err".into());
-                return Err(GpuError::Cuda("oom".into()));
-            }
-            self.fail_alloc = Some(left - 1);
-        }
         let ptr = self.next_ptr;
         self.next_ptr += (size.max(4096) as u64).next_multiple_of(4096) + 4096;
         self.mem.insert(ptr, vec![0u8; size.max(1)]);
@@ -417,6 +409,14 @@ impl Device for TinyDevice {
         {
             let mut s = self.state();
             assert!(!s.grid_running, "capture while grid ran");
+            if std::mem::take(&mut s.fail_capture) {
+                s.events.push("capture_err".into());
+                let msg = s
+                    .capture_msg
+                    .clone()
+                    .unwrap_or_else(|| "out of memory".into());
+                return Err(GpuError::Cuda(msg).into());
+            }
             s.recording = Some((Vec::new(), Vec::new(), Vec::new()));
         }
         let res = record();
@@ -472,7 +472,6 @@ impl Device for TinyDevice {
         let mut s = self.state();
         let data = span_ref(&s.mem, src, size).to_vec();
         span_mut(&mut s.mem, dst, size).copy_from_slice(&data);
-        s.d2d_copies += 1;
         Ok(())
     }
     fn zero(&self, ptr: u64, len: usize) -> Result<(), GpuError> {

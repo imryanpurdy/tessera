@@ -496,10 +496,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             if let Some(grid) = sums.as_deref_mut() {
                 grid.pause()?;
             }
-            let graph = match self.ctx.capture_l2(l2, || {
-                let cap = if cross { sums.as_deref_mut() } else { None };
-                self.launch_all(steps.clone(), cap, profiled)
-            }) {
+            let graph = match self.capture_steps(l2, &steps, cross, sums.as_deref_mut(), profiled) {
                 Ok(graph) => graph,
                 Err(Capture::Split(at)) => return Ok((None, Some(at))),
                 Err(Capture::Err(e)) => return Err(e),
@@ -557,31 +554,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         Ok(())
     }
 
-    /// Collects mark regions from a resident step launch.
-    fn resident_marks(&mut self, step: usize) -> Result<Option<Marks>, Error> {
-        if self.grid.get_mut().is_none() {
-            return Ok(None);
-        }
-        let was_profiling = self.base.profile.is_some();
-        if !was_profiling && let Some(grid) = self.grid.get_mut().as_mut() {
-            grid.profiling(true);
-        }
-        let launches = self.base.launches(step)?;
-        let mut ran = Ok(());
-        for launch in &launches {
-            if let Err(e) = self.persistent(step, launch) {
-                ran = Err(e);
-                break;
-            }
-        }
-        let taken = self.grid_marks();
-        if !was_profiling && let Some(grid) = self.grid.get_mut().as_mut() {
-            grid.profiling(false);
-        }
-        ran?;
-        Ok(Some(marks::merge(taken.into_iter().map(|(_, m)| m))))
-    }
-
     /// Every launch of `steps`, in order.
     fn launch_all(
         &self,
@@ -605,7 +577,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             .map(|(k, s)| split.lane_of(k, s))
             .collect();
         let wait_of: Vec<Option<usize>> = (0..ordered.len()).map(|k| split.wait_for(k)).collect();
-        let sync = match self.ctx.has_lanes() {
+        let sync = match self.ctx.has_lanes() && self.ctx.active_lane() == 0 {
             true => LaneSync::plan_with(&ordered, &eff_lanes, &wait_of, turns),
             false => LaneSync::default(),
         };
@@ -992,6 +964,22 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
 
     fn queue(&mut self, steps: Range<usize>) -> Result<(), Error> {
         self.run(steps, false, false, false, None).map(|_| ())
+    }
+
+    fn supports_overlap(&self) -> bool {
+        self.ctx.has_lanes()
+    }
+
+    fn set_lane(&mut self, lane: u8) {
+        self.ctx.set_lane(lane);
+    }
+
+    fn record_lane(&mut self, lane: u8, slot: usize) -> Result<(), Error> {
+        Ok(self.ctx.record_lane(lane, slot)?)
+    }
+
+    fn wait_lane(&mut self, lane: u8, slot: usize) -> Result<(), Error> {
+        Ok(self.ctx.wait_lane(lane, slot)?)
     }
 
     fn clocked(&mut self, steps: Range<usize>) -> Result<Option<f64>, Error> {

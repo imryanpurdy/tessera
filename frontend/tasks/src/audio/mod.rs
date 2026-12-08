@@ -1,5 +1,6 @@
 //! Pure-Rust audio decoding, resampling, log-mel features, and packing.
 
+mod diarize;
 pub mod tower;
 
 #[cfg(test)]
@@ -17,7 +18,12 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use tessera_engine::Tensor;
+use tessera_engine::nemotron_transcribe::dsp::{hz_to_mel, mel_to_hz};
 
+#[cfg(test)]
+use diarize::format_diarize;
+pub use diarize::{AudioBody, handle_diarize};
+use diarize::{AudioForm, parse_form, run_diarize};
 pub use tower::AudioTower;
 
 const SAMPLE_RATE: u32 = 16_000;
@@ -158,6 +164,14 @@ fn resample(samples: &[f32], src_sr: u32, dst_sr: u32) -> Vec<f32> {
     out
 }
 
+/// Decodes audio bytes to 16 kHz mono PCM and duration.
+pub(crate) fn decode_pcm(bytes: &[u8], ext: Option<&str>) -> Result<(Vec<f32>, f64), Error> {
+    let clip = decode_audio(bytes, ext)?;
+    let pcm = resample(&clip.samples, clip.sample_rate, SAMPLE_RATE);
+    let duration = pcm.len() as f64 / SAMPLE_RATE as f64;
+    Ok((pcm, duration))
+}
+
 fn split_chunks(samples: &[f32], max_samples: usize) -> Vec<&[f32]> {
     if samples.len() <= max_samples || max_samples == 0 {
         return vec![samples];
@@ -200,30 +214,6 @@ struct MelTables {
     ranges: [(usize, usize); N_MELS],
     dft_cos: Vec<f64>,
     dft_sin: Vec<f64>,
-}
-
-fn hz_to_mel(freq: f64) -> f64 {
-    let f_sp = 200.0 / 3.0;
-    let min_log_hz = 1000.0;
-    let min_log_mel = min_log_hz / f_sp;
-    let logstep = 6.4f64.ln() / 27.0;
-    if freq >= min_log_hz {
-        min_log_mel + (freq / min_log_hz).ln() / logstep
-    } else {
-        freq / f_sp
-    }
-}
-
-fn mel_to_hz(mel: f64) -> f64 {
-    let f_sp = 200.0 / 3.0;
-    let min_log_hz = 1000.0;
-    let min_log_mel = min_log_hz / f_sp;
-    let logstep = 6.4f64.ln() / 27.0;
-    if mel >= min_log_mel {
-        min_log_hz * ((mel - min_log_mel) * logstep).exp()
-    } else {
-        mel * f_sp
-    }
 }
 
 fn build_tables() -> MelTables {
@@ -617,16 +607,6 @@ fn normalize_language(raw: &str) -> Option<&'static str> {
     None
 }
 
-/// Parsed multipart transcription request fields.
-pub struct AsrForm {
-    pub file: Vec<u8>,
-    pub ext: Option<String>,
-    pub language: Option<String>,
-    pub prompt: Option<String>,
-    pub response_format: String,
-    pub temperature: f32,
-}
-
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
         return None;
@@ -635,27 +615,54 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn parse_param<'a>(header: &'a str, key: &str) -> Option<&'a str> {
-    let pat = format!("{key}=\"");
-    let start = header.find(&pat)? + pat.len();
-    let rest = &header[start..];
-    Some(&rest[..rest.find('"')?])
+    for line in header.lines() {
+        let Some((hdr, val)) = line.split_once(':') else {
+            continue;
+        };
+        if !hdr.trim().eq_ignore_ascii_case("content-disposition") {
+            continue;
+        }
+        for part in val.split(';') {
+            let Some((k, v)) = part.split_once('=') else {
+                continue;
+            };
+            if k.trim().eq_ignore_ascii_case(key) {
+                return Some(v.trim().trim_matches('"'));
+            }
+        }
+    }
+    None
 }
 
-/// Parses an OpenAI `/v1/audio/transcriptions` multipart form body.
-pub fn parse_multipart(content_type: &str, body: &[u8]) -> Result<AsrForm, &'static str> {
+/// One named field from a multipart form body.
+pub(crate) struct FormPart<'a> {
+    pub name: &'a str,
+    pub filename: Option<&'a str>,
+    pub data: &'a [u8],
+}
+
+/// Lowercase file extension extracted from an upload filename.
+pub(crate) fn file_ext(filename: Option<&str>) -> Option<String> {
+    let (_, ext) = filename?.rsplit_once('.')?;
+    (!ext.is_empty()).then(|| ext.to_ascii_lowercase())
+}
+
+/// Splits a `multipart/form-data` body into named parts.
+pub(crate) fn multipart_parts<'a>(
+    content_type: &str,
+    body: &'a [u8],
+) -> Result<Vec<FormPart<'a>>, &'static str> {
     let boundary = content_type
         .split(';')
-        .find_map(|p| p.trim().strip_prefix("boundary="))
+        .find_map(|p| {
+            let (k, v) = p.split_once('=')?;
+            k.trim().eq_ignore_ascii_case("boundary").then_some(v)
+        })
         .map(|v| v.trim().trim_matches('"'))
         .filter(|v| !v.is_empty())
         .ok_or("missing multipart boundary")?;
     let delim = format!("--{boundary}").into_bytes();
-    let mut file = None;
-    let mut ext = None;
-    let mut language = None;
-    let mut prompt = None;
-    let mut response_format = String::from("json");
-    let mut temperature = 0.0f32;
+    let mut parts = Vec::new();
     let mut pos = find_bytes(body, &delim).ok_or("malformed multipart body")?;
     while pos < body.len() {
         pos += delim.len();
@@ -685,49 +692,37 @@ pub fn parse_multipart(content_type: &str, body: &[u8]) -> Result<AsrForm, &'sta
         let Some(name) = parse_param(hdr, "name") else {
             continue;
         };
-        match name {
-            "file" => {
-                if let Some(fname) = parse_param(hdr, "filename")
-                    && let Some((_, e)) = fname.rsplit_once('.')
-                {
-                    ext = Some(e.to_ascii_lowercase());
-                }
-                file = Some(data.to_vec());
-            }
-            "language" => {
-                let s = String::from_utf8_lossy(data).trim().to_string();
-                if !s.is_empty() {
-                    language = Some(s);
-                }
-            }
-            "prompt" => {
-                let s = String::from_utf8_lossy(data).trim().to_string();
-                if !s.is_empty() {
-                    prompt = Some(s);
-                }
-            }
-            "response_format" => {
-                let s = String::from_utf8_lossy(data).trim().to_string();
-                if !s.is_empty() {
-                    response_format = s;
-                }
-            }
-            "temperature" => {
-                if let Ok(t) = String::from_utf8_lossy(data).trim().parse::<f32>() {
-                    temperature = t;
-                }
-            }
-            _ => {}
-        }
+        parts.push(FormPart {
+            name,
+            filename: parse_param(hdr, "filename"),
+            data,
+        });
     }
-    Ok(AsrForm {
-        file: file.ok_or("missing audio file field")?,
-        ext,
-        language,
-        prompt,
-        response_format,
-        temperature,
-    })
+    Ok(parts)
+}
+
+/// Trimmed non-empty UTF-8 form field value.
+pub(crate) fn trim_field(data: &[u8]) -> Option<String> {
+    let s = String::from_utf8_lossy(data).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+fn build_nemotron_prompt(prompt: Option<&str>, language: Option<&str>) -> String {
+    let clean = |s: &str| s.replace("<|im_start|>", "").replace("<|im_end|>", "");
+    let instr = match prompt.map(clean).filter(|s| !s.is_empty()) {
+        Some(p) => p,
+        None => {
+            let lang = language.unwrap_or("as spoken");
+            format!(
+                "Audio transcription. Language: {lang}. Wording: verbatim, including fillers \
+                 and repetitions. Formatting: punctuation and capitalization. Output: transcript only."
+            )
+        }
+    };
+    format!(
+        "<|im_start|>system\n<|im_end|>\n<|im_start|>user\n{instr} <|audio|><|im_end|>\n\
+         <|im_start|>assistant\n<think></think>"
+    )
 }
 
 fn build_asr_prompt(prompt: Option<&str>, language: Option<&str>) -> String {
@@ -766,13 +761,14 @@ fn parse_asr_output(raw: &str, forced: Option<&str>) -> (Option<String>, String)
 }
 
 /// Result of transcribing an audio clip.
-pub struct Transcription {
+pub(crate) struct Transcription {
     pub text: String,
     pub language: Option<String>,
     pub duration: f64,
 }
 
 /// Transcription failure mapped to HTTP status, message, and optional field.
+#[derive(Debug)]
 pub struct TranscribeError {
     pub status: u16,
     pub message: String,
@@ -780,7 +776,7 @@ pub struct TranscribeError {
 }
 
 impl TranscribeError {
-    fn bad(message: impl Into<String>, field: &'static str) -> Self {
+    pub(crate) fn bad(message: impl Into<String>, field: &'static str) -> Self {
         Self {
             status: 400,
             message: message.into(),
@@ -788,7 +784,7 @@ impl TranscribeError {
         }
     }
 
-    fn err(status: u16, message: impl Into<String>) -> Self {
+    pub(crate) fn err(status: u16, message: impl Into<String>) -> Self {
         Self {
             status,
             message: message.into(),
@@ -798,40 +794,48 @@ impl TranscribeError {
 }
 
 /// Decodes, chunks, and transcribes an audio upload.
-pub fn transcribe_audio(
+pub(crate) fn transcribe_audio(
     model: &crate::api::Model,
-    form: &AsrForm,
+    form: &AudioForm,
 ) -> Result<Transcription, TranscribeError> {
     let generator = model.generator.as_ref().ok_or_else(|| {
         TranscribeError::err(400, "this model does not support audio transcription")
     })?;
-    if generator.audio_model().is_none() {
-        return Err(TranscribeError::err(400, "this model has no audio encoder"));
-    }
+    let audio_kind = generator
+        .audio_model()
+        .ok_or_else(|| TranscribeError::err(400, "this model has no audio encoder"))?;
+    let is_nemotron = audio_kind == "nemotron_transcribe";
     let forced_lang = match form.language.as_deref() {
         Some(raw) => Some(normalize_language(raw).ok_or_else(|| {
             TranscribeError::bad(format!("unsupported language: {raw}"), "language")
         })?),
         None => None,
     };
-    let clip = decode_audio(&form.file, form.ext.as_deref())
+    let (pcm, duration) = decode_pcm(&form.file, form.ext.as_deref())
         .map_err(|e| TranscribeError::bad(e.to_string(), "file"))?;
-    let pcm = resample(&clip.samples, clip.sample_rate, SAMPLE_RATE);
-    let duration = pcm.len() as f64 / SAMPLE_RATE as f64;
-    let prompt_str = build_asr_prompt(form.prompt.as_deref(), forced_lang);
+    let prompt_str = if is_nemotron {
+        build_nemotron_prompt(form.prompt.as_deref(), forced_lang)
+    } else {
+        build_asr_prompt(form.prompt.as_deref(), forced_lang)
+    };
     let prompt_ids = model
         .tokens
         .encode(&prompt_str)
         .map_err(|e| TranscribeError::err(500, format!("encode prompt: {e}")))?;
 
-    let chunks = split_chunks(&pcm, SAMPLE_RATE as usize * MAX_CHUNK_SECS);
+    let chunks = if is_nemotron {
+        vec![pcm.as_slice()]
+    } else {
+        split_chunks(&pcm, SAMPLE_RATE as usize * MAX_CHUNK_SECS)
+    };
     let mut parts = Vec::with_capacity(chunks.len());
     let mut detected_lang = forced_lang.map(str::to_string);
     for chunk in chunks {
         let (expanded, visual) = generator
             .prepare_audio(prompt_ids.clone(), chunk)
             .map_err(|e| TranscribeError::bad(e.to_string(), "file"))?;
-        let max_tokens = model.info.context.saturating_sub(expanded.len()).min(1024);
+        let rem = model.info.context.saturating_sub(expanded.len());
+        let max_tokens = if is_nemotron { rem } else { rem.min(1024) };
         let params = crate::api::Params {
             max_tokens,
             sampling: tessera_engine::Sampling {
@@ -875,4 +879,50 @@ pub fn transcribe_audio(
         language: detected_lang,
         duration,
     })
+}
+
+/// Parses, transcribes or diarizes, and formats `/v1/audio/transcriptions`.
+pub fn handle_transcribe(
+    model: &crate::api::Model,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> Result<AudioBody, TranscribeError> {
+    let ct = content_type.ok_or_else(|| TranscribeError::bad("missing Content-Type", "file"))?;
+    let form = parse_form(ct, body)?;
+    let wants_diarize = form.diarize || form.response_format.as_deref() == Some("diarized_json");
+    if wants_diarize {
+        let fmt = form.response_format.as_deref().unwrap_or("diarized_json");
+        return run_diarize(model, &form, fmt);
+    }
+    let out = transcribe_audio(model, &form)?;
+    let lang = out.language.unwrap_or_default();
+    let fmt = form.response_format.as_deref().unwrap_or("json");
+    match fmt {
+        "text" => Ok(AudioBody {
+            content_type: "text/plain; charset=utf-8",
+            bytes: out.text.into_bytes(),
+        }),
+        "verbose_json" => {
+            let v = serde_json::json!({
+                "task": "transcribe",
+                "language": lang,
+                "duration": out.duration,
+                "text": out.text,
+            });
+            Ok(AudioBody {
+                content_type: "application/json",
+                bytes: v.to_string().into_bytes(),
+            })
+        }
+        "json" => Ok(AudioBody {
+            content_type: "application/json",
+            bytes: serde_json::json!({ "text": out.text })
+                .to_string()
+                .into_bytes(),
+        }),
+        other => Err(TranscribeError::bad(
+            format!("unsupported response_format: {other}"),
+            "response_format",
+        )),
+    }
 }

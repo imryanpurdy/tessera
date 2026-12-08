@@ -92,12 +92,17 @@ impl DecKnobs {
             .trim_start_matches("dec_down_d_");
         let fc1 = entry.starts_with("dec_fc1_");
         match (fc1, kind) {
+            (true, "k4p5_pmul1x_f16_v3") => ("DEC_GEN_BLK", self.gen_blk),
             (_, k) if k.contains("gen") => ("DEC_GEN_BLK", self.gen_blk),
             (
                 true,
                 "k1p5_pmul1x_f16_v3" | "k2_mul1_v3" | "k3_mul1_v3" | "k3_pmcgx_v3" | "k2_pmul1x_v3"
                 | "k3_pmul1x_v3",
             ) => ("DEC_FC1_K3_BLK", self.fc1_k3_blk),
+            (true, "pmul1x_v3") => ("DEC_PMUL1X_BLK", self.pmcgx_blk),
+            (false, "pmul1x_v3") if entry.starts_with("dec_down_d_") => {
+                ("DEC_PMUL1X_BLK", self.pmcgx_blk)
+            }
             (true, _) | (false, "pmcgx_v3") => ("DEC_PMCGX_BLK", self.pmcgx_blk),
             (false, _) => ("DEC_K3_BLK", self.k3_blk),
         }
@@ -122,15 +127,11 @@ fn pick_split_k(hidden: usize, ffn: usize, max_slots: usize, knob_sk: usize) -> 
     let target = if knob_sk > 0 {
         knob_sk
     } else {
-        let base_ctas = (ffn / BLOCK) * 2 * max_slots;
-        if base_ctas <= 160 {
-            if blk_per >= 16 { 5 } else { 4 }
-        } else if base_ctas <= 320 {
-            4
-        } else if base_ctas <= 800 {
-            2
-        } else {
-            1
+        match (ffn / BLOCK) * 2 * max_slots {
+            ..=160 if blk_per >= 16 => 5,
+            ..=800 => 4,
+            801..=1600 => 2,
+            _ => 1,
         }
     };
     let k_per = blk_per.div_ceil(target.min(blk_per));
@@ -156,32 +157,42 @@ pub(crate) fn decode_slots(
 }
 
 /// Hand entries by code: fc1, down_s, down_d names and smem.
+macro_rules! dec_names {
+    ($tag:literal) => {
+        [
+            concat!("dec_fc1_", $tag, "_v3"),
+            concat!("dec_down_s_", $tag, "_v3"),
+            concat!("dec_down_d_", $tag, "_v3"),
+        ]
+    };
+}
+
 macro_rules! dec_fast {
     ($(($book:literal, $k2:literal, $tag:literal, $wt:literal)),*) => {
-        [$((
-            ($book, $k2),
-            [
-                concat!("dec_fc1_", $tag, "_v3"),
-                concat!("dec_down_s_", $tag, "_v3"),
-                concat!("dec_down_d_", $tag, "_v3"),
-            ],
-            dec_smem($wt),
-        )),*]
+        [$((($book, $k2), dec_names!($tag), dec_smem($wt))),*]
     };
 }
 
 type DecFast = ((u32, u32), [&'static str; 3], [usize; 3]);
 
-const DEC_FAST: [DecFast; 9] = dec_fast![
+const DEC_FAST: [DecFast; 10] = dec_fast![
     (1, 4, "k2_mul1", 1024),
     (1, 6, "k3_mul1", 1536),
     (1, 8, "k4_mul1", 2048),
     (2, 6, "k3_pmcgx", 1536),
     (2, 8, "k4_pmcgx", 2048),
     (3, 3, "k1p5_pmul1x_f16", 768),
+    (3, 9, "k4p5_pmul1x_f16", 2304),
     (4, 4, "k2_pmul1x", 1024),
     (4, 6, "k3_pmul1x", 1536),
     (4, 8, "k4_pmul1x", 2048)
+];
+
+const DEC_FALLBACK: [[&str; 3]; 4] = [
+    dec_names!("k2_gen"),
+    dec_names!("pmcgx"),
+    dec_names!("pmul1x"),
+    dec_names!("gen"),
 ];
 
 /// Entry `slot` (fc1, down_s, down_d) for `codes`, and its smem.
@@ -194,24 +205,20 @@ fn dec_pick(slot: usize, codes: &[(u32, u32)]) -> (&'static str, bool, usize) {
             }
         }
     }
-    if codes.iter().any(|&(k2, book)| is_k2_form(k2, book)) {
-        let names = [
-            "dec_fc1_k2_gen_v3",
-            "dec_down_s_k2_gen_v3",
-            "dec_down_d_k2_gen_v3",
-        ];
-        return (names[slot], true, dec_smem(2048)[slot]);
+    if slot == 0 && codes.contains(&(9, 3)) {
+        return ("dec_fc1_k4p5_gen_v3", true, dec_smem(2304)[slot]);
     }
-    let names = if codes.iter().all(|&(_, b)| b == 2) {
-        [
-            "dec_fc1_pmcgx_v3",
-            "dec_down_s_pmcgx_v3",
-            "dec_down_d_pmcgx_v3",
-        ]
+    let k2_gen = codes.iter().any(|&(k2, book)| is_k2_form(k2, book));
+    let idx = if k2_gen {
+        0
+    } else if codes.iter().all(|&(_, b)| b == 2) {
+        1
+    } else if codes.iter().all(|&(_, b)| b == 4) {
+        2
     } else {
-        ["dec_fc1_gen_v3", "dec_down_s_gen_v3", "dec_down_d_gen_v3"]
+        3
     };
-    (names[slot], false, dec_smem(2048)[slot])
+    (DEC_FALLBACK[idx][slot], k2_gen, dec_smem(2048)[slot])
 }
 
 fn push_dec_prune(defs: &mut Vec<(&'static str, usize)>, entry: &str) {
@@ -219,6 +226,7 @@ fn push_dec_prune(defs: &mut Vec<(&'static str, usize)>, entry: &str) {
     let (book, k2) = match fast {
         Some(&((book, k2), ..)) => (book as usize, Some(k2 as usize)),
         None if entry.ends_with("_pmcgx_v3") => (2, None),
+        None if entry.ends_with("_pmul1x_v3") => (4, None),
         None => (0, None),
     };
     defs.push(("DEC_ONLY_BOOK", book));
@@ -242,6 +250,9 @@ fn fc1_smem(k: &DecFc1) -> usize {
 fn fc1_source(k: &DecFc1) -> Source {
     let (entry, k2_gen) = fc1_entry(k);
     let mut defs = vec![("DEC_ONLY_KIND", 1usize)];
+    if k2_gen && (k.gk2 == 9 || k.uk2 == 9) {
+        defs.push(("TRELLIS_K4P5", 1));
+    }
     if k2_gen {
         defs.push(("DEC_ONLY_K2_GEN", 1));
     } else {
@@ -383,31 +394,28 @@ fn fc1_load(k: &DecFc1, _: usize) -> Option<Load> {
     };
     let mid_bytes = (4 * mats * k.split_k * k.total_rows * k.ffn) as f64;
     let btab_bytes = (4 * k.max_slots * chunks * bwords) as f64;
-    let mut reads = if plain {
-        vec![
-            gate_bytes,
-            (x_elem * x_rows * k.hidden) as f64,
-            ids_bytes as f64,
-            (4 * k.max_slots * k.hidden) as f64,
-            (8 * k.max_slots * k.ffn) as f64,
-            mid_bytes,
-        ]
-    } else {
-        vec![
-            gate_bytes,
-            up_bytes,
-            (x_elem * x_rows * k.hidden) as f64,
-            ids_bytes as f64,
-            (8 * k.max_slots * k.hidden) as f64,
-            (12 * k.max_slots * k.ffn) as f64,
-            mid_bytes,
-        ]
-    };
+    let mut reads = vec![
+        gate_bytes,
+        (x_elem * x_rows * k.hidden) as f64,
+        ids_bytes as f64,
+        (4 * mats * k.max_slots * k.hidden) as f64,
+        (4 * (mats + 1) * k.max_slots * k.ffn) as f64,
+        mid_bytes,
+    ];
+    if !plain {
+        reads.push(up_bytes);
+    }
     if (k.flags & DEC_HAS_SIGNS_IN) != 0 {
         let sg_elem = elem((k.flags & DEC_SIGNS_IN_BF16) != 0);
         reads.push((sg_elem * k.hidden) as f64);
     }
-    let threads = chunks * mats * k.split_k * k.max_slots * THREADS;
+    // Grouped slots merge repeated experts into fewer CTAs.
+    let active_slots = if grouped {
+        (k.max_slots * 2 / 3).max(1)
+    } else {
+        k.max_slots
+    };
+    let threads = chunks * mats * k.split_k * active_slots * THREADS;
     let trips = (k.hidden / BLOCK).div_ceil(k.split_k) as f64;
     let mut load = Load {
         threads,
@@ -415,7 +423,7 @@ fn fc1_load(k: &DecFc1, _: usize) -> Option<Load> {
         trips,
         reads,
         written: btab_bytes + mid_bytes,
-        flight: 8.0,
+        flight: 6.5,
         group_bytes: fc1_smem(k) as f64,
         ..Load::default()
     };
@@ -770,17 +778,17 @@ pub(crate) fn walk_chain(tree: &Tree, down_at: T) -> Option<CodedChain> {
 }
 
 /// A Mix over the top-k axis of down rows.
-pub(crate) struct MixSite {
-    pub(crate) down_at: T,
-    pub(crate) w_t: T,
-    pub(crate) rows: usize,
-    pub(crate) k_top: usize,
-    pub(crate) out_dim: usize,
-    pub(crate) w_bf16: bool,
-    pub(crate) out_bf16: bool,
+pub struct MixSite {
+    pub down_at: T,
+    pub w_t: T,
+    pub rows: usize,
+    pub k_top: usize,
+    pub out_dim: usize,
+    pub w_bf16: bool,
+    pub out_bf16: bool,
 }
 
-pub(crate) fn match_mix(tree: &Tree, at: T) -> Option<MixSite> {
+pub fn match_mix(tree: &Tree, at: T) -> Option<MixSite> {
     let node = tree.node(at);
     let Term::Op(Op::Mix(axis)) = node.term else {
         return None;
