@@ -227,7 +227,7 @@ pub trait Device: Clone + Send + Sync + 'static {
     /// Unmaps a peer GPU allocation opened with `ipc_open`.
     fn ipc_close(&self, _ptr: u64) {}
 
-    /// Makes a mapped peer allocation, or a sub-range, resident on this device.
+    /// Makes a mapped peer allocation resident on this device.
     fn make_resident(&self, _ptr: u64, _len: usize) -> Result<(), Error> {
         Err(Self::error("this device has no residency control".into()))
     }

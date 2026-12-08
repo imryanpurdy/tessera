@@ -11,23 +11,16 @@ use tessera_lower::Knobs;
 use tessera_mem::DType;
 use tessera_run::{AddNorm, HcPostSum, Sum};
 
-const KERNEL: &str = include_str!("p2p/p2p.kernel");
-const OPS: &str = include_str!("p2p/ops.kernel");
-const OPS_U4: &str = include_str!("p2p/ops_u4.kernel");
-const COLLECT: &str = include_str!("p2p/collect.kernel");
-const INTEL: &str = include_str!("p2p/intel.kernel");
-const ONESHOT: &str = include_str!("p2p/oneshot.kernel");
-const NORM: &str = include_str!("p2p/norm.kernel");
+mod fused;
+#[cfg(test)]
+mod fused_test;
 
-/// Full P2P kernel source combining sum and collective kernels.
-pub(crate) fn source() -> String {
-    format!("{KERNEL}\n{OPS}\n{COLLECT}")
-}
+use fused::{FUSED_MAX_WIDTH, Peers};
+pub(crate) use fused::{
+    HC_POST_BF16_ENTRY, HC_POST_ENTRY, ONE_SHOT_MAX, SUM_NORM_BF16_ENTRY, SUM_NORM_ENTRY,
+    ack_offset, area_bytes, intel_sched, intel_source, resident_payload, resident_ranges, source,
+};
 
-/// Full Intel OpenCL P2P kernel source.
-pub(crate) fn intel_source() -> String {
-    format!("{INTEL}\n{OPS_U4}\n{OPS}\n{ONESHOT}\n{COLLECT}\n{NORM}")
-}
 const ENTRY: &str = "tessera_p2p_sum";
 const GATHER_ENTRY: &str = "tessera_p2p_gather";
 const GATHER_ROWS_ENTRY: &str = "tessera_p2p_gather_rows";
@@ -41,10 +34,6 @@ const RS_ENTRY: &str = "tessera_p2p_rs";
 const RS_BF16_ENTRY: &str = "tessera_p2p_rs_bf16";
 const RS_FP16_ENTRY: &str = "tessera_p2p_rs_fp16";
 const RS_FP8_ENTRY: &str = "tessera_p2p_rs_fp8";
-pub(crate) const SUM_NORM_ENTRY: &str = "tessera_p2p_sum_norm";
-pub(crate) const SUM_NORM_BF16_ENTRY: &str = "tessera_p2p_sum_norm_bf16";
-pub(crate) const HC_POST_ENTRY: &str = "tessera_p2p_hc_post";
-pub(crate) const HC_POST_BF16_ENTRY: &str = "tessera_p2p_hc_post_bf16";
 
 /// Maximum ranks in one P2P group.
 const MAX_RANKS: usize = 8;
@@ -76,16 +65,6 @@ pub(crate) const SLOT_BYTES: usize = MAX_BYTES + 4096;
 pub(crate) const CROSSOVER: usize = 24 << 10;
 /// Byte threshold switching four-rank sums to reduce-scatter and all-gather.
 const SCATTER_CROSSOVER: usize = 256 << 10;
-/// Payload bytes where Intel Auto picks a one-shot push sum.
-pub(crate) const ONE_SHOT_MAX: usize = 16 << 10;
-/// Widest row the fused-norm path serves.
-pub(crate) const FUSED_MAX_WIDTH: usize = 3072;
-
-/// Payload prefix made resident per peer slot at import time: twice the
-/// one-shot cap, so every one-shot wire form (f32 wire over bf16 io) fits.
-pub(crate) const fn resident_payload(one_shot_max: usize) -> usize {
-    2 * one_shot_max
-}
 
 const BASE: u64 = 3;
 const RING: usize = 4;
@@ -193,105 +172,6 @@ pub enum Schedule {
     Scatter,
 }
 
-/// Bytes in one rank's IPC area.
-pub(crate) const fn area_bytes(ranks: u32) -> usize {
-    ack_offset(ranks) + 4096
-}
-
-/// Ack array offset in one rank's IPC area.
-pub(crate) const fn ack_offset(ranks: u32) -> usize {
-    2 * ranks as usize * SLOT_BYTES
-}
-
-/// Touched byte ranges inside one peer area, as `(offset, bytes)` pairs.
-///
-/// Both ring parities are covered for every slot, because each peer writes
-/// into the slot its own rank indexes; the tail flag page follows each
-/// payload and the ack block closes the area. Only these ranges are pinned:
-/// the whole 128 MiB area per peer would be a needless land-grab.
-pub(crate) fn touched_ranges(nr: u32, bytes: usize) -> Vec<(usize, usize)> {
-    let payload = bytes.min(MAX_BYTES);
-    let mut out = Vec::with_capacity(2 * nr as usize * 2 + 1);
-    for par in 0..2usize {
-        for src in 0..nr as usize {
-            let base = (par * nr as usize + src) * SLOT_BYTES;
-            out.push((base, payload));
-            // Tail flag, size/ag words and the <=3 float remainder.
-            out.push((base + MAX_BYTES, 4096));
-        }
-    }
-    out.push((ack_offset(nr), 4096));
-    out
-}
-
-/// `touched_ranges` widened outward to `page` multiples and coalesced.
-///
-/// `zeContextMakeMemoryResident` rejects a range whose start or size is not
-/// page aligned (`zeVirtualMemQueryPageSize`, 64 KiB to 2 MiB on Xe2), so
-/// each range grows to the pages it touches and ranges sharing a page merge.
-pub(crate) fn resident_ranges(nr: u32, bytes: usize, page: usize) -> Vec<(usize, usize)> {
-    let page = page.max(1);
-    // The area is allocated padded to this page, so no range passes it.
-    let limit = area_bytes(nr).next_multiple_of(page);
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    for (off, len) in touched_ranges(nr, bytes) {
-        // A zero one-shot cap pins no payload prefix.
-        if len == 0 {
-            continue;
-        }
-        let start = off - off % page;
-        let end = (off + len).next_multiple_of(page).min(limit);
-        match spans.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => spans.push((start, end)),
-        }
-    }
-    spans
-        .into_iter()
-        .map(|(start, end)| (start, end - start))
-        .collect()
-}
-
-/// Intel Auto picks one-shot for small sums, butterfly for large.
-pub(crate) const fn intel_sched(
-    auto: bool,
-    sched: u32,
-    grid: u32,
-    ranks: u32,
-    bytes: usize,
-    cap: usize,
-) -> u32 {
-    if !auto || sched != 0 || ranks < 4 || !ranks.is_power_of_two() {
-        return sched;
-    }
-    if ranks == 4 && grid == 1 && bytes <= cap && cap != 0 {
-        4
-    } else {
-        2
-    }
-}
-
-/// Human name for the sum schedule in `sched`.
-fn path_name(sched: u32) -> &'static str {
-    match sched & 7 {
-        4 => "one_shot",
-        3 => "scatter",
-        2 => "butterfly",
-        1 => "rounds",
-        _ => "fanout",
-    }
-}
-
-/// Wire name for the log line.
-fn wire_name(wire: DType) -> &'static str {
-    match wire {
-        DType::Bf16 => "bf16",
-        DType::F16 => "f16",
-        DType::Fp8 => "fp8",
-        _ => "f32",
-    }
-}
-
 /// Picks `(sched_code, grid_blocks)` from payload and wire bytes.
 pub(crate) const fn pick(
     bytes: usize,
@@ -348,25 +228,6 @@ pub(crate) const fn pick(
     (sched, grid)
 }
 
-/// Peer IPC mappings, closed on drop.
-struct Peers<D: Device> {
-    ctx: D,
-    opened: Vec<u64>,
-    /// `(ptr, len)` ranges this rank made resident; evicted before closing.
-    resident: Vec<(u64, usize)>,
-}
-
-impl<D: Device> Drop for Peers<D> {
-    fn drop(&mut self) {
-        for (ptr, len) in self.resident.drain(..) {
-            self.ctx.evict(ptr, len);
-        }
-        for ptr in self.opened.drain(..) {
-            self.ctx.ipc_close(ptr);
-        }
-    }
-}
-
 /// Direct P2P all-reduce over CUDA or HIP IPC.
 pub struct P2p<D: Device> {
     ctx: D,
@@ -383,7 +244,7 @@ pub struct P2p<D: Device> {
     rs_bf16_kernel: D::Kernel,
     rs_fp16_kernel: D::Kernel,
     rs_fp8_kernel: D::Kernel,
-    /// Fused all-reduce consumers; `None` when the backend has no such kernel.
+    /// Fused all-reduce consumers, absent when the backend lacks one.
     sum_norm_kernel: Option<D::Kernel>,
     sum_norm_bf16_kernel: Option<D::Kernel>,
     hc_post_kernel: Option<D::Kernel>,
@@ -415,55 +276,6 @@ pub struct P2p<D: Device> {
     /// Distinct sum paths already reported for this rank.
     seen_paths: u64,
     broken: bool,
-}
-
-/// Fused consumer ids for `P2p::report_fused`.
-const FUSED_ADD_NORM: u64 = 1;
-const FUSED_HC_POST: u64 = 2;
-
-/// The fused consumer kernel compiled for `wire`, if the backend has one.
-///
-/// The `*_bf16` entries bake `WIRE_BF16` in, so the wire form picks the
-/// kernel and the io form rides the `SCHED_IO_BF16` sched bit instead.
-pub(crate) fn fused_by_wire<'a, T>(
-    f32_kernel: &'a Option<T>,
-    bf16_kernel: &'a Option<T>,
-    wire: DType,
-) -> Option<&'a T> {
-    match wire {
-        DType::F32 => f32_kernel.as_ref(),
-        DType::Bf16 => bf16_kernel.as_ref(),
-        _ => None,
-    }
-}
-
-/// Whether the fused `hc_post` consumer can execute `a`.
-///
-/// The one-shot push lays down whole vec4 columns and stores the remaining
-/// `n - base` elements as plain `f32` in the slot tail, while `hc_post_body`
-/// reads its peers scalar-wise (`norm_peer1`, one `ushort`/`float` per index)
-/// whenever `hidden % 4 != 0`. The two layouts only agree on a whole number of
-/// vec4 columns, so any other hidden width declines the fusion and the unfused
-/// all-reduce plus separate post-mix run instead. `check_hc_post` in the
-/// planner gates on the same condition.
-pub(crate) fn hc_post_fusable(a: &HcPostSum) -> bool {
-    let Some(len) = a.rows.checked_mul(a.hidden) else {
-        return false;
-    };
-    let Some(hyper_len) = a
-        .rows
-        .checked_mul(a.hc)
-        .and_then(|v| v.checked_mul(a.hidden))
-    else {
-        return false;
-    };
-    a.rows != 0
-        && a.hc != 0
-        && a.hidden != 0
-        && a.hidden.is_multiple_of(4)
-        && matches!(a.wire, DType::F32 | DType::Bf16)
-        && len <= u32::MAX as usize
-        && hyper_len <= u32::MAX as usize
 }
 
 /// How long drop waits for peers' final acks.
@@ -558,8 +370,9 @@ where
         let rs_bf16_kernel = compile(RS_BF16_ENTRY)?;
         let rs_fp16_kernel = compile(RS_FP16_ENTRY)?;
         let rs_fp8_kernel = compile(RS_FP8_ENTRY)?;
-        // Fused consumers are Intel-only and best effort: a compile failure
-        // leaves the unfused path in place instead of failing the transport.
+        // Fused consumers are Intel-only and best effort.
+
+        // A compile failure leaves the unfused path in place.
         let (sum_norm_kernel, sum_norm_bf16_kernel, hc_post_kernel, hc_post_bf16_kernel) =
             if D::BACKEND == Gpu::Intel {
                 let best = |entry: &'static str| match compile(entry) {
@@ -583,8 +396,7 @@ where
         let resident = resolved.resident && D::BACKEND == Gpu::Intel;
         let page = ctx.resident_page(area_bytes(ranks));
         let payload = resident_payload(resolved.one_shot_max);
-        // The area is padded to the page so every residency range it breeds
-        // stays aligned and inside the peer mapping.
+        // Page padding keeps every residency range aligned in bounds.
         let area = DeviceBuffer::alloc(ctx, area_bytes(ranks).next_multiple_of(page))?;
         area.zero()?;
         let ack_stride = if D::BACKEND == Gpu::Intel { 8 } else { 1 };
@@ -794,60 +606,6 @@ where
             .launch(kernel, (grid, 1, 1), (self.threads, 1, 1), 0, &mut args)?)
     }
 
-    /// Reports each sum path once per rank.
-    fn report_path(&mut self, sched: u32, bf16: bool, wire: DType, grid: u32, n: u32) {
-        let wire_code = match wire {
-            DType::Bf16 => 1u64,
-            DType::F16 => 2,
-            DType::Fp8 => 3,
-            _ => 0,
-        };
-        let code = u64::from(sched & 7) | (u64::from(bf16) << 3) | (wire_code << 4);
-        let bit = 1u64 << code;
-        if self.seen_paths & bit != 0 {
-            return;
-        }
-        self.seen_paths |= bit;
-        let io = if bf16 { "bf16" } else { "f32" };
-        eprintln!(
-            "rank {}: all_reduce p2p_{} {} (wire {}, grid {}, elems {})",
-            self.rank,
-            io,
-            path_name(sched),
-            wire_name(wire),
-            grid,
-            n
-        );
-    }
-
-    /// Reports each fused consumer path once per rank.
-    fn report_fused(&mut self, fused: u64, io_bf16: bool, wire: DType, n: u32) {
-        let wire_code = match wire {
-            DType::Bf16 => 1u64,
-            DType::F16 => 2,
-            DType::Fp8 => 3,
-            _ => 0,
-        };
-        let code = 4 | (u64::from(io_bf16) << 3) | (wire_code << 4) | (fused << 7);
-        let bit = 1u64 << code;
-        if self.seen_paths & bit != 0 {
-            return;
-        }
-        self.seen_paths |= bit;
-        let io = if io_bf16 { "bf16" } else { "f32" };
-        let name = if fused == FUSED_HC_POST {
-            "hc_post"
-        } else {
-            "sum_add_norm"
-        };
-        eprintln!(
-            "rank {}: all_reduce p2p_{} one_shot+{name} (wire {}, grid 1, elems {n})",
-            self.rank,
-            io,
-            wire_name(wire)
-        );
-    }
-
     fn launch_sum(
         &mut self,
         from: u64,
@@ -867,7 +625,7 @@ where
         )?;
         let sched = if bf16 { sched | SCHED_IO_BF16 } else { sched };
         args.u32(n);
-        self.report_path(sched, bf16, wire, grid, n);
+        fused::report_path(&mut self.seen_paths, self.rank, sched, bf16, wire, grid, n);
         let kernel = match wire {
             DType::Bf16 => &self.bf16_kernel,
             DType::F16 => &self.fp16_kernel,
@@ -875,106 +633,6 @@ where
             _ => &self.kernel,
         };
         self.finish_launch(kernel, sched, grid, args)
-    }
-
-    /// Queues the fused all-reduce + residual add + RMS norm, or declines.
-    fn launch_sum_add_norm(&mut self, a: AddNorm) -> Result<bool, Error> {
-        if !self.fused_norm || self.broken {
-            return Ok(false);
-        }
-        let Some(len) = a.rows.checked_mul(a.width) else {
-            return Ok(false);
-        };
-        if a.rows == 0
-            || a.width == 0
-            || !matches!(a.wire, DType::F32 | DType::Bf16)
-            || !a.width.is_multiple_of(4)
-            || a.width > self.fused_max_width
-        {
-            return Ok(false);
-        }
-        let bytes = len * if a.io_bf16 { 2 } else { 4 };
-        let wbytes = wire_bytes(len, a.wire);
-        if wbytes > wire_chunk(a.wire) {
-            return Ok(false);
-        }
-        let Some(kernel) =
-            fused_by_wire(&self.sum_norm_kernel, &self.sum_norm_bf16_kernel, a.wire).cloned()
-        else {
-            return Ok(false);
-        };
-        let (sched, grid) = self.plan_launch(bytes, wbytes, Some(1))?;
-        // The fused consumer is one CTA, so only the one-shot path qualifies.
-        if sched & 7 != 4 || grid != 1 {
-            return Ok(false);
-        }
-        let sched = if a.io_bf16 {
-            sched | SCHED_IO_BF16
-        } else {
-            sched
-        };
-        let mut args = KernelArgs::new();
-        args.device_ptr(self.areas.device_ptr())
-            .device_ptr(self.counters.device_ptr())
-            .device_ptr(self.fault.device_ptr())
-            .device_ptr(self.seq.device_ptr())
-            .u64(a.from)
-            .u64(a.resid)
-            .u64(a.weight)
-            .u64(a.out)
-            .u64(a.save.unwrap_or(0))
-            .u32(a.rows as u32)
-            .u32(a.width as u32)
-            .u32(a.eps.to_bits())
-            .u32(u32::from(a.w_bf16));
-        self.report_fused(FUSED_ADD_NORM, a.io_bf16, a.wire, len as u32);
-        self.finish_launch(&kernel, sched, 1, args)?;
-        Ok(true)
-    }
-
-    /// Queues the fused all-reduce + hyper-connection post-mix, or declines.
-    fn launch_hc_post(&mut self, a: HcPostSum) -> Result<bool, Error> {
-        if !self.fused_hc_post || self.broken || !hc_post_fusable(&a) {
-            return Ok(false);
-        }
-        let Some(len) = a.rows.checked_mul(a.hidden) else {
-            return Ok(false);
-        };
-        let bytes = len * if a.io_bf16 { 2 } else { 4 };
-        let wbytes = wire_bytes(len, a.wire);
-        if wbytes > wire_chunk(a.wire) {
-            return Ok(false);
-        }
-        let Some(kernel) =
-            fused_by_wire(&self.hc_post_kernel, &self.hc_post_bf16_kernel, a.wire).cloned()
-        else {
-            return Ok(false);
-        };
-        let (sched, grid) = self.plan_launch(bytes, wbytes, Some(1))?;
-        if sched & 7 != 4 || grid != 1 {
-            return Ok(false);
-        }
-        let sched = if a.io_bf16 {
-            sched | SCHED_IO_BF16
-        } else {
-            sched
-        };
-        let mut args = KernelArgs::new();
-        args.device_ptr(self.areas.device_ptr())
-            .device_ptr(self.counters.device_ptr())
-            .device_ptr(self.fault.device_ptr())
-            .device_ptr(self.seq.device_ptr())
-            .u64(a.from)
-            .u64(a.hyper)
-            .u64(a.inj)
-            .u64(a.out)
-            .u32(a.rows as u32)
-            .u32(a.hc as u32)
-            .u32(a.hidden as u32)
-            .u32(u32::from(a.flags));
-        self.report_fused(FUSED_HC_POST, a.io_bf16, a.wire, len as u32);
-        self.finish_launch(&kernel, sched, 1, args)?;
-        Ok(true)
     }
 
     fn launch_gather(
@@ -1175,16 +833,14 @@ where
         if !self.carries(args.wire) {
             return Err(tessera_run::Error::Wire(args.wire));
         }
-        self.launch_sum_add_norm(args)
-            .map_err(|e| tessera_run::Error::Sums(Box::new(e)))
+        fused::launch_sum_add_norm(self, args).map_err(|e| tessera_run::Error::Sums(Box::new(e)))
     }
 
     fn sum_hc_post(&mut self, args: HcPostSum) -> Result<bool, tessera_run::Error> {
         if !self.carries(args.wire) {
             return Err(tessera_run::Error::Wire(args.wire));
         }
-        self.launch_hc_post(args)
-            .map_err(|e| tessera_run::Error::Sums(Box::new(e)))
+        fused::launch_hc_post(self, args).map_err(|e| tessera_run::Error::Sums(Box::new(e)))
     }
 
     fn gather(

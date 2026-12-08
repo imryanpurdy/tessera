@@ -3,158 +3,12 @@ use crate::arx::{
     resolve_knobs as arx_resolve_knobs, sum_chunk, use_pipe_gather, use_single_lane,
 };
 use crate::p2p::{
-    CROSS, CROSSOVER, HC_POST_BF16_ENTRY, HC_POST_ENTRY, LARGE_GRID, MAX_BYTES, ONE_SHOT_MAX,
-    SLOT_BYTES, SUM_NORM_BF16_ENTRY, SUM_NORM_ENTRY, Schedule, ack_offset, area_bytes,
-    fused_by_wire, hc_post_fusable, intel_sched, intel_source, pick, resident_payload,
-    resident_ranges, resolve_knobs as p2p_resolve_knobs, resolved_grids, source, spin_limit,
-    touched_ranges, wire_bytes,
+    CROSS, CROSSOVER, LARGE_GRID, SLOT_BYTES, Schedule, ack_offset, area_bytes, intel_source, pick,
+    resolve_knobs as p2p_resolve_knobs, resolved_grids, source, spin_limit, wire_bytes,
 };
 use tessera_device::{Backend, Options, flatten};
 use tessera_lower::Knobs;
 use tessera_mem::DType;
-use tessera_run::HcPostSum;
-
-#[test]
-fn fused_entries_are_intel_only() {
-    let intel = intel_source();
-    for entry in [
-        SUM_NORM_ENTRY,
-        SUM_NORM_BF16_ENTRY,
-        HC_POST_ENTRY,
-        HC_POST_BF16_ENTRY,
-    ] {
-        assert!(
-            intel.contains(entry),
-            "{entry} missing from the Intel source"
-        );
-        assert!(
-            !source().contains(entry),
-            "{entry} leaked into the CUDA source"
-        );
-    }
-    assert!(intel.contains("#ifdef P2P_INTEL"));
-}
-
-#[test]
-fn fused_kernels_follow_wire_not_io() {
-    let (f32_kernel, bf16_kernel) = (Some("sum_norm"), Some("sum_norm_bf16"));
-    // bf16 io over an f32 wire must not invoke a WIRE_BF16 kernel: the wire
-    // form picks the entry and the io form rides the sched bit.
-    assert_eq!(
-        fused_by_wire(&f32_kernel, &bf16_kernel, DType::F32),
-        Some(&"sum_norm")
-    );
-    assert_eq!(
-        fused_by_wire(&f32_kernel, &bf16_kernel, DType::Bf16),
-        Some(&"sum_norm_bf16")
-    );
-    assert_eq!(fused_by_wire(&f32_kernel, &bf16_kernel, DType::F16), None);
-    assert_eq!(fused_by_wire(&f32_kernel, &bf16_kernel, DType::Fp8), None);
-    let (missing, present): (Option<&str>, Option<&str>) = (None, Some("hc_post_bf16"));
-    assert_eq!(fused_by_wire(&missing, &present, DType::F32), None);
-    assert_eq!(
-        fused_by_wire(&missing, &present, DType::Bf16),
-        Some(&"hc_post_bf16")
-    );
-}
-
-#[test]
-fn fused_hc_post_requires_vec4_hidden() {
-    let args = |hidden| HcPostSum {
-        from: 1,
-        hyper: 2,
-        inj: 3,
-        out: 4,
-        rows: 2,
-        hc: 4,
-        hidden,
-        flags: 0,
-        wire: DType::F32,
-        io_bf16: false,
-    };
-    // The push writes whole vec4 columns, so those widths fuse.
-    assert!(hc_post_fusable(&args(6144)));
-    assert!(hc_post_fusable(&args(4)));
-    // A width that is not a multiple of four would have the scalar peer read
-    // reinterpret the f32 tail the push wrote; decline to the unfused path.
-    assert!(!hc_post_fusable(&args(6143)));
-    assert!(!hc_post_fusable(&args(1)));
-    assert!(!hc_post_fusable(&args(0)));
-    // The remaining declines match the launch gate.
-    let mut rows = args(6144);
-    rows.rows = 0;
-    assert!(!hc_post_fusable(&rows));
-    let mut hc = args(6144);
-    hc.hc = 0;
-    assert!(!hc_post_fusable(&hc));
-    let mut wire = args(6144);
-    wire.wire = DType::F16;
-    assert!(!hc_post_fusable(&wire));
-    // Counts the kernel passes as u32 must fit.
-    let mut huge = args(4096);
-    huge.rows = 1 << 21;
-    assert!(!hc_post_fusable(&huge));
-    assert!(hc_post_fusable(&args(4096)));
-    // An overflowing length declines instead of wrapping into the launch.
-    assert!(!hc_post_fusable(&args(usize::MAX)));
-}
-
-#[test]
-fn resident_ranges_align_and_coalesce() {
-    let nr = 4u32;
-    let area = area_bytes(nr);
-    let payload = resident_payload(ONE_SHOT_MAX);
-    let touched = touched_ranges(nr, payload);
-    // The kernel page already aligns every range, so coalescing only merges
-    // the adjacent ones and covers exactly the touched bytes.
-    let touched_bytes: usize = touched.iter().map(|&(_, len)| len).sum();
-    let page4k = resident_ranges(nr, payload, 4096);
-    assert_eq!(
-        page4k.iter().map(|&(_, len)| len).sum::<usize>(),
-        touched_bytes
-    );
-    // 4 KiB up to the widest page zeVirtualMemQueryPageSize reports on Xe2.
-    for page in [4 * 1024, 64 * 1024, 2 * 1024 * 1024] {
-        let limit = area.next_multiple_of(page);
-        let ranges = resident_ranges(nr, payload, page);
-        assert!(!ranges.is_empty());
-        for pair in ranges.windows(2) {
-            assert!(
-                pair[0].0 + pair[0].1 < pair[1].0,
-                "page {page}: ranges touch"
-            );
-        }
-        for &(off, len) in &ranges {
-            assert_eq!(off % page, 0, "page {page}: start {off} unaligned");
-            assert_eq!(len % page, 0, "page {page}: len {len} unaligned");
-            assert!(off + len <= limit, "page {page}: {off}+{len} past {limit}");
-        }
-        for &(off, len) in &touched {
-            assert!(
-                ranges.iter().any(|&(a, l)| a <= off && off + len <= a + l),
-                "page {page}: touched {off}+{len} uncovered"
-            );
-        }
-    }
-    // A whole-slot payload coalesces with its tail page, and slots sharing a
-    // page merge; the payload prefix never reaches the tail, so it cannot.
-    for page in [4 * 1024, 64 * 1024, 2 * 1024 * 1024] {
-        let whole = resident_ranges(nr, MAX_BYTES, page);
-        assert!(
-            whole.len() < touched.len(),
-            "page {page}: nothing coalesced"
-        );
-        assert!(
-            whole
-                .iter()
-                .any(|&(a, l)| a <= ack_offset(nr) && ack_offset(nr) + 4096 <= a + l),
-            "page {page}: ack block uncovered"
-        );
-    }
-    // Raising the one-shot knob keeps its one-shot pushes resident.
-    assert_eq!(resident_payload(ONE_SHOT_MAX), 2 * ONE_SHOT_MAX);
-    assert_eq!(resident_payload(ONE_SHOT_MAX * 2), 4 * ONE_SHOT_MAX);
-}
 
 #[test]
 fn p2p_kernel_flattens() {
@@ -231,22 +85,6 @@ fn p2p_layout_and_schedule() {
             "elems={elems} wire={wire:?}"
         );
     }
-}
-
-#[test]
-fn one_shot_select() {
-    let c = ONE_SHOT_MAX;
-    assert_eq!(intel_sched(true, 0, 1, 4, c, c), 4);
-    assert_eq!(intel_sched(true, 0, 1, 4, c + 1, c), 2);
-    assert_eq!(intel_sched(true, 0, 1, 4, 5120, 0), 2);
-    assert_eq!(intel_sched(true, 0, LARGE_GRID, 4, 5120, c), 2);
-    assert_eq!(intel_sched(true, 2, 1, 4, 5120, c), 2);
-    assert_eq!(intel_sched(true, 0, 1, 8, 5120, c), 2);
-    assert_eq!(intel_sched(false, 0, 1, 4, 5120, c), 0);
-    assert_eq!(
-        p2p_resolve_knobs(&Knobs::default(), "sm_121").one_shot_max,
-        c
-    );
 }
 
 #[test]

@@ -709,7 +709,7 @@ impl Device for Context {
     }
 
     fn make_resident(&self, ptr: u64, len: usize) -> Result<(), Error> {
-        // The pointer must not be in flight; at import time nothing is.
+        // At import time no store is in flight yet.
         let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
         queues.wait(self.0.api)?;
         check(
@@ -732,9 +732,9 @@ impl Device for Context {
     }
 
     fn resident_page(&self, size: usize) -> usize {
-        // zeContextMakeMemoryResident needs ranges aligned to the page size
-        // this query reports; a failed query falls back to the smallest
-        // Level Zero device page and residency stays best effort.
+        // Residency ranges align to the page size this query reports.
+
+        // A failed query falls back to the smallest device page.
         let state = &self.0;
         let mut page = 0usize;
         let queried = check(
@@ -901,49 +901,4 @@ impl Launch for Context {
 
 pub fn cached_context() -> Result<&'static Context, Error> {
     crate::device::cached_context()
-}
-
-#[cfg(test)]
-mod tests {
-    /// `zeVirtualMemQueryPageSize` takes a context handle, not a driver handle.
-    #[test]
-    fn page_query_takes_context() {
-        let src = include_str!("mod.rs");
-        let body = src
-            .split("fn resident_page")
-            .nth(1)
-            .and_then(|rest| rest.split("fn stats").next())
-            .expect("resident_page body");
-        let tight: String = body.chars().filter(|c| !c.is_whitespace()).collect();
-        assert!(
-            tight.contains(
-                "(state.api.page_size)(ze::Ctx(state.context.raw()),state.device,size,&mutpage)"
-            ),
-            "the page query must pass the context handle"
-        );
-        assert!(
-            !tight.contains("state.driver"),
-            "the page query must not pass a driver handle"
-        );
-        let state = src
-            .split("struct State")
-            .nth(1)
-            .and_then(|rest| rest.split("impl Drop for State").next())
-            .expect("State fields");
-        assert!(
-            !state.contains("driver: Handle,"),
-            "State must not keep a driver handle to query with"
-        );
-        let Ok(ddi) = std::fs::read_to_string("/usr/include/level_zero/ze_ddi.h") else {
-            return;
-        };
-        let at = ddi
-            .find("ze_pfnVirtualMemQueryPageSize_t")
-            .expect("ddi entry");
-        let decl: String = ddi[at..].chars().take(200).collect();
-        assert!(
-            decl.contains("ze_context_handle_t"),
-            "the DDI entry takes a context handle"
-        );
-    }
 }

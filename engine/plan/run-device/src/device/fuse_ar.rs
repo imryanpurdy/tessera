@@ -319,9 +319,9 @@ pub(super) fn match_add_norm_pair<D: Device + Launch<Kernel = <D as Device>::Ker
     Ok(check_add_norm(&runner.base.plan, step, next_i, next, &vals, ptr).map(|a| (next_rel, a)))
 }
 
-/// Gates shared by every consumer the peephole may fold into an all-reduce.
-/// `split_lane0` requires the consumer on lane 0 (the split-phase wait lane)
-/// instead of on the all-reduce's own lane.
+// `split_lane0` requires the consumer on the split-phase wait lane.
+
+/// Gates shared by consumers folded into an all-reduce.
 fn fusable_next<D: Device>(
     runner: &Runner<D>,
     step: &Step,
@@ -406,8 +406,9 @@ pub(super) fn check_add_norm(
     if rows.checked_mul(width) != Some(ar_out.len) || weight.len != width {
         return None;
     }
-    // The fused kernel re-reads `src` while writing `out` and `save`, which
-    // the unfused consumer never does, so overlapping them corrupts the sum.
+    // The fused kernel re-reads `src` while writing `out` and `save`.
+
+    // The unfused consumer reads `src` once.
     if slot_overlaps(out, src) || save.is_some_and(|s| slot_overlaps(s, src)) {
         return None;
     }
@@ -432,8 +433,9 @@ pub(super) fn check_add_norm(
     })
 }
 
-/// The Intel hyper-connection post-mix kernel: the real all-reduce consumer on
-/// Flash-Next and GLM-5.3-Flash.
+// The real all-reduce consumer on Flash-Next recipes.
+
+/// The Intel hyper-connection post-mix kernel name.
 const HC_POST: &str = "intel_hc_post";
 
 /// Matches an `AllReduce` followed by an Intel hyper-connection post-mix.
@@ -481,7 +483,10 @@ pub(super) fn check_hc_post(
         _ => return None,
     };
     let io_name = if io_bf16 { "bf16" } else { "f32" };
-    // `intel_hc_post` launches `(hyper, y, inj)`; `y` is the all-reduce output.
+    // `intel_hc_post` launches `(hyper, y, inj)`.
+
+    // `y` is the all-reduce output slot.
+
     let (hyper, y, inj) = (next.reads[0], next.reads[1], next.reads[2]);
     if !slot_same(y, ar_out) || y.form.name() != io_name {
         return None;
@@ -501,7 +506,10 @@ pub(super) fn check_hc_post(
         | (u8::from(io_bf16) << 1)
         | (u8::from(inj_b) << 2)
         | (u8::from(out_b) << 3);
-    // Three counts mean a uniform entry (flags baked in); four carry them.
+    // Three counts mean a uniform entry with baked flags.
+
+    // Four counts carry the flags too.
+
     if !matches!(vals.len(), 3 | 4) || (vals.len() == 4 && vals[3] as u8 != flags) {
         return None;
     }
@@ -512,9 +520,13 @@ pub(super) fn check_hc_post(
     if rows == 0 || hc == 0 || hidden == 0 {
         return None;
     }
-    // The fused consumer reads peers vec4-wise, so a hidden width that is not
-    // a whole number of vec4 columns declines; `P2p::launch_hc_post` gates on
-    // the same condition, and the unfused consumer still runs either way.
+    // The fused consumer reads peers vec4-wise.
+
+    // A hidden width with a partial vec4 column declines.
+
+    // `P2p::launch_hc_post` gates on the same condition.
+
+    // The unfused consumer still runs either way.
     if !hidden.is_multiple_of(4) {
         return None;
     }
@@ -525,9 +537,13 @@ pub(super) fn check_hc_post(
     {
         return None;
     }
-    // `inj` is read once per row; writing over it would corrupt later lanes.
-    // The fused kernel also re-reads `src` while writing `out`, so an
-    // overlapping `out` corrupts the r == me summand.
+    // `inj` is read once per row.
+
+    // Writing over `inj` corrupts later lanes.
+
+    // The fused kernel re-reads `src` while writing `out`.
+
+    // An overlapping `out` corrupts the r == me summand.
     if slot_overlaps(out, hyper)
         || slot_overlaps(out, inj)
         || slot_overlaps(out, src)

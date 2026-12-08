@@ -1,32 +1,45 @@
 // Intel Xe2 one-shot push allreduce fused with its consumer.
-//
-// Two consumers ship here:
-//   tessera_p2p_sum_norm     residual add + RMS norm (dense/standard sites)
-//   tessera_p2p_hc_post      hyper-connection post-mix (Flash-Next, GLM-5.3-Flash)
-//
-// Both run the same protocol as `one_shot`: push into every peer's ring slot,
-// gate, publish the tail flags, wait for the peers' flags, then consume
-// locally. Nothing materialises the all-reduce result, and the wait carries a
-// bounded backoff (`spin_ge`) so peer waits stop saturating the memory fabric.
-//
-// Numerics (must hold exactly, see the spec):
-//   1. every summand is rounded to the wire format before it is pushed, and
-//      the `r == me` summand is re-rounded identically here;
-//   2. the sum is rank-ordered fp32 (r = 0..nr-1), never reordered;
-//   3. the sum is rounded once to the io form, exactly as the materialising
-//      `sum_mask` store would round it, so the fold removes a materialisation
-//      and not a rounding;
-//   4. the residual add and the norm run in fp32; `eps` arrives as bits;
-//   5. one rounding to the output form happens at the final store.
+
+// Two consumers ship here, both under `P2P_INTEL`.
+
+// `tessera_p2p_sum_norm`: residual add and RMS norm.
+
+// `tessera_p2p_hc_post`: hyper-connection post-mix sites.
+
+// Both follow the `one_shot` protocol over the ring slots.
+
+// Nothing materialises the all-reduce result.
+
+// `spin_ge` bounds the peer wait with a backoff.
+
+// Numerics must hold exactly, see the spec below.
+
+// 1. Summands round to the wire before their push.
+
+//    The `r == me` summand re-rounds the same way here.
+
+// 2. The sum is rank-ordered fp32, never reordered.
+
+// 3. The sum rounds once to the io form.
+
+//    The materialising `sum_mask` store rounded it the same way.
+
+//    The fold drops a materialisation, not a rounding.
+
+// 4. The residual add and norm run in fp32.
+
+//    `eps` arrives as raw bits.
+
+// 5. One final rounding to the output form.
 
 #ifdef P2P_INTEL
 
 // Widest work-group the fused kernels can be launched with.
 #define P2P_FUSED_THREADS 1024u
-// Vec4 columns one thread caches for the norm (12 floats per row).
+// Vec4 columns one thread caches, 12 floats per row.
 #define P2P_FUSED_COLS 3u
 
-// Rounds a sum to the io form the separate store would have rounded it to.
+// Rounds a sum to the io form of its store.
 static inline float4 round_io4(float4 v, bool io_bf16) {
     return io_bf16 ? unpack_bf16x4(pack_bf16x4(v)) : v;
 }
@@ -35,7 +48,7 @@ static inline float round_io1(float v, bool io_bf16) {
     return io_bf16 ? from_bf16_u16(to_bf16_u16(v)) : v;
 }
 
-// Scalar peer slot read, for widths that are not a multiple of four.
+// Scalar peer slot read for widths off the vec4 grid.
 static inline float norm_peer1(ulong slot_ptr, uint idx, const uint wire) {
     if (wire == WIRE_BF16) return from_bf16_u16(((__global const ushort*)slot_ptr)[idx]);
     if (wire == WIRE_FP16) return from_fp16_u16(((__global const ushort*)slot_ptr)[idx]);
@@ -60,8 +73,9 @@ static inline float norm_wg_sum(float v, __local float* red, uint nt) {
     return red[0];
 }
 
-// Rank-ordered fp32 sum of one vec4 column, rounded to the io form, plus the
-// residual.
+// Rank-ordered fp32 sum of one vec4 column.
+
+// Rounds to the io form, then adds any residual.
 static inline float4 norm_col(
     __global const ulong* areas, ulong seq, uint me, uint nr,
     ulong src, ulong resid, uint row_base4, uint j,
@@ -78,7 +92,7 @@ static inline float4 norm_col(
     return acc;
 }
 
-// Writes one normed vec4 column, and the pre-norm sum when `save` is set.
+// Writes one normed vec4 column, plus `save` when set.
 static inline void norm_store(
     ulong weight, ulong out, ulong save, uint row_base4, uint j, float inv, float4 v,
     bool w_al, bool w_bf16, bool out_al, bool save_al, bool io_bf16) {
@@ -87,11 +101,15 @@ static inline void norm_store(
     if (save != 0ull) store_io4(save, row_base4 + j, v, save_al, io_bf16);
 }
 
-// Residual add + weighted RMS norm over the peer sum.
-//
-// Rows up to `4 * P2P_FUSED_COLS * nt` floats cache the summed columns in
-// registers and read the peers once; wider rows re-read them for the output
-// pass, which costs a second pass over a payload that is at most one chunk.
+// Residual add and weighted RMS norm over the peer sum.
+
+// Short rows cache the summed columns in registers.
+
+// Short rows read the peers once for both passes.
+
+// Wide rows re-read the peers for the output pass.
+
+// The second pass spans at most one chunk of payload.
 static inline void sum_norm_body(
     __global const ulong* areas, ulong seq, uint me, uint nr,
     ulong src, ulong resid, ulong weight, ulong out, ulong save,
@@ -145,9 +163,11 @@ static inline void sum_norm_body(
     }
 }
 
-// Hyper-connection post-mix over the peer sum:
-//   out[o, t, i] = hyper[o, t, i] + inj[o, t] * sum_peers(y)[o, i]
-// i.e. exactly `hyper.add(&y.mul(&inj))` with one rounding at the store.
+// Hyper-connection post-mix over the peer sum.
+
+// out[o,t,i] = hyper[o,t,i] + inj[o,t] * sum_peers(y)[o,i]
+
+// Matches `hyper.add(&y.mul(&inj))`, one rounding at the store.
 static inline void hc_post_body(
     __global const ulong* areas, ulong seq, uint me, uint nr,
     ulong src, ulong hyper, ulong inj, ulong out,
@@ -205,7 +225,9 @@ static inline void hc_post_body(
     }
 }
 
-// Push, gate, tail flags, peer wait. Returns false on a fault or timeout.
+// Push, gate, tail flags, then the peer wait.
+
+// False means a peer fault or a spin timeout.
 static inline bool fused_push(
     __global const ulong* areas, ulong mine, ulong seq, uint me, uint nr,
     ulong src, uint n, bool io_bf16, const uint wire,

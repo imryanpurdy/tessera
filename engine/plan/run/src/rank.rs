@@ -40,7 +40,7 @@ pub struct HcPostSum {
     pub rows: usize,
     pub hc: usize,
     pub hidden: usize,
-    /// Bit 0 `hyper`, bit 1 `y`, bit 2 `inj`, bit 3 `out` are BF16.
+    /// Bits 0..3 mark `hyper`, `y`, `inj`, `out` as BF16.
     pub flags: u8,
     pub wire: DType,
     pub io_bf16: bool,
