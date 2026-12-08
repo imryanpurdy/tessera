@@ -394,6 +394,8 @@ pub(super) fn check_add_norm(
         "bf16" => true,
         _ => return None,
     };
+    // Writes over live reads corrupt later rows.
+
     if resid.is_some_and(|r| slot_overlaps(out, r))
         || slot_overlaps(out, weight)
         || save.is_some_and(|s| slot_overlaps(s, weight) || slot_overlaps(s, out))

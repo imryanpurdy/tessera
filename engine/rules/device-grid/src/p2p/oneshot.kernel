@@ -1,5 +1,8 @@
 // One-shot push allreduce for small four-rank sums.
 
+// Gate for the Intel-only dispatch in `sum_body`.
+#define P2P_ONESHOT 1
+
 // Flush this CTA's writes then sync its threads.
 P2P_FN void one_shot_gate(bool sys) {
 #ifdef P2P_CPP
@@ -19,6 +22,11 @@ P2P_FN bool one_shot(
     uint n, uint lo4, uint hi4,
     bool aligned_src, bool aligned_dst, bool io_bf16, bool last P2P_SYNC_PARAMS
     P2P_TIMING_PARAM P2P_W_PARAM) {
+    // Wait until peers retire slots reused two epochs back.
+    for (uint k = 1u; k < nr; k++) {
+        uint peer = (me + k) % nr;
+        if (!P2P_SPIN_GE(ack_of(mine, nr, peer), seq - (ulong)2)) return false;
+    }
     for (uint k = 1u; k < nr; k++) {
         uint peer = (me + k) % nr;
         P2P_W_CALL(write_slice)(

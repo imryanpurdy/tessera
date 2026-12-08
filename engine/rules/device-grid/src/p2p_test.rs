@@ -272,3 +272,36 @@ fn p2p_grid_and_packer() {
     let bits = (598.5_f32 / 448.0_f32).to_bits();
     assert_eq!(((bits + 0xFFFF) >> 16) as u16, 0x3FAB);
 }
+
+#[test]
+fn one_shot_dispatch() {
+    // Only the Intel program dispatches the one-shot schedule.
+    let intel = intel_source();
+    assert!(intel.contains("#define P2P_ONESHOT"));
+    assert!(intel.contains("} else if (sched == 4u) {"));
+    let def = intel
+        .find("P2P_FN bool one_shot(")
+        .expect("one_shot missing");
+    let body = &intel[def..def + 2000];
+    let gate = body.find("P2P_SPIN_GE(ack_of(mine, nr, peer), seq - (ulong)2)");
+    assert!(gate.is_some_and(|g| g < body.find("P2P_W_CALL(write_slice)").unwrap()));
+    let cuda = source();
+    assert!(
+        !cuda.contains("P2P_FN bool one_shot"),
+        "one_shot leaked into CUDA"
+    );
+    assert!(
+        !cuda.contains("#define P2P_ONESHOT"),
+        "CUDA announces one-shot"
+    );
+    let g = cuda
+        .find("#ifdef P2P_ONESHOT")
+        .expect("dispatch is not gated");
+    let d = cuda
+        .find("} else if (sched == 4u) {")
+        .expect("dispatch missing");
+    assert!(
+        d < cuda[g..].find("#endif").unwrap() + g,
+        "dispatch outside gate"
+    );
+}

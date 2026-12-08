@@ -274,3 +274,21 @@ fn hc_post_gates() {
     let live = pl(p.steps, Some(Slot::floats(1, hidden)));
     assert!(post(&live, &live.steps[1], &vals).is_none());
 }
+
+#[test]
+fn add_norm_overlap_gates() {
+    let (w, v) = (6144usize, [1u32, 6144, 1e-5f32.to_bits()]);
+    let at = |s: Slot| s.buffer as u64 + 10;
+    let [src, ar, r, wt, o, sv] = [0, 1, 2, 3, 4, 5].map(|b| slot(b, w, false));
+    let case = |rs, wa, ou, vs| {
+        let a = st(&[src], ar, &[], "");
+        let p = two(a, st(&[ar, rs, wa], ou, &[vs], "block_add_norm_save"));
+        check_add_norm(&p, &p.steps[0], 1, &p.steps[1], &v, at)
+    };
+    assert!(case(r, wt, o, sv).is_some());
+    assert!(case(r, wt, win(r, 4096, w), sv).is_none());
+    assert!(case(r, wt, win(wt, 4096, w), sv).is_none());
+    assert!(case(r, wt, o, win(wt, 4096, w)).is_none());
+    assert!(case(r, wt, o, win(o, 4096, w)).is_none());
+    assert!(case(r, wt, o, win(r, 4096, w)).is_none());
+}
