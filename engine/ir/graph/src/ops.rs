@@ -1,7 +1,7 @@
 //! Ops: one table row each, with their facts.
 
 use crate::dims::{DimExpr, Shape};
-use crate::node::{Attend, Conv, Delta, GroupIndex, Mask, Qsa, Row, Select, View};
+use crate::node::{Attend, Conv, Delta, GroupIndex, Mask, Qsa, Row, Select, Ssm, View};
 use crate::stages::{Pin, Stage};
 use crate::types::DType;
 use serde::{Deserialize, Serialize};
@@ -84,8 +84,19 @@ ops! {
         state: d.state,
         pin: Pin::Attention,
     }
+    /// Inputs, state projections, log decays and step sizes.
+    Ssm(s: Ssm) => {
+        args: 5 + 2 * usize::from(s.state.is_some()),
+        reduces: true,
+        state: s.state,
+        pin: Pin::Attention,
+    }
     /// Block-compressed sparse attention indexer.
-    Qsa(q: Qsa) => { args: q.arity(), reduces: true }
+    Qsa(q: Qsa) => {
+        args: q.arity(),
+        reduces: true,
+        appends: q.block_cache.is_some(),
+    }
     /// Each channel sums its last `K` rows, weighted by taps.
     Conv(c: Conv) => {
         args: 2 + 2 * usize::from(c.state.is_some()) + usize::from(c.tree),
@@ -95,6 +106,7 @@ ops! {
     GroupIndex(gi: GroupIndex) => {
         args: 7 + usize::from(gi.raw_state.is_some()),
         reduces: true,
+        appends: gi.group_cache.is_some(),
         state: gi.raw_state,
         pin: Pin::Attention,
     }
@@ -162,6 +174,7 @@ impl Op {
             | Op::Matmul
             | Op::Attend(_)
             | Op::Delta(_)
+            | Op::Ssm(_)
             | Op::Qsa(_)
             | Op::Conv(_)
             | Op::Mask(_)

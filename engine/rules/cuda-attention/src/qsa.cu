@@ -19,12 +19,6 @@ constexpr u32 QSA_SKIP = 0xFFFFFFFFu;
 constexpr u32 QSA_MAX_TOPK = 2048u;
 constexpr u32 QSA_KEY_SMEM = 512u;
 
-static __device__ __forceinline__ float qsa_load_f(const void* p, u64 idx, u32 is_bf16) {
-    return (is_bf16 != 0u)
-        ? __int_as_float(u32(static_cast<const u16*>(p)[idx]) << 16u)
-        : static_cast<const float*>(p)[idx];
-}
-
 static __device__ __forceinline__ u16 qsa_f32_to_bf16_rn(float v) {
     u32 bits = __float_as_uint(v);
     u32 mag = bits & 0x7FFFFFFFu;
@@ -40,12 +34,6 @@ static __device__ __forceinline__ void qsa_store_bk(void* p, u64 idx, float v, u
     } else {
         static_cast<float*>(p)[idx] = v;
     }
-}
-
-static __device__ __forceinline__ float qsa_load_k(const void* p, u64 idx, u32 fmt) {
-    if (fmt == 0u) return prim::from_e4m3(static_cast<const u8*>(p)[idx]);
-    if (fmt == 1u) return __int_as_float(u32(static_cast<const u16*>(p)[idx]) << 16u);
-    return static_cast<const float*>(p)[idx];
 }
 
 static __device__ __forceinline__ u32 qsa_f32_order(float v) {
@@ -353,10 +341,16 @@ extern "C" __global__ QSA_KEY_BOUNDS void tessera_qsa_keys_inc(
     float theta, float eps, u32 seqs, u32 max_blocks, u32 live_rows,
     u32 dim, u32 compress, u32 rotary, u32 ctx_param, u32 page_shift,
     u32 k_fmt, u32 kn_bf16, u32 bk_bf16, const u32* mrope, const u32* mrope_host,
-    u32 has_mrope, u32 interleaved, u32 axes, u32 s0, u32 s1, u32 s2, u32 mrope_stride) {
+    u32 has_mrope, u32 interleaved, u32 axes, u32 s0, u32 s1, u32 s2, u32 mrope_stride,
+    u32* out, u32 picks) {
     u32 g = blockIdx.x;
     if (g >= live_rows) return;
-    u32 b = positions[g] / compress, s = slots[g];
+    u32 pos = positions[g];
+    if (picks > 0u) {
+        u32* dst = out + u64(g) * u64(picks);
+        for (u32 i = threadIdx.x; i < picks; i += QSA_KEY_THREADS) dst[i] = (i <= pos) ? i : QSA_SKIP;
+    }
+    u32 b = pos / compress, s = slots[g];
     if (b >= max_blocks || s >= seqs) return;
     for (u32 j = g + 1u; j < live_rows; j++) {
         if (slots[j] == s && (positions[j] / compress) == b) return;
@@ -366,17 +360,11 @@ extern "C" __global__ QSA_KEY_BOUNDS void tessera_qsa_keys_inc(
         theta, eps, s, b * compress, dim, compress, rotary, ctx_param, page_shift, k_fmt,
         kn_bf16, bk_bf16, has_mrope, interleaved, axes, s0, s1, s2, mrope_stride);
 }
-
 struct alignas(16) qsa_score_smem {
     float q[32][4][17];
     float k[64][17];
     const void* k_ptr[64];
-    u32 slot[32];
-    u32 comp[32];
-    u32 max_comp;
-    u32 same_slot;
-    u32 rem_mask;
-    u32 cur_slot;
+    u32 slot[32], comp[32], max_comp, same_slot, rem_mask, cur_slot;
 };
 
 struct alignas(16) qsa_topk_smem {
@@ -642,6 +630,17 @@ static __device__ __forceinline__ void qsa_score_body(
     u32 r0, b0, nr;
     if (!qsa_tile_begin<32u>(slots, positions, m0, nm, live_rows, seqs, queries, max_blocks, compress, block_topk, ragged, sm, r0, b0, nr)) return;
     u32 tid = threadIdx.x;
+    if (nr == 1u && u64(heads) * u64(dim) <= 2176ull) {
+        u32 mc = sm.comp[0];
+        if (tid < 64u) {
+            u32 b = b0 + tid;
+            sm.k_ptr[tid] = (b < mc)
+                ? qsa_bk_row_ptr(bk, bk_host, page_table, sm.slot[0], b, max_blocks, dim, compress, bk_bf16, cached, ctx_param, page_shift)
+                : nullptr;
+        }
+        qsa_score_m1(q, &sm.q[0][0][0], sm.k_ptr, scores, m0, r0, b0, mc, max_blocks, heads, dim, q_bf16, bk_bf16);
+        return;
+    }
     u32 ty = tid >> 3u;
     u32 tx = tid & 7u;
     while (qsa_next_slot(sm.slot, sm.comp, nr, sm.max_comp, sm.same_slot, sm.rem_mask, sm.cur_slot, nullptr)) {
