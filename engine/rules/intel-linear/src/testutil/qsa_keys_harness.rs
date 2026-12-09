@@ -8,9 +8,8 @@ use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load};
 use tessera_lower::kept::{self, Layout};
-use tessera_lower::{Device, Limits, Pick, Pins, Plan, Platform, Settings, Shape, Source, lower};
-use tessera_run::open;
-use tessera_testkit::{Noise, cosine_f32, fill, max_abs_diff};
+use tessera_lower::{Device, Limits, Pins, Plan, Platform, Settings, Shape, Source, lower};
+use tessera_testkit::{Noise, fill};
 use tessera_trace::{Model, QsaMrope};
 
 const HEADS: DimName = DimName::named("IndexHeads");
@@ -18,7 +17,7 @@ const DIM: DimName = DimName::named("IndexDim");
 const BLOCK: DimName = DimName::named("IndexBlockDim");
 
 /// EXLR8 indexer: four heads, 128 wide, 64 rotated, interleaved M-RoPE.
-const EXLR8: Option<QsaMrope> = Some(QsaMrope {
+pub(super) const EXLR8: Option<QsaMrope> = Some(QsaMrope {
     sections: [11, 11, 10],
     interleaved: true,
 });
@@ -36,10 +35,6 @@ fn cfg(compress: u32, budget: u32, rotary: u32, mrope: Option<QsaMrope>) -> Qsa 
     }
 }
 
-fn dt(bf16: bool) -> DType {
-    if bf16 { DType::Bf16 } else { DType::F32 }
-}
-
 fn port(role: Role, ty: TensorType) -> Port {
     Port { role, ty }
 }
@@ -55,32 +50,32 @@ fn dims_rows(ctx: u64, dim: u64, compress: u64, rows: u64) -> Vec<Dim> {
     ]
 }
 
-fn k_norm(m: &Model, bf16: bool) -> tessera_trace::Tensor {
+/// Graph floats stay `F32`. Pins request BF16 storage.
+fn k_norm(m: &Model) -> tessera_trace::Tensor {
     m.weight(
         &[PathSeg::Field("k_norm".into())],
-        TensorType::new([DIM], dt(bf16)),
+        TensorType::new([DIM], DType::F32),
     )
 }
 
 /// Whole-sequence keys over a plain key buffer.
-fn whole_at(
+pub(super) fn whole_at(
     ctx: u64,
     dim: u64,
     compress: u64,
     rotary: u32,
     mrope: Option<QsaMrope>,
-    bf16: bool,
 ) -> Graph {
     let m = Model::new(dims_rows(ctx, dim, compress, 64));
-    let kn = k_norm(&m, bf16);
+    let kn = k_norm(&m);
     let mut ports = vec![
         port(
             Role::Tokens,
-            TensorType::new([Seqs, Context, HEADS, DIM], dt(bf16)),
+            TensorType::new([Seqs, Context, HEADS, DIM], DType::F32),
         ),
         port(
             Role::Tokens,
-            TensorType::new([Seqs, Context, DIM], dt(bf16)),
+            TensorType::new([Seqs, Context, DIM], DType::F32),
         ),
     ];
     if mrope.is_some() {
@@ -100,21 +95,23 @@ fn whole_at(
 
 /// Ragged keys, appended or written to a persistent block cache.
 #[allow(clippy::too_many_arguments, reason = "the whole graph shape")]
-fn ragged_at_rows(
+pub(super) fn ragged_at_rows(
     ctx: u64,
     dim: u64,
     compress: u64,
     rotary: u32,
     mrope: Option<QsaMrope>,
     cached: bool,
-    bf16: bool,
     rows_bound: u64,
 ) -> Graph {
     let m = Model::new(dims_rows(ctx, dim, compress, rows_bound));
-    let kn = k_norm(&m, bf16);
+    let kn = k_norm(&m);
     let mut ports = vec![
-        port(Role::Tokens, TensorType::new([Rows, HEADS, DIM], dt(bf16))),
-        port(Role::Tokens, TensorType::new([Rows, DIM], dt(bf16))),
+        port(
+            Role::Tokens,
+            TensorType::new([Rows, HEADS, DIM], DType::F32),
+        ),
+        port(Role::Tokens, TensorType::new([Rows, DIM], DType::F32)),
         port(Role::Slots, TensorType::new([Rows], DType::U32)),
         port(Role::Positions, TensorType::new([Rows], DType::U32)),
     ];
@@ -126,7 +123,7 @@ fn ragged_at_rows(
     }
     let ins = m.entry_many(EntryKind::Step, &ports);
     let by = [&ins[2], &ins[3]];
-    let keys = m.kept(TensorType::new([Seqs, Context, DIM], dt(bf16)));
+    let keys = m.kept(TensorType::new([Seqs, Context, DIM], DType::F32));
     let kr = ins[1].append(&keys, by);
     let mr = ins.get(4).map(|t| {
         t.append(
@@ -161,7 +158,7 @@ fn platform() -> Platform {
     }
 }
 
-fn entries(p: &Plan) -> Vec<String> {
+pub(super) fn entries(p: &Plan) -> Vec<String> {
     p.steps
         .iter()
         .map(|s| s.kernel.entry().to_string())
@@ -169,24 +166,35 @@ fn entries(p: &Plan) -> Vec<String> {
 }
 
 fn plan(g: &Graph, ctx: u64, layout: &'static dyn Layout, keys: Option<&'static dyn Load>) -> Plan {
-    plan_sizes(g, &[(Seqs, 2), (Context, ctx), (Rows, 1)], layout, keys)
+    plan_sizes(
+        g,
+        &[(Seqs, 2), (Context, ctx), (Rows, 1)],
+        layout,
+        keys,
+        None,
+    )
 }
 
-fn plan_sizes(
+pub(super) fn plan_sizes(
     g: &Graph,
     sizes: &[(DimName, u64)],
     layout: &'static dyn Layout,
     keys: Option<&'static dyn Load>,
+    bar: Option<&str>,
 ) -> Plan {
-    let pins = keys.map_or_else(Pins::default, |f| Pins::default().kept(f));
+    // Pin activations and kept rows for `qk_keys` bf16 flags.
+    let pins = keys.map_or_else(Pins::default, |f| Pins::default().activations(f).kept(f));
     let mut dev = Device::guess(&Settings::default())
         .on(platform())
         .pinned(pins);
+    if let Some(name) = bar {
+        dev = dev.without(name);
+    }
     dev.kept = layout;
     lower(g, 0, sizes, &dev).unwrap()
 }
 
-fn assert_keys(p: &Plan, want: &str) {
+pub(super) fn assert_keys(p: &Plan, want: &str) {
     let seen = entries(p);
     assert!(seen.contains(&want.to_string()), "{seen:?}");
     assert!(
@@ -197,7 +205,7 @@ fn assert_keys(p: &Plan, want: &str) {
 
 pub fn prepares_whole_keys() {
     for bf16 in [false, true] {
-        let g = whole_at(8192, 64, 2, 8, None, bf16);
+        let g = whole_at(8192, 64, 2, 8, None);
         let p = plan(
             &g,
             8192,
@@ -212,7 +220,7 @@ pub fn prepares_ragged_keys() {
     let paged = kept::named("paged").expect("paged layout");
     for layout in [kept::DENSE, paged, &kept::PAGED16, kept::RING] {
         for cached in [false, true] {
-            let g = ragged_at_rows(8192, 64, 2, 8, None, cached, false, 64);
+            let g = ragged_at_rows(8192, 64, 2, 8, None, cached, 64);
             let p = plan(&g, 8192, layout, None);
             assert_keys(&p, "qk_keys");
         }
@@ -221,7 +229,7 @@ pub fn prepares_ragged_keys() {
 
 pub fn prepares_exlr8_keys() {
     for cached in [false, true] {
-        let g = ragged_at_rows(8192, 128, 4, 64, EXLR8, cached, true, 64);
+        let g = ragged_at_rows(8192, 128, 4, 64, EXLR8, cached, 64);
         let p = plan(&g, 8192, &kept::PAGED16, Some(BF16_FORM));
         assert_keys(&p, "qk_keys");
     }
@@ -232,7 +240,7 @@ pub fn prepares_split_mrope() {
         sections: [2, 1, 1],
         interleaved: false,
     });
-    let g = whole_at(8192, 16, 2, 8, split, false);
+    let g = whole_at(8192, 16, 2, 8, split);
     let p = plan(&g, 8192, kept::DENSE, None);
     assert_keys(&p, "qk_keys");
 }
@@ -250,7 +258,7 @@ fn assert_expanded(p: &Plan, tag: &str) {
 
 pub fn prepares_expand_short_context() {
     for bf16 in [false, true] {
-        let g = whole_at(64, 64, 2, 8, None, bf16);
+        let g = whole_at(64, 64, 2, 8, None);
         let p = plan(
             &g,
             64,
@@ -259,7 +267,7 @@ pub fn prepares_expand_short_context() {
         );
         assert_expanded(&p, "whole");
     }
-    let g = ragged_at_rows(64, 64, 2, 8, None, false, false, 64);
+    let g = ragged_at_rows(64, 64, 2, 8, None, false, 64);
     let p = plan(&g, 64, kept::DENSE, None);
     assert_expanded(&p, "ragged");
 }
@@ -277,7 +285,7 @@ pub fn emits_slm_tables() {
         (16, 2, 8, 32),
         (256, 4, 128, 256),
     ] {
-        let g = whole_at(8192, dim as u64, compress as u64, rotary, None, false);
+        let g = whole_at(8192, dim as u64, compress as u64, rotary, None);
         let p = plan(&g, 8192, kept::DENSE, None);
         let step = p
             .steps
@@ -846,24 +854,12 @@ pub fn table_port_bits() {
     });
 }
 
-fn sample(
-    g: &Graph,
-    sizes: &[(DimName, u64)],
-    seed: u64,
-    bf16: bool,
-) -> (Vec<Tensor>, Vec<Tensor>) {
+pub(super) fn sample(g: &Graph, sizes: &[(DimName, u64)], seed: u64) -> (Vec<Tensor>, Vec<Tensor>) {
     let mut noise = Noise(seed);
-    let round = |t: &Tensor| -> Tensor {
-        if bf16 {
-            Tensor::f32(t.shape.clone(), BF16_FORM.roundtrip(t.floats().unwrap()))
-        } else {
-            t.clone()
-        }
-    };
-    let w: Vec<Tensor> = g
+    let w: Vec<_> = g
         .weights
         .iter()
-        .map(|x| round(&fill(g, &x.ty, sizes, &mut noise).unwrap()))
+        .map(|x| fill(g, &x.ty, sizes, &mut noise).unwrap())
         .collect();
     let rows = sizes
         .iter()
@@ -878,89 +874,30 @@ fn sample(
             Role::Mrope => {
                 let t = fill(g, &p.ty, sizes, &mut noise).unwrap();
                 let n: usize = t.shape.iter().product();
-                Tensor::u32(t.shape.clone(), (0..n as u32).map(|i| i % 7).collect())
+                Tensor::u32(t.shape, (0..n as u32).map(|i| i % 7).collect())
             }
-            _ => round(&fill(g, &p.ty, sizes, &mut noise).unwrap()),
+            _ => fill(g, &p.ty, sizes, &mut noise).unwrap(),
         })
         .collect();
     (w, ins)
 }
 
-fn check_parity(got: &[f32], want: &[f32], tol: f32, tag: &str) {
-    let (cos, diff) = (cosine_f32(got, want), max_abs_diff(got, want));
-    assert!(
-        cos >= 0.999 && diff < tol,
-        "{tag}: cos={cos} max_abs_diff={diff}"
-    );
-}
-
-/// Settings for Intel hardware parity runs.
-pub fn intel_settings() -> Settings {
-    Settings {
-        backend: Pick::Gpu(Backend::Intel),
-        ..Settings::default()
-    }
-}
-
-pub fn keys_parity_whole(settings: &Settings) {
-    // Native `qk_keys` lowers from ctx 4096 up at these widths.
-    for &bf16 in &[false, true] {
-        for &mrope in &[None, EXLR8] {
-            let g = whole_at(8192, 128, 4, 64, mrope, bf16);
-            let sizes = [(Seqs, 2), (Context, 8192)];
-            let (w, ins) = sample(&g, &sizes, 5, bf16);
-            let want = run(&g, &w, 0, &ins).unwrap();
-            let form = if bf16 { BF16_FORM } else { F32_FORM };
-            let p = plan_sizes(&g, &sizes, kept::DENSE, Some(form));
-            assert_keys(&p, "qk_keys");
-            let mut r = open(p, settings).unwrap();
-            for (i, t) in w.iter().enumerate() {
-                r.load(i as u32, t.view()).unwrap();
-            }
-            let views: Vec<_> = ins.iter().map(Tensor::view).collect();
-            let got = r.run(&views).unwrap();
-            let tol = if bf16 { 2e-2 } else { 5e-3 };
-            check_parity(
-                got[0].floats().unwrap(),
-                want[0].floats().unwrap(),
-                tol,
-                &format!("whole bf16={bf16} mrope={mrope:?} {}", r.device()),
-            );
-        }
-    }
-}
-
-pub fn keys_parity_ragged(settings: &Settings) {
-    let paged = kept::named("paged").expect("paged layout");
-    for layout in [kept::DENSE, paged, &kept::PAGED16] {
-        for &bf16 in &[false, true] {
-            let g = ragged_at_rows(4096, 128, 4, 64, EXLR8, false, bf16, 512);
-            let sizes = [(Seqs, 1), (Context, 4096), (Rows, 512)];
-            let (w, ins) = sample(&g, &sizes, 11, bf16);
-            let mut store = Store::default();
-            let want = run_kept(&g, &w, &mut store, 0, &ins).unwrap();
-            let form = if bf16 { BF16_FORM } else { F32_FORM };
-            let p = plan_sizes(&g, &sizes, layout, Some(form));
-            assert_keys(&p, "qk_keys");
-            let tables = [p.table, p.index_table];
-            let mut r = open(p, settings).unwrap();
-            // Identity page tables align device rows with interp rows.
-            for t in tables.into_iter().flatten() {
-                let pages: Vec<u8> = (0..t.len as u32).flat_map(u32::to_le_bytes).collect();
-                r.held_mut().upload(t, &pages).unwrap();
-            }
-            for (i, t) in w.iter().enumerate() {
-                r.load(i as u32, t.view()).unwrap();
-            }
-            let views: Vec<_> = ins.iter().map(Tensor::view).collect();
-            let got = r.run(&views).unwrap();
-            let tol = if bf16 { 2e-2 } else { 5e-3 };
-            check_parity(
-                got[0].floats().unwrap(),
-                want[0].floats().unwrap(),
-                tol,
-                &format!("ragged {} bf16={bf16} {}", layout.name(), r.device()),
-            );
-        }
+/// `tessera_interp` runs the bf16-pinned parity graphs clean.
+pub fn runs_bf16_pinned() {
+    for bf16 in [false, true] {
+        let form = Some(if bf16 { BF16_FORM } else { F32_FORM });
+        let sizes = [(Seqs, 2), (Context, 8192)];
+        let g = whole_at(8192, 128, 4, 64, None);
+        let (w, ins) = sample(&g, &sizes, 5);
+        run(&g, &w, 0, &ins).unwrap();
+        assert_keys(&plan_sizes(&g, &sizes, kept::DENSE, form, None), "qk_keys");
+        let sizes = [(Seqs, 1), (Context, 4096), (Rows, 512)];
+        let g = ragged_at_rows(4096, 128, 4, 64, EXLR8, false, 512);
+        let (w, ins) = sample(&g, &sizes, 11);
+        run_kept(&g, &w, &mut Store::default(), 0, &ins).unwrap();
+        assert_keys(
+            &plan_sizes(&g, &sizes, &kept::PAGED16, form, None),
+            "qk_keys",
+        );
     }
 }

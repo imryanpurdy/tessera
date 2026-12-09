@@ -39,6 +39,11 @@ fn table_port_bits() {
 }
 
 #[test]
+fn runs_bf16_pinned() {
+    harness::runs_bf16_pinned();
+}
+
+#[test]
 fn keys_parity_whole() {
     if testing::intel_requested() {
         testing::require_gpu();
