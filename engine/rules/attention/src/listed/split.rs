@@ -279,8 +279,14 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let warps = tune.warps() as u32;
     let parts = sizes.lists() * splits as usize * (sizes.width + 2);
     let merge = [Read::Draft(0), Read::Node(reads[6])];
+    // A wide head streams its query per key.
+    let stream_q = sizes.stream_q(tree);
     Some(vec![
-        Draft::new(ListedAttend(sizes, warps, splits, tree.lanes), reads, parts),
+        Draft::new(
+            ListedAttend(sizes, warps, splits, tree.lanes, stream_q),
+            reads,
+            parts,
+        ),
         Draft::new(ListedMerge(sizes, splits), merge, sizes.len),
     ])
 }

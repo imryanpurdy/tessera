@@ -9,6 +9,8 @@ use tessera_run::{Error, Rank, Run, gpu};
 
 pub use tessera_run::testing::{host, lockstep};
 
+pub mod ze_info;
+
 /// A device runner on any `Device`, for tests.
 pub fn device<D>(plan: Plan, settings: &Settings) -> Result<Box<dyn Run>, Error>
 where

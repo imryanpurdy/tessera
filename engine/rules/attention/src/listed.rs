@@ -1,7 +1,9 @@
 //! Masked attention over listed keys, or computed keys by row.
 
+mod pass;
 mod split;
 
+use pass::{ListedMix, ListedScores, ListedStats};
 use split::{load_tiered1, load_tiered1_inline, load_tiered4, load_tiered4_inline};
 
 use tessera_codegen::kept::{self, Dense, Layout};
@@ -22,13 +24,20 @@ tessera_registry::knob_table! {
     kernel "listed_fused";
     warps = WARPS as usize, knob 1..=32;
     reg_slots = MAX_SLOTS, knob 4..=MAX_SLOTS as u64;
+    stream_q, knob 0..=1, unset;
 }
 
 /// Floats of a head one lane holds in registers.
 const MAX_SLOTS: usize = 20;
 
-/// Unroll bound for per-lane wide-load loops.
-const MAX_QUADS: u32 = (MAX_SLOTS / WIDE as usize) as u32;
+/// Head widths past this stream the query per lane.
+const WIDE_HEAD: usize = 352;
+
+/// Whether a wide Intel or Metal head streams.
+fn streams(tree: &Tree, width: usize) -> bool {
+    let tabled = |b| tessera_registry::table::tabled(&tree.chip, Some(b));
+    width > WIDE_HEAD && (tabled("intel") || tabled("metal"))
+}
 
 /// Fused split-K attention: `splits` groups per query and head.
 #[kernel]
@@ -63,7 +72,10 @@ fn listed_attend(
     #[build] warps: u32,
     #[build] splits: u32,
     #[build] threads: u32,
+    #[build] reg_slots: usize,
+    #[build] reg_quads: u32,
     #[build] tiered: bool,
+    #[build] stream_q: bool,
     #[build] q_form: &'static dyn Stored,
     #[build] k_form: &'static dyn Stored,
     #[build] v_form: &'static dyn Stored,
@@ -95,24 +107,18 @@ fn listed_attend(
         keys
     };
     let mut q_at = list as u64 * width as u64;
+    // Whole wide loads cover the row.
     let quads = (width + lanes * WIDE - 1) / (lanes * WIDE);
-    let mut qr = [0.0f32; MAX_SLOTS];
-    let mut acc = [0.0f32; MAX_SLOTS];
-    for s in (0..quads).unroll(MAX_QUADS) {
-        let d = s * (lanes * WIDE) + l * WIDE;
+    // A quarter-scaled running mean per lane.
+    let mut acc = local::<f32>(reg_slots);
+    for s in (0..quads).unroll(reg_quads) {
         let b = (s * WIDE) as usize;
-        if d < width {
-            let qv = q.load4(q_at + d as u64);
-            qr[b] = qv.x;
-            qr[b + 1] = qv.y;
-            qr[b + 2] = qv.z;
-            qr[b + 3] = qv.w;
-        }
         acc[b] = 0.0;
         acc[b + 1] = 0.0;
         acc[b + 2] = 0.0;
         acc[b + 3] = 0.0;
     }
+    // One online softmax pass, split across groups.
     let mut peak = f32::NEG_INFINITY;
     let mut total = 0.0f32;
     let mut hits = 0u32;
@@ -143,54 +149,124 @@ fn listed_attend(
             stop = lo;
         }
     }
-    for p in (start + warp..stop).by(warps * splits) {
-        let mut j = p;
-        if from_list == 1 {
-            j = ids[row as u64 * picks as u64 + p as u64];
-        }
-        if j >= from && j < to {
-            let k_at = (kept_row(slot, j) as u64 * kv_heads as u64 + kv_head as u64) * width as u64;
-            let mut host = false;
-            if tiered {
-                host = kept_tier(slot, j) != 0;
+    // A wide head streams its query, two quads unrolled.
+    if stream_q {
+        for p in (start + warp..stop).by(warps * splits) {
+            let mut j = p;
+            if from_list == 1 {
+                j = ids[row as u64 * picks as u64 + p as u64];
             }
-            let mut dot = 0.0f32;
-            for s in (0..quads).unroll(MAX_QUADS) {
-                let d = s * (lanes * WIDE) + l * WIDE;
-                let b = (s * WIDE) as usize;
-                if d < width {
-                    let kv = load_tiered4(k, k_host, k_at + d as u64, host, tiered, k_form);
-                    dot += qr[b] * kv.x + qr[b + 1] * kv.y + qr[b + 2] * kv.z + qr[b + 3] * kv.w;
+            if j >= from && j < to {
+                let k_at =
+                    (kept_row(slot, j) as u64 * kv_heads as u64 + kv_head as u64) * width as u64;
+                let mut host = false;
+                if tiered {
+                    host = kept_tier(slot, j) != 0;
+                }
+                let mut dot = 0.0f32;
+                for s in (0..quads).unroll(2) {
+                    let d = s * (lanes * WIDE) + l * WIDE;
+                    if d < width {
+                        let kv = load_tiered4(k, k_host, k_at + d as u64, host, tiered, k_form);
+                        let qv = q.load4(q_at + d as u64);
+                        dot += qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+                    }
+                }
+                dot = sum32(dot);
+                let mut score = dot * scale;
+                if rel_win > 0 && j <= position && position - j < rel_win {
+                    score += rel_bias[list as u64 * rel_win as u64 + (position - j) as u64];
+                }
+                hits = 1;
+                let dropped = score.to_bits() == 0xff80_0000;
+                let seen = (total.to_bits() & 0x7fff_ffff) != 0;
+                let next = if seen { max(peak, score) } else { score };
+                let prev = if seen { total * exp(peak - next) } else { 0.0 };
+                let wt = exp(score - if dropped { 0.0 } else { next });
+                let sum_l = prev + wt;
+                let live = (sum_l.to_bits() & 0x7fff_ffff) != 0;
+                let old_s = if live { prev / sum_l } else { 1.0 };
+                let new_s = if live { wt / sum_l } else { wt };
+                peak = next;
+                total = sum_l;
+                for s in (0..quads).unroll(2) {
+                    let d = s * (lanes * WIDE) + l * WIDE;
+                    let b = (s * WIDE) as usize;
+                    if d < width {
+                        let vv = load_tiered4(v, v_host, k_at + d as u64, host, tiered, v_form);
+                        acc[b] = acc[b] * old_s + new_s * (vv.x * 0.25);
+                        acc[b + 1] = acc[b + 1] * old_s + new_s * (vv.y * 0.25);
+                        acc[b + 2] = acc[b + 2] * old_s + new_s * (vv.z * 0.25);
+                        acc[b + 3] = acc[b + 3] * old_s + new_s * (vv.w * 0.25);
+                    }
                 }
             }
-            dot = sum32(dot);
-            let mut score = dot * scale;
-            if rel_win > 0 && j <= position && position - j < rel_win {
-                score += rel_bias[list as u64 * rel_win as u64 + (position - j) as u64];
+        }
+    } else {
+        // The held row lives in registers across keys.
+        let mut qr = local::<f32>(reg_slots);
+        for s in (0..quads).unroll(reg_quads) {
+            let d = s * (lanes * WIDE) + l * WIDE;
+            let b = (s * WIDE) as usize;
+            if d < width {
+                let qv = q.load4(q_at + d as u64);
+                qr[b] = qv.x;
+                qr[b + 1] = qv.y;
+                qr[b + 2] = qv.z;
+                qr[b + 3] = qv.w;
             }
-            hits = 1;
-            // A -inf score weighs zero, yet its values still count.
-            let dropped = score.to_bits() == 0xff80_0000;
-            let seen = (total.to_bits() & 0x7fff_ffff) != 0;
-            let next = if seen { max(peak, score) } else { score };
-            let prev = if seen { total * exp(peak - next) } else { 0.0 };
-            let wt = exp(score - if dropped { 0.0 } else { next });
-            let sum_l = prev + wt;
-            let live = (sum_l.to_bits() & 0x7fff_ffff) != 0;
-            let old_s = if live { prev / sum_l } else { 1.0 };
-            let new_s = if live { wt / sum_l } else { wt };
-            peak = next;
-            total = sum_l;
-            for s in (0..quads).unroll(MAX_QUADS) {
-                let d = s * (lanes * WIDE) + l * WIDE;
-                let b = (s * WIDE) as usize;
-                if d < width {
-                    let vv = load_tiered4(v, v_host, k_at + d as u64, host, tiered, v_form);
-                    // A quarter-scaled running mean cannot overflow.
-                    acc[b] = acc[b] * old_s + new_s * (vv.x * 0.25);
-                    acc[b + 1] = acc[b + 1] * old_s + new_s * (vv.y * 0.25);
-                    acc[b + 2] = acc[b + 2] * old_s + new_s * (vv.z * 0.25);
-                    acc[b + 3] = acc[b + 3] * old_s + new_s * (vv.w * 0.25);
+        }
+        for p in (start + warp..stop).by(warps * splits) {
+            let mut j = p;
+            if from_list == 1 {
+                j = ids[row as u64 * picks as u64 + p as u64];
+            }
+            if j >= from && j < to {
+                let k_at =
+                    (kept_row(slot, j) as u64 * kv_heads as u64 + kv_head as u64) * width as u64;
+                let mut host = false;
+                if tiered {
+                    host = kept_tier(slot, j) != 0;
+                }
+                let mut dot = 0.0f32;
+                for s in (0..quads).unroll(reg_quads) {
+                    let d = s * (lanes * WIDE) + l * WIDE;
+                    let b = (s * WIDE) as usize;
+                    if d < width {
+                        let kv = load_tiered4(k, k_host, k_at + d as u64, host, tiered, k_form);
+                        dot +=
+                            qr[b] * kv.x + qr[b + 1] * kv.y + qr[b + 2] * kv.z + qr[b + 3] * kv.w;
+                    }
+                }
+                dot = sum32(dot);
+                let mut score = dot * scale;
+                if rel_win > 0 && j <= position && position - j < rel_win {
+                    score += rel_bias[list as u64 * rel_win as u64 + (position - j) as u64];
+                }
+                hits = 1;
+                // A -inf score weighs zero, yet its values still count.
+                let dropped = score.to_bits() == 0xff80_0000;
+                let seen = (total.to_bits() & 0x7fff_ffff) != 0;
+                let next = if seen { max(peak, score) } else { score };
+                let prev = if seen { total * exp(peak - next) } else { 0.0 };
+                let wt = exp(score - if dropped { 0.0 } else { next });
+                let sum_l = prev + wt;
+                let live = (sum_l.to_bits() & 0x7fff_ffff) != 0;
+                let old_s = if live { prev / sum_l } else { 1.0 };
+                let new_s = if live { wt / sum_l } else { wt };
+                peak = next;
+                total = sum_l;
+                for s in (0..quads).unroll(reg_quads) {
+                    let d = s * (lanes * WIDE) + l * WIDE;
+                    let b = (s * WIDE) as usize;
+                    if d < width {
+                        let vv = load_tiered4(v, v_host, k_at + d as u64, host, tiered, v_form);
+                        // A quarter-scaled running mean cannot overflow.
+                        acc[b] = acc[b] * old_s + new_s * (vv.x * 0.25);
+                        acc[b + 1] = acc[b + 1] * old_s + new_s * (vv.y * 0.25);
+                        acc[b + 2] = acc[b + 2] * old_s + new_s * (vv.z * 0.25);
+                        acc[b + 3] = acc[b + 3] * old_s + new_s * (vv.w * 0.25);
+                    }
                 }
             }
         }
@@ -205,7 +281,7 @@ fn listed_attend(
         m_s[warp] = if dead { mark } else { peak };
         l_s[warp] = total;
     }
-    for s in (0..quads).unroll(MAX_QUADS) {
+    for s in (0..quads).unroll(reg_quads) {
         let d = s * (lanes * WIDE) + l * WIDE;
         let b = (s * WIDE) as usize;
         if d < width {
@@ -638,6 +714,14 @@ impl Sizes {
         let slots = Tune::at(&tree.knobs, target).reg_slots();
         self.check_fused_cap(tree.lanes, slots)
     }
+
+    /// Streaming keeps a wide head out of the register file.
+    fn stream_q(&self, tree: &Tree) -> bool {
+        let target = crate::plan_target(tree, self.lists() / self.heads);
+        let knob = Tune::at(&tree.knobs, target).stream_q();
+        // A set knob wins over the width gate.
+        knob.map_or_else(|| streams(tree, self.width), |v| v == 1)
+    }
 }
 
 /// Fused split-K attention over listed or ragged keys.
@@ -656,8 +740,8 @@ impl Sizes {
     load = split::load,
     shape = Shape::grid((self.0.lists() * self.2 as usize, 1), self.1 as usize * self.3),
 )]
-/// Sizes, SIMD groups, splits, lanes per SIMD group.
-pub(crate) struct ListedAttend(pub Sizes, pub u32, pub u32, pub usize);
+/// Sizes, SIMD groups, splits, lanes, streaming query or not.
+pub(crate) struct ListedAttend(pub Sizes, pub u32, pub u32, pub usize, pub bool);
 
 fn attend_accepts(k: &ListedAttend, input: usize, form: &dyn Stored) -> bool {
     match input {
@@ -678,13 +762,22 @@ fn attend_emits(k: &ListedAttend, form: &dyn Stored) -> bool {
 
 fn attend_source(k: &ListedAttend) -> Source {
     let (s, warps, tiered) = (&k.0, k.1, k.0.kept.page().is_some());
+    let lanes = k.3 as u32;
+    let width = s.width as u32;
+    // Held-row registers round up to whole quads.
+    let reg_quads = width.div_ceil(lanes * WIDE).max(1);
+    // The slots cover one quad per wide load.
+    let reg_slots = (reg_quads * WIDE) as usize;
     let mut raw = listed_attend_ir(
-        k.3 as u32,
-        s.width as u32,
+        lanes,
+        width,
         warps,
         k.2,
-        warps * k.3 as u32,
+        warps * lanes,
+        reg_slots,
+        reg_quads,
         tiered,
+        k.4,
         s.q_form,
         s.k_form,
         s.v_form,
@@ -700,11 +793,13 @@ fn attend_source(k: &ListedAttend) -> Source {
         (1, _) => format!("_w{warps}"),
         (splits, _) => format!("_w{warps}_s{splits}"),
     };
+    // The suffix marks a streamed query row.
+    let streamed = if k.4 { "_sq" } else { "" };
     let suffix = Sizes::form_suffix(&[s.q_form, s.k_form, s.v_form, s.out_form]);
     Source::named(
         body,
         format!(
-            "plan_{}_{}_{}{suffix}{tag}",
+            "plan_{}_{}_{}{suffix}{tag}{streamed}",
             split::name(k.2),
             s.kept.name(),
             s.width
@@ -716,6 +811,7 @@ fn attend_needs(k: &ListedAttend) -> Needs {
     let warps = k.1 as usize;
     Needs {
         lanes: k.3,
+        // Streaming drops the staged query row's share.
         group_bytes: 4 * (warps * (k.0.width + 2)),
         group_threads: warps * k.3,
         lacks: split::lacks(k.2),
@@ -746,116 +842,6 @@ fn attend_launches(k: &ListedAttend, step: &Step) -> Vec<Launch> {
     args.extend(counts.into_iter().map(Arg::count));
     args.extend(s.kept_scalars());
     vec![Launch { args, shape }]
-}
-
-/// Each listed key's score, for whole sequences or ragged rows.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "listed_scores",
-    sizes = [self.0.len, self.0.keys.most(), self.0.picks],
-    work = self.0.scores() * self.0.width,
-    accepts = scores_accepts,
-    source = scores_source,
-    launches = scores_launches,
-)]
-pub(crate) struct ListedScores(pub Sizes);
-
-fn scores_accepts(k: &ListedScores, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => form.name() == k.0.q_form.name(),
-        1 => form.name() == k.0.k_form.name(),
-        2 if !k.0.from_list => true,
-        3 | 4 if !k.0.ragged => true,
-        5 if k.0.rel_win == 0 => true,
-        _ => !form.narrow(),
-    }
-}
-
-fn scores_source(k: &ListedScores) -> Source {
-    let (s, tiered) = (&k.0, k.0.kept.page().is_some());
-    let mut raw = listed_scores_ir(tiered, s.q_form, s.k_form);
-    if !tiered {
-        raw.params.retain(|p| p.name() != "k_host");
-    }
-    let body = kept::attach(raw, s.kept);
-    let suffix = Sizes::form_suffix(&[s.q_form, s.k_form]);
-    Source::named(
-        body,
-        format!("plan_listed_scores_{}{suffix}", s.kept.name()),
-    )
-}
-
-fn scores_launches(k: &ListedScores, step: &Step) -> Vec<Launch> {
-    k.0.launch(step, k.0.scores(), Some(k.0.scale), &[1])
-}
-
-/// Each row and head's peak score, total, and kept picks.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    listed_stats,
-    name = "listed_stats",
-    sizes = [self.0.len, self.0.picks],
-    work = self.0.scores(),
-    accepts = stats_accepts,
-    launches = stats_launches,
-)]
-pub(crate) struct ListedStats(pub Sizes);
-
-fn stats_accepts(k: &ListedStats, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        1 if k.0.sink_mode == 0 => true,
-        _ => !form.narrow(),
-    }
-}
-
-fn stats_launches(k: &ListedStats, step: &Step) -> Vec<Launch> {
-    let len = k.0.lists();
-    vec![Launch::plain(
-        step,
-        &[len, k.0.picks, k.0.heads, k.0.sink_mode],
-        Shape::Line(len),
-    )]
-}
-
-/// The softmax of the scores over the listed values.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "listed_mix",
-    sizes = [self.0.len, self.0.keys.most(), self.0.picks],
-    work = self.0.len * self.0.picks,
-    accepts = mix_accepts,
-    emits = mix_emits,
-    source = mix_source,
-    launches = mix_launches,
-)]
-pub(crate) struct ListedMix(pub Sizes);
-
-fn mix_accepts(k: &ListedMix, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        2 => form.name() == k.0.v_form.name(),
-        3 if !k.0.from_list => true,
-        4 if !k.0.ragged => true,
-        _ => !form.narrow(),
-    }
-}
-
-fn mix_emits(k: &ListedMix, form: &dyn Stored) -> bool {
-    form.name() == k.0.out_form.name()
-}
-
-fn mix_source(k: &ListedMix) -> Source {
-    let (s, tiered) = (&k.0, k.0.kept.page().is_some());
-    let mut raw = listed_mix_ir(tiered, s.v_form, s.out_form);
-    if !tiered {
-        raw.params.retain(|p| p.name() != "v_host");
-    }
-    let body = kept::attach(raw, s.kept);
-    let suffix = Sizes::form_suffix(&[s.v_form, s.out_form]);
-    Source::named(body, format!("plan_listed_mix_{}{suffix}", s.kept.name()))
-}
-
-fn mix_launches(k: &ListedMix, step: &Step) -> Vec<Launch> {
-    k.0.launch(step, k.0.len, None, &[2])
 }
 
 /// Ragged or whole attention: listed keys, sinks, or bias.
@@ -984,8 +970,10 @@ fn propose_fused(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let tune = Tune::at(&tree.knobs, target);
     sizes.check_fused_cap(tree.lanes, tune.reg_slots()).ok()?;
     let warps = tune.warps() as u32;
+    // A wide head streams its query per key.
+    let stream_q = sizes.stream_q(tree);
     Some(vec![Draft::new(
-        ListedAttend(sizes, warps, 1, tree.lanes),
+        ListedAttend(sizes, warps, 1, tree.lanes, stream_q),
         reads,
         sizes.len,
     )])
