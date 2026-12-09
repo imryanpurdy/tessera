@@ -10,6 +10,8 @@
 #define RING 4u
 #define CNT_STRIDE (MAX_RANKS + 2u)
 #define SCHED_IO_BF16 8u
+// Pair-tree protocol bit, kept clear of the three path bits.
+#define SCHED_PAIR 16u
 #define SCHED_MASK 7u
 
 P2P_FN ulong io_off(ulong base, ulong elems, bool io_bf16) {

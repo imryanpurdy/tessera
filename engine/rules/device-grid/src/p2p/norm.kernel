@@ -75,19 +75,26 @@ static inline float norm_wg_sum(float v, __local float* red, uint nt) {
 
 // Rank-ordered fp32 sum of one vec4 column.
 
-// Rounds to the io form, then adds any residual.
+// Rounded to the io form, plus the residual.
+
+// Pair mode loads the io total from one slot.
 static inline float4 norm_col(
     __global const ulong* areas, ulong seq, uint me, uint nr,
     ulong src, ulong resid, uint row_base4, uint j,
-    bool src_al, bool res_al, bool io_bf16, const uint wire) {
-    float4 acc = f4_zero();
-    for (uint r = 0u; r < nr; r++) {
-        float4 v = (r == me)
-            ? round_wire4(load_io4(src, row_base4 + j, src_al, io_bf16), wire)
-            : load_peer4(areas[me] + slot_off(seq, r, nr), row_base4 + j, wire);
-        acc = add4(acc, v);
+    bool src_al, bool res_al, bool io_bf16, const uint wire, bool pair) {
+    float4 acc;
+    if (pair) {
+        acc = load_io4(areas[me] + slot_off(seq, me & ~1u, nr), row_base4 + j, true, io_bf16);
+    } else {
+        acc = f4_zero();
+        for (uint r = 0u; r < nr; r++) {
+            float4 v = (r == me)
+                ? round_wire4(load_io4(src, row_base4 + j, src_al, io_bf16), wire)
+                : load_peer4(areas[me] + slot_off(seq, r, nr), row_base4 + j, wire);
+            acc = add4(acc, v);
+        }
+        acc = round_io4(acc, io_bf16);
     }
-    acc = round_io4(acc, io_bf16);
     if (resid != 0ull) acc = add4(acc, load_io4(resid, row_base4 + j, res_al, io_bf16));
     return acc;
 }
@@ -114,7 +121,7 @@ static inline void sum_norm_body(
     __global const ulong* areas, ulong seq, uint me, uint nr,
     ulong src, ulong resid, ulong weight, ulong out, ulong save,
     uint rows, uint width, uint eps_bits, uint w_bf16,
-    bool io_bf16, const uint wire, __local float* red) {
+    bool io_bf16, const uint wire, bool pair, __local float* red) {
     uint nt = lane_nt();
     uint tid = lane_tid();
     bool src_al = io_aligned(src, io_bf16);
@@ -132,13 +139,16 @@ static inline void sum_norm_body(
         if (cached) {
             uint j0 = tid, j1 = tid + nt, j2 = tid + 2u * nt;
             float4 c0 = ((j0 << 2u) < width)
-                ? norm_col(areas, seq, me, nr, src, resid, rb, j0, src_al, res_al, io_bf16, wire)
+                ? norm_col(areas, seq, me, nr, src, resid, rb, j0, src_al, res_al, io_bf16, wire,
+                           pair)
                 : f4_zero();
             float4 c1 = ((j1 << 2u) < width)
-                ? norm_col(areas, seq, me, nr, src, resid, rb, j1, src_al, res_al, io_bf16, wire)
+                ? norm_col(areas, seq, me, nr, src, resid, rb, j1, src_al, res_al, io_bf16, wire,
+                           pair)
                 : f4_zero();
             float4 c2 = ((j2 << 2u) < width)
-                ? norm_col(areas, seq, me, nr, src, resid, rb, j2, src_al, res_al, io_bf16, wire)
+                ? norm_col(areas, seq, me, nr, src, resid, rb, j2, src_al, res_al, io_bf16, wire,
+                           pair)
                 : f4_zero();
             float sq = norm_sq4(c0) + norm_sq4(c1) + norm_sq4(c2);
             inv = rsqrt(norm_wg_sum(sq, red, nt) / (float)width + eps);
@@ -151,13 +161,13 @@ static inline void sum_norm_body(
         } else {
             float sq = 0.0f;
             for (uint j = tid; j < w4; j += nt)
-                sq += norm_sq4(
-                    norm_col(areas, seq, me, nr, src, resid, rb, j, src_al, res_al, io_bf16, wire));
+                sq += norm_sq4(norm_col(areas, seq, me, nr, src, resid, rb, j, src_al, res_al,
+                                        io_bf16, wire, pair));
             inv = rsqrt(norm_wg_sum(sq, red, nt) / (float)width + eps);
             for (uint j = tid; j < w4; j += nt)
                 norm_store(weight, out, save, rb, j, inv,
-                           norm_col(areas, seq, me, nr, src, resid, rb, j, src_al, res_al, io_bf16,
-                                    wire),
+                           norm_col(areas, seq, me, nr, src, resid, rb, j, src_al, res_al,
+                                    io_bf16, wire, pair),
                            w_al, w_b, out_al, save_al, io_bf16);
         }
     }
@@ -172,9 +182,11 @@ static inline void hc_post_body(
     __global const ulong* areas, ulong seq, uint me, uint nr,
     ulong src, ulong hyper, ulong inj, ulong out,
     uint rows, uint hc, uint hidden, uint flags,
-    bool io_bf16, const uint wire) {
+    bool io_bf16, const uint wire, bool pair) {
     uint nt = lane_nt();
     uint tid = lane_tid();
+    uint tail0 = tail_base(rows * hidden, wire);
+    ulong pair_slot = areas[me] + slot_off(seq, me & ~1u, nr);
     uint hyper_b = flags & 1u;
     uint inj_b = (flags >> 2u) & 1u;
     uint out_b = (flags >> 3u) & 1u;
@@ -192,7 +204,10 @@ static inline void hc_post_body(
         ulong base = (ulong)o * (ulong)hidden + (ulong)i;
         float4 yv = f4_zero();
         float ys = 0.0f;
-        if (wide != 0u) {
+        if (pair) {
+            if (wide != 0u) yv = load_io4(pair_slot, (uint)(base >> 2u), true, io_bf16);
+            else ys = total_io1(pair_slot, (uint)base, tail0, io_bf16);
+        } else if (wide != 0u) {
             uint j = (uint)(base >> 2u);
             for (uint r = 0u; r < nr; r++) {
                 float4 v = (r == me)
@@ -253,6 +268,18 @@ static inline bool fused_push(
     return true;
 }
 
+// Pair-tree push for one fused consumer CTA.
+static inline bool fused_pair(
+    __global const ulong* areas, ulong mine, ulong seq, uint me, uint nr,
+    ulong src, uint n, bool io_bf16, const uint wire,
+    ulong max_spins, __global uint* fault, __local int* stop, __local int* sh_last) {
+    uint vec4s, lo4, hi4;
+    chunk_slice(n, group_blocks(), &vec4s, &lo4, &hi4, wire);
+    return pair_exchange(areas, mine, seq, me, nr, src, n, lo4, hi4,
+                         io_aligned(src, io_bf16), io_bf16,
+                         max_spins, fault, stop, sh_last, wire);
+}
+
 // Publish the ring generation and acknowledge the peers.
 static inline void fused_finish(
     __global const ulong* areas, __global ulong* seq_ptr, ulong seq, uint me, uint nr) {
@@ -275,16 +302,21 @@ static inline void fused_finish(
         uint rows, uint width, uint eps_bits, uint w_bf16,                                  \
         uint nr, uint me, uint sched, ulong timeout_ticks) {                                \
         __local int stop[1];                                                                \
+        __local int sh_last[1];                                                             \
         __local ulong sh_seq[1];                                                            \
         __local float red[P2P_FUSED_THREADS];                                               \
         ulong seq = 0ul;                                                                    \
         P2P_BEGIN(fault, seq_ptr, timeout_ticks, seq);                                      \
         bool io_bf16 = (sched & SCHED_IO_BF16) != 0u;                                       \
+        bool pair = (sched & SCHED_PAIR) != 0u;                                             \
         uint n = rows * width;                                                              \
-        if (!fused_push(areas, areas[me], seq, me, nr, src, n, io_bf16, (WIRE), max_spins,  \
-                        fault, stop)) return;                                               \
+        if (pair) {                                                                         \
+            if (!fused_pair(areas, areas[me], seq, me, nr, src, n, io_bf16, (WIRE),          \
+                            max_spins, fault, stop, &sh_last)) return;                      \
+        } else if (!fused_push(areas, areas[me], seq, me, nr, src, n, io_bf16, (WIRE),       \
+                               max_spins, fault, stop)) return;                             \
         sum_norm_body(areas, seq, me, nr, src, resid, weight, out, save, rows, width,       \
-                      eps_bits, w_bf16, io_bf16, (WIRE), red);                              \
+                      eps_bits, w_bf16, io_bf16, (WIRE), pair, red);                        \
         fused_finish(areas, seq_ptr, seq, me, nr);                                          \
     }
 
@@ -297,15 +329,20 @@ static inline void fused_finish(
         uint rows, uint hc, uint hidden, uint flags,                                        \
         uint nr, uint me, uint sched, ulong timeout_ticks) {                                \
         __local int stop[1];                                                                \
+        __local int sh_last[1];                                                             \
         __local ulong sh_seq[1];                                                            \
         ulong seq = 0ul;                                                                    \
         P2P_BEGIN(fault, seq_ptr, timeout_ticks, seq);                                      \
         bool io_bf16 = (sched & SCHED_IO_BF16) != 0u;                                       \
+        bool pair = (sched & SCHED_PAIR) != 0u;                                             \
         uint n = rows * hidden;                                                             \
-        if (!fused_push(areas, areas[me], seq, me, nr, src, n, io_bf16, (WIRE), max_spins,  \
-                        fault, stop)) return;                                               \
+        if (pair) {                                                                         \
+            if (!fused_pair(areas, areas[me], seq, me, nr, src, n, io_bf16, (WIRE),          \
+                            max_spins, fault, stop, &sh_last)) return;                      \
+        } else if (!fused_push(areas, areas[me], seq, me, nr, src, n, io_bf16, (WIRE),       \
+                               max_spins, fault, stop)) return;                             \
         hc_post_body(areas, seq, me, nr, src, hyper, inj, out, rows, hc, hidden, flags,     \
-                     io_bf16, (WIRE));                                                      \
+                     io_bf16, (WIRE), pair);                                                \
         fused_finish(areas, seq_ptr, seq, me, nr);                                          \
     }
 

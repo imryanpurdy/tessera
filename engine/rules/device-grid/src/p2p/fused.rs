@@ -12,6 +12,7 @@ const SCATTER: &str = include_str!("scatter.kernel");
 const COLLECT: &str = include_str!("collect.kernel");
 const INTEL: &str = include_str!("intel.kernel");
 const ONESHOT: &str = include_str!("oneshot.kernel");
+const PAIR_TREE: &str = include_str!("pair_tree.kernel");
 const NORM: &str = include_str!("norm.kernel");
 
 /// Full P2P kernel source combining sum and collective kernels.
@@ -21,7 +22,7 @@ pub(crate) fn source() -> String {
 
 /// Full Intel OpenCL P2P kernel source.
 pub(crate) fn intel_source() -> String {
-    format!("{INTEL}\n{OPS_U4}\n{OPS}\n{ONESHOT}\n{SCATTER}\n{COLLECT}\n{NORM}")
+    format!("{INTEL}\n{OPS_U4}\n{OPS}\n{ONESHOT}\n{PAIR_TREE}\n{SCATTER}\n{COLLECT}\n{NORM}")
 }
 
 pub(crate) const SUM_NORM_ENTRY: &str = "tessera_p2p_sum_norm";
@@ -161,6 +162,9 @@ const WIRE_NAMES: [&str; 4] = ["f32", "bf16", "f16", "fp8"];
 
 /// Human name for the sum schedule in `sched`.
 fn path_name(sched: u32) -> &'static str {
+    if sched & super::SCHED_PAIR != 0 {
+        return super::PAIR_TREE_FN;
+    }
     match sched & 7 {
         4 => "one_shot",
         3 => "scatter",
@@ -195,7 +199,11 @@ pub(super) fn report_path(
     grid: u32,
     n: u32,
 ) {
-    let code = u64::from(sched & 7) | (u64::from(bf16) << 3) | ((wire_code(wire) as u64) << 4);
+    let pair = u64::from(sched & super::SCHED_PAIR != 0);
+    let code = u64::from(sched & 7)
+        | (u64::from(bf16) << 3)
+        | ((wire_code(wire) as u64) << 4)
+        | (pair << 6);
     if !seen_once(seen, code) {
         return;
     }
@@ -212,15 +220,14 @@ pub(super) fn report_path(
 }
 
 /// Reports each fused consumer path once per rank.
-pub(super) fn report_fused(
-    seen: &mut u64,
-    rank: u32,
-    fused: u64,
-    io_bf16: bool,
-    wire: DType,
-    n: u32,
-) {
-    let code = 4 | (u64::from(io_bf16) << 3) | ((wire_code(wire) as u64) << 4) | (fused << 7);
+pub(super) fn report_fused(seen: &mut u64, rank: u32, fused: u64, sched: u32, wire: DType, n: u32) {
+    let io_bf16 = sched & SCHED_IO_BF16 != 0;
+    let pair = u64::from(sched & super::SCHED_PAIR != 0);
+    let code = 4
+        | (u64::from(io_bf16) << 3)
+        | ((wire_code(wire) as u64) << 4)
+        | (pair << 6)
+        | (fused << 7);
     if !seen_once(seen, code) {
         return;
     }
@@ -230,8 +237,9 @@ pub(super) fn report_fused(
     } else {
         "sum_add_norm"
     };
+    let path = path_name(sched);
     eprintln!(
-        "rank {}: all_reduce p2p_{} one_shot+{name} (wire {}, grid 1, elems {n})",
+        "rank {}: all_reduce p2p_{} {path}+{name} (wire {}, grid 1, elems {n})",
         rank,
         io,
         wire_name(wire)
@@ -326,6 +334,7 @@ where
     } else {
         sched
     };
+    let sched = p.pair_sched(a.wire, sched, grid);
     let mut args = KernelArgs::new();
     args.device_ptr(p.areas.device_ptr())
         .device_ptr(p.counters.device_ptr())
@@ -344,7 +353,7 @@ where
         &mut p.seen_paths,
         p.rank,
         FUSED_ADD_NORM,
-        a.io_bf16,
+        sched,
         a.wire,
         len as u32,
     );
@@ -381,6 +390,7 @@ where
     } else {
         sched
     };
+    let sched = p.pair_sched(a.wire, sched, grid);
     let mut args = KernelArgs::new();
     args.device_ptr(p.areas.device_ptr())
         .device_ptr(p.counters.device_ptr())
@@ -398,7 +408,7 @@ where
         &mut p.seen_paths,
         p.rank,
         FUSED_HC_POST,
-        a.io_bf16,
+        sched,
         a.wire,
         len as u32,
     );

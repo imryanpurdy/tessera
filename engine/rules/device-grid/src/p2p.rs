@@ -14,7 +14,11 @@ use tessera_run::{AddNorm, HcPostSum, Sum};
 mod fused;
 #[cfg(test)]
 mod fused_test;
+#[cfg(test)]
+mod pair_test;
+pub(crate) mod topo;
 
+use self::topo::Topo;
 use fused::{FUSED_MAX_WIDTH, Peers};
 pub(crate) use fused::{
     HC_POST_BF16_ENTRY, HC_POST_ENTRY, ONE_SHOT_MAX, SUM_NORM_BF16_ENTRY, SUM_NORM_ENTRY,
@@ -34,6 +38,11 @@ const RS_ENTRY: &str = "tessera_p2p_rs";
 const RS_BF16_ENTRY: &str = "tessera_p2p_rs_bf16";
 const RS_FP16_ENTRY: &str = "tessera_p2p_rs_fp16";
 const RS_FP8_ENTRY: &str = "tessera_p2p_rs_fp8";
+/// Kernel helper and log name of the pair-tree schedule.
+pub(crate) const PAIR_TREE_FN: &str = "pair_tree";
+/// Intra-pair reduce helper the pair tree and fused consumers share.
+#[cfg(test)]
+pub(crate) const PAIR_EXCHANGE_FN: &str = "pair_exchange";
 
 /// Maximum ranks in one P2P group.
 const MAX_RANKS: usize = 8;
@@ -72,6 +81,8 @@ const CNT_STRIDE: usize = MAX_RANKS + 2;
 const MAX_THREADS: u32 = 256;
 /// Bit flag in `sched` selecting BF16 input and output buffers.
 const SCHED_IO_BF16: u32 = 8;
+/// Bit flag in `sched` for the pair-tree protocol.
+pub(crate) const SCHED_PAIR: u32 = 16;
 /// Payload bytes where `Auto` leaves fan-out, then picks scatter.
 pub(crate) const CROSS: [usize; 2] = [CROSSOVER, SCATTER_CROSSOVER];
 
@@ -89,6 +100,7 @@ tessera_registry::knob_table! {
     sum_add_norm = 1, knob 0..=1;
     hc_post_sum = 1, knob 0..=1;
     fused_max_width = FUSED_MAX_WIDTH, knob 1..=MAX_BYTES as u64;
+    topo = 0, knob 0..=1;
 }
 
 /// Rank-local launch knobs and group-wide schedule thresholds.
@@ -104,6 +116,8 @@ pub(crate) struct P2pKnobs {
     pub sum_add_norm: bool,
     pub hc_post_sum: bool,
     pub fused_max_width: usize,
+    /// Sum protocol the group's bridge topology asks for.
+    pub topo: Topo,
 }
 
 /// Resolves local launch knobs by `chip`, protocol thresholds group-wide.
@@ -124,6 +138,8 @@ pub(crate) fn resolve_knobs(knobs: &Knobs, arch: &str) -> P2pKnobs {
         sum_add_norm: group.sum_add_norm() != 0,
         hc_post_sum: group.hc_post_sum() != 0,
         fused_max_width: group.fused_max_width(),
+        // The topology picks a wire protocol, so it stays group-wide.
+        topo: Topo::of(group.topo()),
     }
 }
 pub(crate) fn resolved_grids(resolved: &P2pKnobs, units: u32) -> (u32, u32) {
@@ -263,6 +279,8 @@ pub struct P2p<D: Device> {
     fused_hc_post: bool,
     /// Widest row the fused norm caches in registers.
     fused_max_width: usize,
+    /// Sum protocol the group's bridge topology asks for.
+    topo: Topo,
     timeout_ticks: u64,
     schedule: Schedule,
     has_pdl: bool,
@@ -516,6 +534,7 @@ where
             fused_norm: resolved.sum_add_norm,
             fused_hc_post: resolved.hc_post_sum,
             fused_max_width: resolved.fused_max_width,
+            topo: resolved.topo,
             timeout_ticks,
             schedule: Schedule::Auto,
             has_pdl: ctx.platform().limits.pdl,
@@ -585,6 +604,11 @@ where
         Ok((sched, grid))
     }
 
+    /// Adds the pair-tree bit where the topology allows it.
+    fn pair_sched(&self, wire: DType, sched: u32, grid: u32) -> u32 {
+        topo::pair_sched(self.topo, self.ranks, wire, sched, grid)
+    }
+
     fn finish_launch(
         &self,
         kernel: &<D as Device>::Kernel,
@@ -620,6 +644,7 @@ where
             Some(self.large_grid),
         )?;
         let sched = if bf16 { sched | SCHED_IO_BF16 } else { sched };
+        let sched = self.pair_sched(wire, sched, grid);
         args.u32(n);
         fused::report_path(&mut self.seen_paths, self.rank, sched, bf16, wire, grid, n);
         let kernel = match wire {

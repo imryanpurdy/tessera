@@ -1,0 +1,150 @@
+// Bridged pair-tree allreduce for four ranks.
+
+// Ranks 0/1 and 2/3 share a bridge.
+
+// Each pair reduces locally, leaders swap.
+
+// Rounds a sum to the io form.
+P2P_FN float4 pair_round_io4(float4 v, bool io_bf16) {
+    return io_bf16 ? unpack_bf16x4(pack_bf16x4(v)) : v;
+}
+
+// Rounds one element to the io form.
+P2P_FN float pair_round_io1(float v, bool io_bf16) {
+    return io_bf16 ? from_bf16_u16(to_bf16_u16(v)) : v;
+}
+
+// Compile-time fp32 wire call.
+#ifdef P2P_CPP
+#define P2P_F32_CALL(fn) fn<WIRE_F32>
+#define P2P_F32_ARG
+#else
+#define P2P_F32_CALL(fn) fn
+#define P2P_F32_ARG , WIRE_F32
+#endif
+
+// Float32 remainder past the vec4 columns.
+P2P_FN P2P_GLOBAL float* io_tail_f32(ulong slot, uint base, bool io_bf16) {
+    return P2P_CAST(P2P_GLOBAL float*, slot + (ulong)base * (io_bf16 ? (ulong)2 : (ulong)4));
+}
+
+// One io element of the stored total.
+P2P_FN float total_io1(ulong slot, uint idx, uint base, bool io_bf16) {
+    if (idx < base) return load_io1(slot, idx, io_bf16);
+    return io_tail_f32(slot, base, io_bf16)[idx - base];
+}
+
+// Copies the stored total into `dst`.
+P2P_FN void total_out(
+    ulong slot, ulong dst, uint n, uint lo4, uint hi4, uint base,
+    bool aligned_dst, bool io_bf16) {
+    uint tid = lane_tid();
+    uint nt = lane_nt();
+    for (uint j = lo4 + tid; j < hi4; j += nt) {
+        store_io4(dst, j, load_io4(slot, j, true, io_bf16), aligned_dst, io_bf16);
+    }
+    if (is_leader_block() && tid < n - base) {
+        store_io1(dst, base + tid, total_io1(slot, base + tid, base, io_bf16), io_bf16);
+    }
+}
+
+// Intra-pair reduce, one bridge swap, broadcast.
+
+// Slot `r` holds rank `r` data.
+
+// Pair partials use slot `me ^ 3u`.
+
+// The io total keeps slot `me`.
+P2P_W_TMPL
+P2P_FN bool pair_exchange(
+    P2P_GLOBAL const ulong* areas, ulong mine, ulong seq, uint me, uint nr,
+    ulong src, uint n, uint lo4, uint hi4, bool aligned_src, bool io_bf16
+    P2P_SYNC_PARAMS P2P_W_PARAM) {
+    uint tid = lane_tid();
+    uint nt = lane_nt();
+    uint intra = me ^ 1u;
+    uint cross = me ^ 2u;
+    uint diag = me ^ 3u;
+    bool leader = (me & 1u) == 0u;
+    bool low = (me & 2u) == 0u;
+    uint base = P2P_W_CALL(tail_base)(n P2P_W_ARG);
+    ulong pair_slot = mine + slot_off(seq, intra, nr);
+    if (!leader) {
+        // Phase 1: the follower pushes its wire part.
+        P2P_W_CALL(write_slice)(
+            areas[intra], seq, me, nr, src, n, lo4, hi4, aligned_src, io_bf16 P2P_W_ARG);
+        one_shot_gate(true);
+        if (is_leader_thread()) store_rel_sys(tail_of(areas[intra], seq, me, nr), seq);
+    } else {
+        if (!P2P_SPIN_GE(tail_of(mine, seq, intra, nr), seq)) return false;
+        // Phase 2: leaders swap fp32 pair partials.
+        ulong own = mine + slot_off(seq, diag, nr);
+        ulong x_slot = areas[cross] + slot_off(seq, me, nr);
+        for (uint j = lo4 + tid; j < hi4; j += nt) {
+            float4 a = P2P_W_CALL(round_wire4)(load_io4(src, j, aligned_src, io_bf16) P2P_W_ARG);
+            float4 b = P2P_W_CALL(load_peer4)(pair_slot, j P2P_W_ARG);
+            float4 s = add4(a, b);
+            P2P_F32_CALL(store_peer4)(x_slot, j, s P2P_F32_ARG);
+            P2P_F32_CALL(store_peer4)(own, j, s P2P_F32_ARG);
+        }
+        if (is_leader_block() && tid < n - base) {
+            float a = P2P_W_CALL(round_wire)(load_io1(src, base + tid, io_bf16) P2P_W_ARG);
+            float b = load_fresh_f32(P2P_W_CALL(tail_floats)(pair_slot, base P2P_W_ARG) + tid);
+            float s = a + b;
+            P2P_F32_CALL(tail_floats)(x_slot, base P2P_F32_ARG)[tid] = s;
+            P2P_F32_CALL(tail_floats)(own, base P2P_F32_ARG)[tid] = s;
+        }
+        one_shot_gate(true);
+        if (is_leader_thread()) store_rel_sys(tail_of(areas[cross], seq, me, nr), seq);
+        if (!P2P_SPIN_GE(tail_of(mine, seq, cross, nr), seq)) return false;
+        // Phase 3: add the partials in one fixed order.
+        ulong x_in = mine + slot_off(seq, cross, nr);
+        ulong own_io = mine + slot_off(seq, me, nr);
+        ulong peer_io = areas[intra] + slot_off(seq, me, nr);
+        for (uint j = lo4 + tid; j < hi4; j += nt) {
+            float4 a = P2P_F32_CALL(load_peer4)(own, j P2P_F32_ARG);
+            float4 b = P2P_F32_CALL(load_peer4)(x_in, j P2P_F32_ARG);
+            float4 t = pair_round_io4(low ? add4(a, b) : add4(b, a), io_bf16);
+            store_io4(own_io, j, t, true, io_bf16);
+            store_io4(peer_io, j, t, true, io_bf16);
+        }
+        if (is_leader_block() && tid < n - base) {
+            float a = P2P_F32_CALL(tail_floats)(own, base P2P_F32_ARG)[tid];
+            float b = P2P_F32_CALL(tail_floats)(x_in, base P2P_F32_ARG)[tid];
+            float t = pair_round_io1(low ? a + b : b + a, io_bf16);
+            io_tail_f32(peer_io, base, io_bf16)[tid] = t;
+            io_tail_f32(own_io, base, io_bf16)[tid] = t;
+        }
+        one_shot_gate(true);
+        if (is_leader_thread()) {
+            store_rel_sys(tail_of(areas[intra], seq, me, nr), seq);
+            store_rel_sys(tail_of(mine, seq, me, nr), seq);
+        }
+    }
+    if (!P2P_SPIN_GE(tail_of(mine, seq, me & ~1u, nr), seq)) return false;
+    return true;
+}
+
+// Pair-tree allreduce of one chunk into `dst`, then ack.
+P2P_W_TMPL
+P2P_FN bool pair_tree(
+    P2P_GLOBAL const ulong* areas, P2P_GLOBAL ulong* seq_ptr, ulong mine, ulong seq,
+    uint me, uint nr, ulong src, ulong dst,
+    uint n, uint lo4, uint hi4,
+    bool aligned_src, bool aligned_dst, bool io_bf16, bool last P2P_SYNC_PARAMS
+    P2P_TIMING_PARAM P2P_W_PARAM) {
+    uint base = P2P_W_CALL(tail_base)(n P2P_W_ARG);
+    if (!pair_exchange(areas, mine, seq, me, nr, src, n, lo4, hi4, aligned_src, io_bf16
+                       P2P_SYNC_ARGS P2P_W_ARG)) return false;
+    P2P_TIMING_MARK(tm);
+    total_out(mine + slot_off(seq, me & ~1u, nr), dst, n, lo4, hi4, base, aligned_dst, io_bf16);
+    one_shot_gate(true);
+    if (is_leader_thread()) {
+        if (last) store_rel_sys(seq_ptr, seq + (ulong)1);
+        // Ack every peer, including `me ^ 3u` for `P2p::drop`.
+        for (uint k = 1u; k < nr; k++) {
+            store_rel_sys(ack_of(areas[(me + k) % nr], nr, me), seq);
+        }
+    }
+    return true;
+}

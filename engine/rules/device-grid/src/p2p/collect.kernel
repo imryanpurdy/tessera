@@ -130,11 +130,17 @@ P2P_FN void sum_body(
     P2P_BEGIN(fault, seq_ptr, timeout_ticks, seq)
 
     bool io_bf16 = (sched & SCHED_IO_BF16) != 0u;
+#ifdef P2P_INTEL
+    bool pair = (sched & SCHED_PAIR) != 0u;
+#endif
     sched &= SCHED_MASK;
     ulong mine = areas[me];
     bool pow2 = (nr & (nr - 1u)) == 0u;
     bool scatter = (sched == 3u && nr >= 3u);
     bool butterfly = ((sched == 2u || sched == 3u) && pow2 && nr >= 4u);
+#ifdef P2P_INTEL
+    bool one = (sched == 4u && nr == 4u && group_blocks() == 1u);
+#endif
     uint blocks = group_blocks();
     uint chunk = P2P_CHUNK_OF(P2P_W_VAL);
     uint min_scatter = (nr == 4u)
@@ -190,6 +196,17 @@ P2P_FN void sum_body(
             bool fin_al = wire_mid ? true : al_dst;
             P2P_ADD_PAIR(false, (ulong)0, mine, seq, me, prev, nr, fin_in, dst_buf, n,
                          lo4, hi4, fin_al, al_dst, false, io_bf16, wire_mid, false);
+#ifdef P2P_INTEL
+        } else if (one) {
+            bool last = total - off <= chunk;
+            if (pair) {
+                if (!P2P_W_CALL(pair_tree)(areas, seq_ptr, mine, seq, me, nr, src, dst_buf, n,
+                                           lo4, hi4, al_src, al_dst, io_bf16, last
+                                           P2P_SYNC_ARGS P2P_TIMING_ARG P2P_W_ARG)) return;
+            } else if (!P2P_W_CALL(one_shot)(areas, seq_ptr, mine, seq, me, nr, src, dst_buf, n,
+                                             lo4, hi4, al_src, al_dst, io_bf16, last
+                                             P2P_SYNC_ARGS P2P_TIMING_ARG P2P_W_ARG)) return;
+#endif
         } else {
 #ifdef P2P_CPP
             if (sched == 0u) {
@@ -206,7 +223,13 @@ P2P_FN void sum_body(
                                       al_src, al_dst, io_bf16 P2P_W_ARG);
             }
         }
+#ifdef P2P_INTEL
+        if (!one) {
+            finish_chunk(areas, ci, seq_ptr, seq, me, nr, total - off <= chunk P2P_LAST_ARG);
+        }
+#else
         finish_chunk(areas, ci, seq_ptr, seq, me, nr, total - off <= chunk P2P_LAST_ARG);
+#endif
     }
 }
 
