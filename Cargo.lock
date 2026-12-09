@@ -2156,6 +2156,7 @@ dependencies = [
 name = "tessera-attention"
 version = "0.1.0"
 dependencies = [
+ "tessera-attention",
  "tessera-codegen",
  "tessera-device",
  "tessera-gpukit",

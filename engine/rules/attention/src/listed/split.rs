@@ -4,6 +4,21 @@ use super::*;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Backend, GUESS, Load, Ops};
 
+impl Sizes {
+    /// Suffix for narrow forms, empty when all are f32.
+    pub(crate) fn form_suffix(forms: &[&'static dyn Stored]) -> String {
+        if forms.iter().all(|f| !f.narrow()) {
+            return String::new();
+        }
+        let mut out = String::new();
+        for f in forms {
+            out.push('_');
+            out.push_str(f.name());
+        }
+        out
+    }
+}
+
 /// The split is tuned for Metal's many small cores.
 const LACKS: &[Backend] = Backend::Metal.others();
 

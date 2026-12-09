@@ -27,9 +27,6 @@ tessera_registry::knob_table! {
 /// Floats of a head one lane holds in registers.
 const MAX_SLOTS: usize = 20;
 
-/// Unroll bound for per-lane wide-load loops.
-const MAX_QUADS: u32 = (MAX_SLOTS / WIDE as usize) as u32;
-
 /// Fused split-K attention: `splits` groups per query and head.
 #[kernel]
 #[allow(clippy::too_many_arguments)]
@@ -63,6 +60,8 @@ fn listed_attend(
     #[build] warps: u32,
     #[build] splits: u32,
     #[build] threads: u32,
+    #[build] reg_slots: usize,
+    #[build] reg_quads: u32,
     #[build] tiered: bool,
     #[build] q_form: &'static dyn Stored,
     #[build] k_form: &'static dyn Stored,
@@ -96,23 +95,24 @@ fn listed_attend(
     };
     let mut q_at = list as u64 * width as u64;
     let quads = (width + lanes * WIDE - 1) / (lanes * WIDE);
-    let mut qr = [0.0f32; MAX_SLOTS];
-    let mut acc = [0.0f32; MAX_SLOTS];
-    for s in (0..quads).unroll(MAX_QUADS) {
+    let mut q_s = shared::<f32>(width);
+    let mut acc = local::<f32>(reg_slots);
+    for s in (0..quads).unroll(reg_quads) {
         let d = s * (lanes * WIDE) + l * WIDE;
         let b = (s * WIDE) as usize;
-        if d < width {
+        if warp == 0 && d < width {
             let qv = q.load4(q_at + d as u64);
-            qr[b] = qv.x;
-            qr[b + 1] = qv.y;
-            qr[b + 2] = qv.z;
-            qr[b + 3] = qv.w;
+            q_s[d] = qv.x;
+            q_s[d + 1] = qv.y;
+            q_s[d + 2] = qv.z;
+            q_s[d + 3] = qv.w;
         }
         acc[b] = 0.0;
         acc[b + 1] = 0.0;
         acc[b + 2] = 0.0;
         acc[b + 3] = 0.0;
     }
+    barrier();
     let mut peak = f32::NEG_INFINITY;
     let mut total = 0.0f32;
     let mut hits = 0u32;
@@ -155,12 +155,12 @@ fn listed_attend(
                 host = kept_tier(slot, j) != 0;
             }
             let mut dot = 0.0f32;
-            for s in (0..quads).unroll(MAX_QUADS) {
+            for s in (0..quads).unroll(reg_quads) {
                 let d = s * (lanes * WIDE) + l * WIDE;
-                let b = (s * WIDE) as usize;
                 if d < width {
                     let kv = load_tiered4(k, k_host, k_at + d as u64, host, tiered, k_form);
-                    dot += qr[b] * kv.x + qr[b + 1] * kv.y + qr[b + 2] * kv.z + qr[b + 3] * kv.w;
+                    dot +=
+                        q_s[d] * kv.x + q_s[d + 1] * kv.y + q_s[d + 2] * kv.z + q_s[d + 3] * kv.w;
                 }
             }
             dot = sum32(dot);
@@ -181,7 +181,7 @@ fn listed_attend(
             let new_s = if live { wt / sum_l } else { wt };
             peak = next;
             total = sum_l;
-            for s in (0..quads).unroll(MAX_QUADS) {
+            for s in (0..quads).unroll(reg_quads) {
                 let d = s * (lanes * WIDE) + l * WIDE;
                 let b = (s * WIDE) as usize;
                 if d < width {
@@ -205,7 +205,7 @@ fn listed_attend(
         m_s[warp] = if dead { mark } else { peak };
         l_s[warp] = total;
     }
-    for s in (0..quads).unroll(MAX_QUADS) {
+    for s in (0..quads).unroll(reg_quads) {
         let d = s * (lanes * WIDE) + l * WIDE;
         let b = (s * WIDE) as usize;
         if d < width {
@@ -517,19 +517,6 @@ pub struct Sizes {
 }
 
 impl Sizes {
-    /// Suffix for narrow forms, empty when all are f32.
-    pub(crate) fn form_suffix(forms: &[&'static dyn Stored]) -> String {
-        if forms.iter().all(|f| !f.narrow()) {
-            return String::new();
-        }
-        let mut out = String::new();
-        for f in forms {
-            out.push('_');
-            out.push_str(f.name());
-        }
-        out
-    }
-
     /// One score per row, head and pick.
     fn scores(&self) -> usize {
         self.lists() * self.picks
@@ -620,15 +607,13 @@ impl Sizes {
     }
 
     fn check_fused_cap(&self, lanes: usize, slots: usize) -> Result<(), String> {
-        if !self.width.is_multiple_of(WIDE as usize) {
-            return Err(format!(
-                "head width {} is not a multiple of {WIDE}",
-                self.width
-            ));
+        let w = self.width;
+        if !w.is_multiple_of(WIDE as usize) {
+            return Err(format!("head width {w} is not a multiple of {WIDE}"));
         }
         let most = slots * lanes;
-        if self.width > most {
-            return Err(format!("head width {} exceeds max {most}", self.width));
+        if w > most {
+            return Err(format!("head width {w} exceeds max {most}"));
         }
         Ok(())
     }
@@ -677,13 +662,22 @@ fn attend_emits(k: &ListedAttend, form: &dyn Stored) -> bool {
 }
 
 fn attend_source(k: &ListedAttend) -> Source {
-    let (s, warps, tiered) = (&k.0, k.1, k.0.kept.page().is_some());
-    let mut raw = listed_attend_ir(
+    let (s, warps, tiered, lanes, width) = (
+        &k.0,
+        k.1,
+        k.0.kept.page().is_some(),
         k.3 as u32,
-        s.width as u32,
+        k.0.width as u32,
+    );
+    let rq = width.div_ceil(lanes * WIDE).max(1);
+    let mut raw = listed_attend_ir(
+        lanes,
+        width,
         warps,
         k.2,
-        warps * k.3 as u32,
+        warps * lanes,
+        (rq * WIDE) as usize,
+        rq,
         tiered,
         s.q_form,
         s.k_form,
@@ -700,23 +694,21 @@ fn attend_source(k: &ListedAttend) -> Source {
         (1, _) => format!("_w{warps}"),
         (splits, _) => format!("_w{warps}_s{splits}"),
     };
-    let suffix = Sizes::form_suffix(&[s.q_form, s.k_form, s.v_form, s.out_form]);
-    Source::named(
-        body,
-        format!(
-            "plan_{}_{}_{}{suffix}{tag}",
-            split::name(k.2),
-            s.kept.name(),
-            s.width
-        ),
-    )
+    let sfx = Sizes::form_suffix(&[s.q_form, s.k_form, s.v_form, s.out_form]);
+    let name = format!(
+        "plan_{}_{}_{}{sfx}{tag}",
+        split::name(k.2),
+        s.kept.name(),
+        s.width
+    );
+    Source::named(body, name)
 }
 
 fn attend_needs(k: &ListedAttend) -> Needs {
     let warps = k.1 as usize;
     Needs {
         lanes: k.3,
-        group_bytes: 4 * (warps * (k.0.width + 2)),
+        group_bytes: 4 * ((warps + 1) * k.0.width + 2 * warps),
         group_threads: warps * k.3,
         lacks: split::lacks(k.2),
         ..Needs::default()
@@ -727,10 +719,12 @@ fn attend_launches(k: &ListedAttend, step: &Step) -> Vec<Launch> {
     let s = k.0;
     let (lists, shape) = (s.lists(), k.shape().expect("a grid"));
     let mut args = s.buffers(step, &[1, 2]);
-    args.push(Arg::value(&s.scale));
-    args.push(Arg::count(lists));
-    args.push(Arg::count(s.queries));
-    args.push(Arg::size(s.keys));
+    args.extend([
+        Arg::value(&s.scale),
+        Arg::count(lists),
+        Arg::count(s.queries),
+        Arg::size(s.keys),
+    ]);
     let counts = [
         s.heads,
         s.kv_heads,
@@ -739,7 +733,6 @@ fn attend_launches(k: &ListedAttend, step: &Step) -> Vec<Launch> {
         usize::from(s.from_list),
         s.window.0,
         s.window.1,
-        // The merge folds the sinks of split lists.
         if k.2 > 1 { 0 } else { s.sink_mode },
         s.rel_win,
     ];
@@ -939,15 +932,13 @@ pub(crate) fn site(tree: &Tree, at: T) -> Option<(Sizes, [T; 8])> {
         [ids, ids]
     };
     let sinks = a.sinks_arg().map_or(q, |i| node.args[i]);
-    let sink_mode = match a.sinks {
-        false => 0,
-        true => 1 + usize::from(wide(sinks).len() > 1),
+    let sink_mode = if a.sinks {
+        1 + usize::from(wide(sinks).len() > 1)
+    } else {
+        0
     };
     let rel = a.rel_bias_arg().map_or(q, |i| node.args[i]);
-    let rel_win = match a.rel_bias {
-        false => 0,
-        true => *wide(rel).last()?,
-    };
+    let rel_win = if a.rel_bias { *wide(rel).last()? } else { 0 };
     let sizes = Sizes {
         len,
         seqs,

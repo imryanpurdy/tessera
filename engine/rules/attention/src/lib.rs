@@ -16,6 +16,8 @@ pub mod indexer;
 mod join_rope;
 mod kv_prep;
 pub mod listed;
+#[cfg(any(test, feature = "testutil"))]
+pub mod listed_check;
 mod packed;
 pub mod qsa;
 mod slots;
