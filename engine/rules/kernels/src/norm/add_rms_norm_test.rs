@@ -1,4 +1,5 @@
 use crate::norm::add_rms_norm::AddLaneNorm;
+use crate::norm::lane_norm::HcSpec;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Device, Limits, Platform};
 
@@ -24,6 +25,7 @@ fn sum_form_key_order() {
         w_form: F32_FORM,
         out_form: F32_FORM,
         sum_form: F32_FORM,
+        hc: HcSpec::OFF,
     };
     let b = AddLaneNorm {
         sum_form: BF16_FORM,

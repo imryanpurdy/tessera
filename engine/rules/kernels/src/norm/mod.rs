@@ -7,8 +7,8 @@ pub(crate) mod lane_norm;
 pub(crate) mod layer_norm;
 pub(crate) mod rms_norm;
 
-use crate::AHEAD;
-use tessera_graph::{Op, View};
+use crate::{AHEAD, WIDE};
+use tessera_graph::{Op, Stage, View};
 use tessera_lower::form::{Load as Stored, plain};
 use tessera_lower::module::Target;
 use tessera_lower::{Knobs, T, Term, Tree};
@@ -126,6 +126,124 @@ impl RowCfg {
         (rows <= self.block_rows && width >= self.block_min)
             || (width >= self.wide_block_min && self.wide_block_rows.is_none_or(|cap| rows <= cap))
     }
+}
+
+/// Thread count in block mode for `warps`.
+pub(crate) fn block_threads(warps: u32, lanes: usize) -> u32 {
+    warps * lanes as u32
+}
+
+/// Elements one pass of a row's threads covers.
+fn stride(block: bool, warps: u32, lanes: usize) -> usize {
+    let groups = if block { warps as usize } else { 1 };
+    groups * lanes * WIDE as usize
+}
+
+/// Trip count cached in registers, or zero when too wide.
+pub(crate) fn cache_trips(
+    width: usize,
+    block: bool,
+    warps: u32,
+    max_trips: u32,
+    lanes: usize,
+) -> u32 {
+    if max_trips == 0 {
+        return 0;
+    }
+    let trips = width.div_ceil(stride(block, warps, lanes)) as u32;
+    if trips <= max_trips { trips } else { 0 }
+}
+
+/// Whether `width` divides the row tile cleanly.
+pub(crate) fn exact_trips(width: usize, block: bool, warps: u32, lanes: usize) -> bool {
+    width.is_multiple_of(stride(block, warps, lanes))
+}
+
+/// Source entry tag capturing block warps, cached trips, and alignment.
+pub(crate) fn row_tag(
+    width: usize,
+    block: bool,
+    warps: u32,
+    max_trips: u32,
+    ahead: u32,
+    lanes: usize,
+) -> String {
+    let cached = cache_trips(width, block, warps, max_trips, lanes);
+    let w = if block && warps != WARPS {
+        format!("_w{warps}")
+    } else {
+        String::new()
+    };
+    let c = if cached > 0 {
+        format!(
+            "_c{cached}{}",
+            if exact_trips(width, block, warps, lanes) {
+                "x"
+            } else {
+                ""
+            }
+        )
+    } else if max_trips != CACHE_TRIPS {
+        "_nc".into()
+    } else {
+        String::new()
+    };
+    let a = if ahead != AHEAD {
+        format!("_a{ahead}")
+    } else {
+        String::new()
+    };
+    format!("{w}{c}{a}")
+}
+
+/// Matches `r + r * gain` where `r` is `rms(x, eps)`.
+pub(crate) fn rms_plus_one(tree: &Tree, at: T) -> Option<(T, T, f32, usize, usize, u32)> {
+    let node = tree.node(at);
+    let (Term::Stage(Stage::Add), &[a, b]) = (&node.term, node.args.as_slice()) else {
+        return None;
+    };
+    let (len, full_w) = (tree.elements(at), *node.shape.last()?);
+    for (r, m) in [(a, b), (b, a)] {
+        let r_base = match &tree.node(r).term {
+            Term::Op(Op::View(View::Reshape(_))) => *tree.node(r).args.first()?,
+            _ => r,
+        };
+        let rn = tree.node(r_base);
+        let (Term::Stage(Stage::Rms { eps }), &[x]) = (&rn.term, rn.args.as_slice()) else {
+            continue;
+        };
+        let mn = tree.node(m);
+        let (Term::Stage(Stage::Mul), &[u, v]) = (&mn.term, mn.args.as_slice()) else {
+            continue;
+        };
+        if tree.root(m) {
+            continue;
+        }
+        let gain = match (
+            u == r && tree.elements(v) == full_w,
+            v == r && tree.elements(u) == full_w,
+        ) {
+            (true, _) => v,
+            (_, true) => u,
+            _ => continue,
+        };
+        let width = *tree.node(x).shape.last()?;
+        if width > 0
+            && tree.elements(x) == len
+            && full_w.is_multiple_of(width)
+            && (len / width).is_multiple_of(full_w / width)
+        {
+            return Some((
+                x,
+                gain,
+                *eps,
+                len,
+                width,
+                u32::try_from(full_w / width).ok()?,
+            ));
+        }
+    }
+    None
 }
 
 /// Peels an unshared `Reshape -> Slice` per row.

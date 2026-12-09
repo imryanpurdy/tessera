@@ -8,6 +8,7 @@ use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
 use tessera_lower::{Device, Pins, Site, lower};
 use tessera_rule_cases::testing::{cuda_gpu, gap};
+use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::floats;
 use tessera_testkit::{Noise, fill};
@@ -287,5 +288,83 @@ fn pair_rms_parity() {
             assert_eq!(plan.steps.len(), 1);
             assert_eq!(plan.steps[0].rule, "pair_rms_concat");
         });
+    }
+}
+
+fn hc_post_graph(width: u64, hc: u64, bcast: bool) -> Graph {
+    use tessera_graph::DimExpr as E;
+    let m = Model::new(vec![Dim::bounded(Rows, 16), Dim::fixed(Hidden, width)]);
+    let p = |sh| Port {
+        role: Role::Logits,
+        ty: TensorType::new(sh, DType::F32),
+    };
+    let (r, w, o, s) = (E::from(Rows), E::from(width), E::from(1u64), E::from(hc));
+    let hd = if bcast { o.clone() } else { s.clone() };
+    let ins = [
+        p(vec![r.clone(), hd, w.clone()]),
+        p(vec![r.clone(), w.clone()]),
+        p(vec![r.clone(), s.clone()]),
+        p(vec![r.clone(), s.clone(), w.clone()]),
+    ];
+    let [hyper, y, inj, resid] = m.entry(EntryKind::Forward, ins);
+    let h = if bcast { hyper.expand(1, hc) } else { hyper };
+    let yp = y.reshape(vec![r.clone(), o.clone(), w]).expand(1, hc);
+    let ip = inj.reshape(vec![r, s, o]).expand(2, width);
+    m.finish([(Role::Logits, &resid.add(&h.add(&yp.mul(&ip))).rms(1e-6))])
+}
+
+#[test]
+fn hc_post_norm_parity() {
+    let g = hc_post_graph(64, 2, false);
+    let mk = |d: Vec<usize>, s| {
+        let n: usize = d.iter().product();
+        Tensor::f32(d, (0..n).map(|i| ((7 * i + s) % 5) as f32 - 2.0).collect())
+    };
+    let ins = [
+        mk(vec![2, 2, 64], 1),
+        mk(vec![2, 64], 3),
+        mk(vec![2, 2], 5),
+        mk(vec![2, 2, 64], 7),
+    ];
+    let want = run(&g, &[], 0, &ins).unwrap();
+    let feeds: Vec<_> = ins.iter().map(Tensor::view).collect();
+    let pins = Pins::all(BF16_FORM)
+        .activations(BF16_FORM)
+        .outputs(BF16_FORM)
+        .site(Site::Residual, F32_FORM);
+    let plan = lower(&g, 0, &[(Rows, 2u64)], &gpu_device().pinned(pins)).unwrap();
+    assert_eq!((plan.steps.len(), plan.steps[0].rule), (1, "add_rms_norm"));
+    assert!(plan.steps[0].kernel.name().ends_with("_hc"));
+    let wf = want[0].floats().unwrap();
+    for settings in runs() {
+        let got = open(plan.clone(), &settings).unwrap().run(&feeds).unwrap();
+        for (i, (&gv, &wv)) in got[0].floats().unwrap().iter().zip(wf).enumerate() {
+            let b = wv.to_bits();
+            let wb = if wv.is_nan() {
+                b | 0x0040_0000
+            } else {
+                b.wrapping_add(0x7fff + ((b >> 16) & 1)) & 0xffff_0000
+            };
+            assert_eq!(gv.to_bits(), wb, "elem {i}");
+        }
+    }
+}
+
+#[test]
+fn hc_declines_invalid_shapes() {
+    let cases = [
+        (66, 2, false, BF16_FORM),
+        (64, 2, true, BF16_FORM),
+        (64, 5, false, BF16_FORM),
+        (64, 2, false, FP8_FORM),
+    ];
+    for (w, hc, bcast, act) in cases {
+        let mut pins = Pins::all(act).activations(act).outputs(BF16_FORM);
+        if act.name() == "bf16" {
+            pins = pins.site(Site::Residual, F32_FORM);
+        }
+        let dev = gpu_device().pinned(pins);
+        let plan = lower(&hc_post_graph(w, hc, bcast), 0, &[(Rows, 2)], &dev).unwrap();
+        assert!(!plan.steps.iter().any(|s| s.kernel.name().ends_with("_hc")));
     }
 }

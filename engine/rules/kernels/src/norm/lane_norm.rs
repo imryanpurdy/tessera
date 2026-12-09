@@ -1,73 +1,20 @@
 //! RMS norm, one SIMD group or one block per row.
 
-use crate::{AHEAD, WIDE};
+use crate::WIDE;
+use crate::norm::add_rms_norm::{round_bf16, round_bf16_inline};
+
+const NO_RELOAD: bool = false;
 use tessera_codegen::prelude::*;
-use tessera_graph::{Op, Order, Stage, View};
+use tessera_graph::Order;
 use tessera_lower::form::{F32_FORM, Load as Stored, plain, plan_entry, writable};
 use tessera_lower::{
-    Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, ToArg, Tree, sites,
+    Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, ToArg, Tree, sites,
 };
 
-pub(crate) use super::{CACHE_TRIPS, MAX_WARPS, RowCfg, WARPS};
-
-/// Thread count in block mode for `warps`.
-pub(crate) fn block_threads(warps: u32, lanes: usize) -> u32 {
-    warps * lanes as u32
-}
-
-/// Trip count cached in registers, or zero when too wide.
-pub(crate) fn cache_trips(
-    width: usize,
-    block: bool,
-    warps: u32,
-    max_trips: u32,
-    lanes: usize,
-) -> u32 {
-    if max_trips == 0 {
-        return 0;
-    }
-    let trips = width.div_ceil(stride(block, warps, lanes)) as u32;
-    if trips <= max_trips { trips } else { 0 }
-}
-
-/// Elements one pass of a row's threads covers.
-fn stride(block: bool, warps: u32, lanes: usize) -> usize {
-    let groups = if block { warps as usize } else { 1 };
-    groups * lanes * WIDE as usize
-}
-
-/// Whether `width` divides the row tile cleanly.
-pub(crate) fn exact_trips(width: usize, block: bool, warps: u32, lanes: usize) -> bool {
-    width.is_multiple_of(stride(block, warps, lanes))
-}
-
-/// Source entry tag capturing block warps, cached trips, and alignment.
-pub(crate) fn row_tag(
-    width: usize,
-    block: bool,
-    warps: u32,
-    max_trips: u32,
-    ahead: u32,
-    lanes: usize,
-) -> String {
-    let mut tag = String::new();
-    if block && warps != WARPS {
-        tag.push_str(&format!("_w{warps}"));
-    }
-    let cached = cache_trips(width, block, warps, max_trips, lanes);
-    if cached > 0 {
-        tag.push_str(&format!("_c{cached}"));
-        if exact_trips(width, block, warps, lanes) {
-            tag.push('x');
-        }
-    } else if max_trips != CACHE_TRIPS {
-        tag.push_str("_nc");
-    }
-    if ahead != AHEAD {
-        tag.push_str(&format!("_a{ahead}"));
-    }
-    tag
-}
+pub(crate) use super::{
+    CACHE_TRIPS, MAX_WARPS, RowCfg, WARPS, block_threads, cache_trips, exact_trips, rms_plus_one,
+    row_tag,
+};
 
 /// Reduces per-thread partial sums across all warps in a block.
 #[kernel]
@@ -89,62 +36,24 @@ pub(crate) fn block_sum(
     tot
 }
 
-/// Loads up to three four-wide vectors and optional 1D bias.
+/// Sums the row inputs, or the fused hyper-connection prologue.
 #[kernel]
 #[allow(clippy::too_many_arguments)]
-fn load_sum4(
-    #[form(a_form)] a: Buf<Dyn>,
-    #[form(b_form)] b: Buf<Dyn>,
-    #[form(c_form)] c: Buf<Dyn>,
-    #[form(in_bias_form)] in_bias: Buf<Dyn>,
-    off: u64,
-    col: u64,
-    #[build] a_form: &'static dyn Stored,
-    #[build] b_form: &'static dyn Stored,
-    #[build] c_form: &'static dyn Stored,
-    #[build] in_bias_form: &'static dyn Stored,
-    #[build] add2: bool,
-    #[build] add3: bool,
-    #[build] add_bias: bool,
-) -> F32x4 {
-    // A packed load decodes per lane and cannot take `+=`.
-    let va = a.load4(off);
-    let mut s = F32x4::new(va.x, va.y, va.z, va.w);
-    if add2 {
-        let vb = b.load4(off);
-        s.x += vb.x;
-        s.y += vb.y;
-        s.z += vb.z;
-        s.w += vb.w;
-    }
-    if add3 {
-        let vc = c.load4(off);
-        s.x += vc.x;
-        s.y += vc.y;
-        s.z += vc.z;
-        s.w += vc.w;
-    }
-    if add_bias {
-        let vd = in_bias.load4(col);
-        s.x += vd.x;
-        s.y += vd.y;
-        s.z += vd.z;
-        s.w += vd.w;
-    }
-    s
-}
-
-/// Reloads a saved sum or recomputes the fused input sum.
-#[kernel]
-#[allow(clippy::too_many_arguments)]
-fn reload_or_sum4(
+fn recompute4(
+    #[form(hyper_form)] hyper: Buf<Dyn>,
+    #[form(inj_form)] inj: Buf<Dyn>,
     #[form(a_form)] a: Buf<Dyn>,
     #[form(b_form)] b: Buf<Dyn>,
     #[form(c_form)] c: Buf<Dyn>,
     #[form(in_bias_form)] in_bias: Buf<Dyn>,
     #[form(sum_form)] sum_out: BufMut<Dyn>,
     off: u64,
+    inoff: u64,
     col: u64,
+    ycol: u64,
+    inj_at: u64,
+    #[build] hyper_form: &'static dyn Stored,
+    #[build] inj_form: &'static dyn Stored,
     #[build] a_form: &'static dyn Stored,
     #[build] b_form: &'static dyn Stored,
     #[build] c_form: &'static dyn Stored,
@@ -154,26 +63,62 @@ fn reload_or_sum4(
     #[build] add3: bool,
     #[build] add_bias: bool,
     #[build] reload_sum: bool,
+    #[build] hc_post: bool,
+    #[build] hc_bf16: bool,
+    #[build] hc_at: u32,
 ) -> F32x4 {
+    let mut s = F32x4::new(0.0f32, 0.0f32, 0.0f32, 0.0f32);
     if reload_sum {
-        sum_out.load4(off)
+        s = sum_out.load4(off);
     } else {
-        load_sum4(
-            a,
-            b,
-            c,
-            in_bias,
-            off,
-            col,
-            a_form,
-            b_form,
-            c_form,
-            in_bias_form,
-            add2,
-            add3,
-            add_bias,
-        )
+        if hc_post {
+            let g = hyper.load4(off);
+            let y = a.load4(ycol);
+            let w = inj[inj_at];
+            let mut h = F32x4::new(g.x + y.x * w, g.y + y.y * w, g.z + y.z * w, g.w + y.w * w);
+            if hc_bf16 {
+                h = F32x4::new(
+                    round_bf16(h.x),
+                    round_bf16(h.y),
+                    round_bf16(h.z),
+                    round_bf16(h.w),
+                );
+            }
+            s = h;
+            if add2 {
+                let vb = b.load4(off);
+                if hc_at == 2 {
+                    s = F32x4::new(vb.x, vb.y, vb.z, vb.w);
+                } else {
+                    s = F32x4::new(h.x + vb.x, h.y + vb.y, h.z + vb.z, h.w + vb.w);
+                }
+            }
+            if add3 {
+                let vc = c.load4(off);
+                s = F32x4::new(s.x + vc.x, s.y + vc.y, s.z + vc.z, s.w + vc.w);
+                if hc_at >= 2 {
+                    s = F32x4::new(s.x + h.x, s.y + h.y, s.z + h.z, s.w + h.w);
+                }
+            }
+        } else {
+            // A packed load decodes per lane and cannot take `+=`.
+            let va = a.load4(inoff);
+            s = F32x4::new(va.x, va.y, va.z, va.w);
+            if add2 {
+                let vb = b.load4(inoff);
+                s = F32x4::new(s.x + vb.x, s.y + vb.y, s.z + vb.z, s.w + vb.w);
+            }
+            if add3 {
+                let vc = c.load4(inoff);
+                s = F32x4::new(s.x + vc.x, s.y + vc.y, s.z + vc.z, s.w + vc.w);
+            }
+            if add_bias {
+                let vd = in_bias.load4(col);
+                s = F32x4::new(s.x + vd.x, s.y + vd.y, s.z + vd.z, s.w + vd.w);
+            }
+        }
     }
+    s
 }
 
 /// Scales four values by `inv`, optional weight and bias.
@@ -243,6 +188,8 @@ fn rms_norm_lanes<const WIDE: u32>(
     #[form(bias_form)] bias: Buf<Dyn>,
     #[form(out_form)] mut out: BufMut<Dyn>,
     #[form(sum_form)] mut sum_out: BufMut<Dyn>,
+    #[form(hyper_form)] hyper: Buf<Dyn>,
+    #[form(inj_form)] inj: Buf<Dyn>,
     rows: u32,
     width: u32,
     eps: f32,
@@ -257,6 +204,8 @@ fn rms_norm_lanes<const WIDE: u32>(
     #[build] bias_form: &'static dyn Stored,
     #[build] out_form: &'static dyn Stored,
     #[build] sum_form: &'static dyn Stored,
+    #[build] hyper_form: &'static dyn Stored,
+    #[build] inj_form: &'static dyn Stored,
     #[build] add2: bool,
     #[build] add3: bool,
     #[build] add_bias: bool,
@@ -268,6 +217,10 @@ fn rms_norm_lanes<const WIDE: u32>(
     #[build] save_sum: bool,
     #[build] reload_sum: bool,
     #[build] strided_in: bool,
+    #[build] hc_post: bool,
+    #[build] round_bf16: bool,
+    #[build] hc_at: u32,
+    #[build] hc: u32,
     #[build] block: bool,
     #[build] warps: u32,
     #[build] shared_cap: u32,
@@ -293,6 +246,13 @@ fn rms_norm_lanes<const WIDE: u32>(
     if strided_in {
         in_at = row as u64 * in_stride as u64 + in_off as u64;
     }
+    // Prologue reads stream `row / hc` row of `y`.
+    let y_at = if hc_post {
+        (row / hc) as u64 * width as u64
+    } else {
+        in_at
+    };
+    let inj_at = row as u64;
     let first = if block { lid() } else { lane() };
     let mut vals = local::<f32>(cache_slots);
     let mut acc = 0.0f32;
@@ -302,20 +262,33 @@ fn rms_norm_lanes<const WIDE: u32>(
             let i = first * WIDE + t * (group_w * WIDE);
             if exact || i < width {
                 let off = at + i as u64;
-                let s = load_sum4(
+                let s = recompute4(
+                    hyper,
+                    inj,
                     a,
                     b,
                     c,
                     in_bias,
+                    sum_out,
+                    off,
                     in_at + i as u64,
                     i as u64,
+                    y_at + i as u64,
+                    inj_at,
+                    hyper_form,
+                    inj_form,
                     a_form,
                     b_form,
                     c_form,
                     in_bias_form,
+                    sum_form,
                     add2,
                     add3,
                     add_bias,
+                    NO_RELOAD,
+                    hc_post,
+                    round_bf16,
+                    hc_at,
                 );
                 if save_sum {
                     sum_out.store4(off, s);
@@ -335,20 +308,33 @@ fn rms_norm_lanes<const WIDE: u32>(
     } else {
         for i in (first * WIDE..width).by(group_w * WIDE).unroll(ahead) {
             let off = at + i as u64;
-            let s = load_sum4(
+            let s = recompute4(
+                hyper,
+                inj,
                 a,
                 b,
                 c,
                 in_bias,
+                sum_out,
+                off,
                 in_at + i as u64,
                 i as u64,
+                y_at + i as u64,
+                inj_at,
+                hyper_form,
+                inj_form,
                 a_form,
                 b_form,
                 c_form,
                 in_bias_form,
+                sum_form,
                 add2,
                 add3,
                 add_bias,
+                NO_RELOAD,
+                hc_post,
+                round_bf16,
+                hc_at,
             );
             if save_sum {
                 sum_out.store4(off, s);
@@ -387,16 +373,21 @@ fn rms_norm_lanes<const WIDE: u32>(
             }
         } else {
             for i in (first * WIDE..width).by(group_w * WIDE).unroll(ahead) {
-                let off = at + i as u64;
-                let load_off = if reload_sum { off } else { in_at + i as u64 };
-                let s = reload_or_sum4(
+                let s = recompute4(
+                    hyper,
+                    inj,
                     a,
                     b,
                     c,
                     in_bias,
                     sum_out,
-                    load_off,
+                    at + i as u64,
+                    in_at + i as u64,
                     i as u64,
+                    y_at + i as u64,
+                    inj_at,
+                    hyper_form,
+                    inj_form,
                     a_form,
                     b_form,
                     c_form,
@@ -406,6 +397,9 @@ fn rms_norm_lanes<const WIDE: u32>(
                     add3,
                     add_bias,
                     reload_sum,
+                    hc_post,
+                    round_bf16,
+                    hc_at,
                 );
                 let dx = s.x - mean;
                 let dy = s.y - mean;
@@ -450,15 +444,21 @@ fn rms_norm_lanes<const WIDE: u32>(
     } else {
         for i in (first * WIDE..width).by(group_w * WIDE).unroll(ahead) {
             let off = at + i as u64;
-            let load_off = if reload_sum { off } else { in_at + i as u64 };
-            let mut s = reload_or_sum4(
+            let mut s = recompute4(
+                hyper,
+                inj,
                 a,
                 b,
                 c,
                 in_bias,
                 sum_out,
-                load_off,
+                off,
+                in_at + i as u64,
                 i as u64,
+                y_at + i as u64,
+                inj_at,
+                hyper_form,
+                inj_form,
                 a_form,
                 b_form,
                 c_form,
@@ -468,6 +468,9 @@ fn rms_norm_lanes<const WIDE: u32>(
                 add3,
                 add_bias,
                 reload_sum,
+                hc_post,
+                round_bf16,
+                hc_at,
             );
             if center {
                 s.x -= mean;
@@ -578,6 +581,28 @@ fn norm_accepts(k: &LaneNorm, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
+/// Fused hyper-connection prologue parameters for `RowSpec`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HcSpec {
+    pub on: bool,
+    pub hc: u32,
+    pub at: u32,
+    pub round_bf16: bool,
+    pub hyper: &'static dyn Stored,
+    pub inj: &'static dyn Stored,
+}
+
+impl HcSpec {
+    pub(crate) const OFF: Self = Self {
+        on: false,
+        hc: 1,
+        at: 0,
+        round_bf16: false,
+        hyper: F32_FORM,
+        inj: F32_FORM,
+    };
+}
+
 /// Parameters for lowering a row-wise RMS norm body.
 #[derive(Clone, Copy)]
 pub(crate) struct RowSpec {
@@ -607,6 +632,7 @@ pub(crate) struct RowSpec {
     pub save_sum: bool,
     pub reload_sum: bool,
     pub strided_in: bool,
+    pub hc: HcSpec,
 }
 
 impl RowSpec {
@@ -651,6 +677,7 @@ impl RowSpec {
             save_sum: false,
             reload_sum: false,
             strided_in: false,
+            hc: HcSpec::OFF,
         }
     }
 
@@ -662,11 +689,13 @@ impl RowSpec {
         let f = <dyn Stored>::name;
         let f1 = (f(s.a_form), f(s.b_form), f(s.c_form), f(s.in_bias_form));
         let f2 = (f(s.w_form), f(s.bias_form), f(s.out_form), f(s.sum_form));
+        let f3 = (f(s.hc.hyper), f(s.hc.inj));
         let b1 = (s.add2, s.add3, s.add_bias, s.center, s.weighted, s.plus_one);
         let b2 = (s.keep_w, s.biased, s.save_sum, s.reload_sum, s.strided_in);
         let b3 = (exact, s.cache_trips != CACHE_TRIPS, s.block);
+        let b4 = (s.hc.on, s.hc.round_bf16, s.hc.at, s.hc.hc);
         let k = (base, s.lanes, s.warps, s.ahead, cached, s.w_groups);
-        tessera_lower::source_key((k, f1, f2, b1, b2, b3))
+        tessera_lower::source_key((k, f1, f2, f3, b1, b2, b3, b4))
     }
 
     /// Key over every field affecting `row_load`.
@@ -679,9 +708,7 @@ impl RowSpec {
 pub(crate) fn row_body(s: RowSpec) -> tessera_codegen::ir::Body {
     let cached = cache_trips(s.width, s.block, s.warps, s.cache_trips, s.lanes);
     let exact = exact_trips(s.width, s.block, s.warps, s.lanes);
-    let shared_cap = s.warps.max(MAX_WARPS);
-    let cache_cap = cached.max(1);
-    let cache_slots = (cache_cap * WIDE) as usize;
+    let (shared_cap, cache_cap) = (s.warps.max(MAX_WARPS), cached.max(1));
     let mut body = rms_norm_lanes_ir::<WIDE>(
         s.lanes as u32,
         s.a_form,
@@ -692,6 +719,8 @@ pub(crate) fn row_body(s: RowSpec) -> tessera_codegen::ir::Body {
         s.bias_form,
         s.out_form,
         s.sum_form,
+        s.hc.hyper,
+        s.hc.inj,
         s.add2,
         s.add3,
         s.add_bias,
@@ -703,16 +732,21 @@ pub(crate) fn row_body(s: RowSpec) -> tessera_codegen::ir::Body {
         s.save_sum,
         s.reload_sum,
         s.strided_in,
+        s.hc.on,
+        s.hc.round_bf16,
+        s.hc.at,
+        s.hc.hc,
         s.block,
         s.warps,
         shared_cap,
         cached > 0,
         cached,
         cache_cap,
-        cache_slots,
+        (cache_cap * WIDE) as usize,
         s.ahead,
         exact,
     );
+    debug_assert!(!(s.hc.on && (cached > 0 || s.center)), "invalid hc_post");
     body.params.retain(|p| match p.name() {
         "b" => s.add2,
         "c" => s.add3,
@@ -721,6 +755,7 @@ pub(crate) fn row_body(s: RowSpec) -> tessera_codegen::ir::Body {
         "bias" => s.biased,
         "sum_out" => s.save_sum,
         "in_stride" | "in_off" => s.strided_in,
+        "hyper" | "inj" => s.hc.on,
         _ => true,
     });
     body
@@ -745,10 +780,11 @@ pub(crate) fn row_launches<K: Kernel + 'static>(
     };
     let shape = row_shape(rows, spec.block, spec.warps, spec.lanes);
     let ty = std::any::TypeId::of::<K>();
+    let body = || row_body(spec);
     vec![Launch::of_cached(
         ty,
         k.source_key(),
-        || row_body(spec),
+        body,
         step,
         false,
         &scalar,
@@ -757,19 +793,12 @@ pub(crate) fn row_launches<K: Kernel + 'static>(
 }
 
 fn norm_launches(k: &LaneNorm, step: &Step) -> Vec<Launch> {
-    row_launches(
-        k,
-        norm_spec(k),
-        step,
-        k.rows,
-        k.eps,
-        (k.in_stride, k.in_off),
-    )
+    let at = (k.in_stride, k.in_off);
+    row_launches(k, norm_spec(k), step, k.rows, k.eps, at)
 }
 
 fn norm_source(k: &LaneNorm) -> Source {
     let body = row_body(norm_spec(k));
-    let base = k.name();
     let tag = row_tag(k.width, k.block, k.warps, k.cache_trips, k.ahead, k.lanes);
     let grp = if k.w_groups > 1 {
         format!("_g{}", k.w_groups)
@@ -778,7 +807,7 @@ fn norm_source(k: &LaneNorm) -> Source {
     };
     let st = if k.strided_in() { "_strided" } else { "" };
     let entry = plan_entry(
-        &format!("{base}{tag}{grp}{st}"),
+        &format!("{}{tag}{grp}{st}", k.name()),
         &[k.x_form.name(), k.w_form.name(), k.out_form.name()],
     );
     Source::named(body, entry)
@@ -789,44 +818,51 @@ pub(crate) fn row_load(s: &RowSpec, rows: usize, uncached_passes: usize) -> Opti
     let body = row_body(*s);
     let elems = rows * s.width;
     let cached = cache_trips(s.width, s.block, s.warps, s.cache_trips, s.lanes) > 0;
-    let passes = if cached { 1 } else { uncached_passes };
     let mut reads = Vec::new();
-    for _ in 0..passes {
-        reads.push(s.a_form.bytes(elems) as f64);
-        if s.add2 {
-            reads.push(s.b_form.bytes(elems) as f64);
-        }
-        if s.add3 {
-            reads.push(s.c_form.bytes(elems) as f64);
+    for _ in 0..if cached { 1 } else { uncached_passes } {
+        for (on, f) in [(true, s.a_form), (s.add2, s.b_form), (s.add3, s.c_form)] {
+            if on {
+                reads.push(f.bytes(elems) as f64);
+            }
         }
     }
-    if s.add_bias {
-        reads.push(s.in_bias_form.bytes(s.width) as f64);
+    let extras = [
+        (s.hc.on, s.hc.hyper, elems),
+        (s.hc.on, s.hc.inj, elems / s.width.max(1)),
+        (s.add_bias, s.in_bias_form, s.width),
+        (s.weighted, s.w_form, s.width * s.w_groups as usize),
+        (s.biased, s.bias_form, s.width),
+    ];
+    for (on, f, n) in extras {
+        if on {
+            reads.push(f.bytes(n) as f64);
+        }
     }
-    if s.weighted {
-        reads.push(s.w_form.bytes(s.width * s.w_groups as usize) as f64);
-    }
-    if s.biased {
-        reads.push(s.bias_form.bytes(s.width) as f64);
-    }
-    let mut written = s.out_form.bytes(elems) as f64;
-    if s.save_sum {
-        written += s.sum_form.bytes(elems) as f64;
-    }
+    let sum_b = if s.save_sum {
+        s.sum_form.bytes(elems) as f64
+    } else {
+        0.0
+    };
+    let written = s.out_form.bytes(elems) as f64 + sum_b;
     let span = (WIDE * s.ahead) as usize;
-    let mut flight = s.a_form.bytes(span) as f64;
-    if s.add2 {
-        flight += s.b_form.bytes(span) as f64;
-    }
-    if s.add3 {
-        flight += s.c_form.bytes(span) as f64;
+    let mut flight = 0.0;
+    for (on, f) in [
+        (true, s.a_form),
+        (s.hc.on, s.hc.hyper),
+        (s.add2, s.b_form),
+        (s.add3, s.c_form),
+    ] {
+        if on {
+            flight += f.bytes(span) as f64;
+        }
     }
     let threads = block_threads(s.warps, s.lanes) as usize;
     let per_row = if s.block { threads } else { s.lanes };
+    let step = (per_row * WIDE as usize) as f64;
     let trips = if cached {
         1.0
     } else {
-        (s.width as f64 / (per_row * WIDE as usize) as f64).ceil()
+        (s.width as f64 / step).ceil()
     };
     Some(Load {
         threads: rows * per_row,
@@ -838,54 +874,6 @@ pub(crate) fn row_load(s: &RowSpec, rows: usize, uncached_passes: usize) -> Opti
         flight,
         ..Load::default()
     })
-}
-
-/// Matches `r + r * gain` where `r` is `rms(x, eps)`.
-pub(crate) fn rms_plus_one(tree: &Tree, at: T) -> Option<(T, T, f32, usize, usize, u32)> {
-    let node = tree.node(at);
-    let Term::Stage(Stage::Add) = &node.term else {
-        return None;
-    };
-    let [a, b] = node.args.as_slice() else {
-        return None;
-    };
-    let (len, full_w) = (tree.elements(at), *node.shape.last()?);
-    for &(r, m) in &[(*a, *b), (*b, *a)] {
-        let r_base = match &tree.node(r).term {
-            Term::Op(Op::View(View::Reshape(_))) => *tree.node(r).args.first()?,
-            _ => r,
-        };
-        let Term::Stage(Stage::Rms { eps }) = &tree.node(r_base).term else {
-            continue;
-        };
-        let [x] = tree.node(r_base).args.as_slice() else {
-            continue;
-        };
-        let m_node = tree.node(m);
-        if tree.root(m) || m_node.term != Term::Stage(Stage::Mul) {
-            continue;
-        }
-        let [u, v] = m_node.args.as_slice() else {
-            continue;
-        };
-        let gain = if *u == r && tree.elements(*v) == full_w {
-            *v
-        } else if *v == r && tree.elements(*u) == full_w {
-            *u
-        } else {
-            continue;
-        };
-        let width = *tree.node(*x).shape.last()?;
-        if width > 0
-            && tree.elements(*x) == len
-            && full_w.is_multiple_of(width)
-            && (len / width).is_multiple_of(full_w / width)
-        {
-            let groups = u32::try_from(full_w / width).ok()?;
-            return Some((*x, gain, *eps, len, width, groups));
-        }
-    }
-    None
 }
 
 fn norm_spec(k: &LaneNorm) -> RowSpec {
