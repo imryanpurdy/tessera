@@ -3,11 +3,10 @@
 use tessera_attention as _;
 use tessera_cuda_rocm_attention as _;
 use tessera_gpukit::backend::Backend;
-use tessera_graph::DimName::{Rows, Seqs};
 use tessera_interp::Tensor;
 use tessera_kernels as _;
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Device, PEEK, Pins, Settings, Weight, lower};
+use tessera_lower::{Device, Pins, Settings, Weight};
 use tessera_run::{Run, open};
 use tessera_testkit::{Noise, max_abs_diff};
 
@@ -29,13 +28,7 @@ fn outputs(
             .parse(&format!("conv_silu_rms_cuda:walk_rows={n}"))
             .unwrap();
     }
-    let plan = |rows: usize, peek: bool| {
-        let mut sizes = vec![(Seqs, 6), (Rows, rows as u64)];
-        if peek {
-            sizes.push((PEEK, 1));
-        }
-        lower(&g, 0, &sizes, &dev).unwrap()
-    };
+    let plan = |rows, peek| common::tri_plan(&g, 6, rows, peek, &dev);
     let mut runner: Box<dyn Run> = open(plan(16, false), settings).unwrap();
     let mut rng = Noise(0x6D4C_0001);
     for (idx, w) in WIDTHS.into_iter().enumerate() {

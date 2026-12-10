@@ -43,13 +43,8 @@ fn cuda_sunk_selection() {
     // Modeled BK and load_key match native FP8 vs fallback arch.
     let sizes128 = [(Context, 128), (Rows, 128)];
     let pick_step = |plat: Platform, rule: &str| {
-        let dev = cuda_dev(plat, bf, FP8_FORM);
-        lower(&g256, 0, &sizes128, &dev)
-            .unwrap()
-            .steps
-            .into_iter()
-            .find(|s| s.rule == rule)
-            .unwrap()
+        let p = lower(&g256, 0, &sizes128, &cuda_dev(plat, bf, FP8_FORM)).unwrap();
+        common::find_step(&p, rule, None).clone()
     };
     let mut gb10 = cuda_gpu("sm_121");
     gb10.name = "NVIDIA GB10".into();
@@ -144,13 +139,8 @@ fn rocm_rdna4_bk_smem() {
     let r4 = common::test_platform("rocm", "gfx1201", 64 << 10);
     let g256 = sunk_graph(1024, 16, 4, 256, Mask::Causal, 0, false);
     let low = |g: &Graph, rows, plat| {
-        lower(
-            g,
-            0,
-            &[(Context, 1024), (Rows, rows)],
-            &Device::default().on(plat),
-        )
-        .unwrap()
+        let dev = Device::default().on(plat);
+        lower(g, 0, &[(Context, 1024), (Rows, rows)], &dev).unwrap()
     };
     for (plat, want) in [
         (r3.clone(), (49_152.0, 64.0)),
@@ -164,12 +154,11 @@ fn rocm_rdna4_bk_smem() {
     let gk256 = common::kept_graph_seqs(2, Mask::Causal, 1024, 64, 256, false);
     for (plat, want_smem) in [(r3, 42_240), (r4, 50_688)] {
         let p = low(&gk256, 8, plat);
-        let step = p
+        let dec = p
             .steps
             .iter()
-            .find(|s| s.kernel.name().starts_with("rocm_decode"))
-            .unwrap();
-        assert_eq!(step.kernel.needs().group_bytes, want_smem);
+            .find(|s| s.kernel.name().starts_with("rocm_decode"));
+        assert_eq!(dec.unwrap().kernel.needs().group_bytes, want_smem);
     }
 }
 
@@ -186,6 +175,9 @@ fn cuda_sunk_fp8_knobs() {
     };
     let csrc = |s: &tessera_lower::Step| common::fixed_src(s.kernel.source(), Backend::Cuda);
     let mb_def = "#define CS_FP8_MIN_BLOCKS";
+    let fp8_mb = |d: &Device, mb: u32| {
+        common::with_knobs(d, &[&format!("flash_sunk_cuda:fp8_min_blocks={mb}")])
+    };
 
     // D=64 and D=128 FP8 emit CS_FP8_MIN_BLOCKS only on override.
     let base121 = cuda_dev(cuda_gpu("sm_121"), Compute::Bf16, FP8_FORM);
@@ -194,9 +186,7 @@ fn cuda_sunk_fp8_knobs() {
         assert!(!csrc(&s_def).starts_with(mb_def));
         let mut keys = HashSet::from([s_def.kernel.load_key().unwrap()]);
         for mb in 1..=3 {
-            let d =
-                common::with_knobs(&base121, &[&format!("flash_sunk_cuda:fp8_min_blocks={mb}")]);
-            let s = lower_flash(g, &sizes, &d);
+            let s = lower_flash(g, &sizes, &fp8_mb(&base121, mb));
             assert!(csrc(&s).starts_with(&format!("{mb_def} {mb}\n")));
             assert!(keys.insert(s.kernel.load_key().unwrap()));
         }
@@ -206,10 +196,7 @@ fn cuda_sunk_fp8_knobs() {
     // sm_80 and sm_90 cap fp8_min_blocks=3 to 2 to avoid spills.
     for arch in ["sm_80", "sm_90"] {
         let base = cuda_dev(cuda_gpu(arch), Compute::Bf16, FP8_FORM);
-        let [s2, s3] = [2, 3].map(|mb| {
-            let d = common::with_knobs(&base, &[&format!("flash_sunk_cuda:fp8_min_blocks={mb}")]);
-            lower_flash(&g128, &sizes, &d)
-        });
+        let [s2, s3] = [2, 3].map(|mb| lower_flash(&g128, &sizes, &fp8_mb(&base, mb)));
         assert!(csrc(&s3).starts_with("#define CS_FP8_MIN_BLOCKS 2\n"));
         assert_eq!(s2.kernel.load_key(), s3.kernel.load_key());
     }
@@ -217,8 +204,10 @@ fn cuda_sunk_fp8_knobs() {
     // D=256 FP8 and D=128 BF16 ignore fp8_min_blocks.
     for (g, kv) in [(&g256, FP8_FORM), (&g128, BF16_FORM)] {
         let base = cuda_dev(cuda_gpu("sm_121"), Compute::Bf16, kv);
-        let ovr = common::with_knobs(&base, &["flash_sunk_cuda:fp8_min_blocks=2"]);
-        let (s0, s1) = (lower_flash(g, &sizes, &base), lower_flash(g, &sizes, &ovr));
+        let (s0, s1) = (
+            lower_flash(g, &sizes, &base),
+            lower_flash(g, &sizes, &fp8_mb(&base, 2)),
+        );
         assert!(!csrc(&s1).starts_with(mb_def) && s0.kernel.load_key() == s1.kernel.load_key());
     }
 }

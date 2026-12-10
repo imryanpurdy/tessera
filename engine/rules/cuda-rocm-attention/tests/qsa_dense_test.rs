@@ -4,11 +4,11 @@ use tessera_attention as _;
 use tessera_cuda_attention as _;
 use tessera_kernels as _;
 mod common;
-use common::{draw_scaled, f32_port, has_step, qsa_cfg, u32_port, upload_tables};
+use common::{draw_scaled, f32_port, has_step, qsa_cfg, upload_tables};
 use tessera_cuda_rocm_attention::cuda_qsa_dense_source;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
-use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Picks, Rows, Seqs};
+use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{
     DType, Dim, DimExpr, EntryKind, Graph, Mask, PathSeg, Port, Qsa, Role, TensorType,
 };
@@ -84,6 +84,21 @@ impl Default for RaggedSpec {
     }
 }
 
+/// Small live spec: seqs, context, rows, heads, KV heads, budget.
+fn live_spec(seqs: u64, ctx: u64, rows: u64, heads: u64, kv_heads: u64, budget: u32) -> RaggedSpec {
+    let cfg = qsa_cfg(4, budget, 8);
+    let d = RaggedSpec::default();
+    RaggedSpec {
+        seqs,
+        ctx,
+        rows,
+        heads,
+        kv_heads,
+        cfg,
+        ..d
+    }
+}
+
 fn ragged_qsa_graph(s: RaggedSpec) -> Graph {
     let mut dims = vec![
         Dim::bounded(Seqs, s.seqs),
@@ -108,7 +123,7 @@ fn ragged_qsa_graph(s: RaggedSpec) -> Graph {
     );
     let r = match s.row_scale {
         1 => DimExpr::from(Rows),
-        n => DimExpr::Mul(Box::new(Rows.into()), Box::new(n.into())),
+        n => Rows * n,
     };
     let port = |role, tail: &[DimName], dt| {
         let mut sh = vec![r.clone()];
@@ -205,38 +220,6 @@ fn whole_qsa_graph(
     }
 }
 
-fn non_qsa_listed_graph(ctx: u64, rows: u64, picks: u64) -> Graph {
-    let m = Model::new(vec![
-        Dim::bounded(Seqs, 1),
-        Dim::bounded(Context, ctx),
-        Dim::bounded(Rows, rows),
-        Dim::fixed(Heads, 24),
-        Dim::fixed(KvHeads, 2),
-        Dim::fixed(HeadDim, 256),
-        Dim::fixed(Picks, picks),
-    ]);
-    let kv = f32_port(&[Seqs, Context, KvHeads, HeadDim]);
-    let [q, k, v, sl, po, ids] = m.entry(
-        EntryKind::Step,
-        [
-            f32_port(&[Rows, Heads, HeadDim]),
-            kv.clone(),
-            kv,
-            u32_port(Role::Slots, &[Rows]),
-            u32_port(Role::Positions, &[Rows]),
-            u32_port(Role::Tokens, &[Rows, Picks]),
-        ],
-    );
-    let out = m.attend_rows(
-        Mask::Causal,
-        1.0 / 16.0,
-        [&q, &k, &v],
-        [&sl, &po],
-        Some(&ids),
-    );
-    m.finish([(Role::Logits, &out)])
-}
-
 fn cuda_settings() -> Option<Settings> {
     let settings = common::live(Backend::Cuda)?;
     let g = whole_qsa_graph(1, 32, 4, 1, Mask::Causal, qsa_cfg(4, 64, 8), false);
@@ -247,6 +230,10 @@ fn cuda_settings() -> Option<Settings> {
 
 fn pins_with(io: &'static dyn Stored, kv: &'static dyn Stored) -> Pins {
     Pins::all(io).kept(kv)
+}
+
+fn paged_bf16() -> KeptPins {
+    (&kept::PAGED16, pins_with(BF16_FORM, BF16_FORM))
 }
 
 #[test]
@@ -370,7 +357,7 @@ fn qsa_dense_declines() {
         (rag(2048, 2048, 128), rows(256, 64), &dev_bf16, false),
         (whole(64, Mask::Bidirectional), keys(64), &dev_bf16, false),
         (
-            non_qsa_listed_graph(256, 64, 256),
+            common::picked_graph(1, 256, 24, 2, 256, 256),
             rows(256, 64),
             &dev_bf16,
             false,
@@ -473,16 +460,14 @@ fn dense_pair(
     (common::run_step(runner.as_mut(), ins), want[0].clone())
 }
 
-#[allow(clippy::too_many_arguments)]
+type KeptPins = (&'static dyn Layout, Pins);
+
 fn run_ragged_parity(
     settings: &Settings,
     spec: RaggedSpec,
-    layout: &'static dyn Layout,
-    pins: Pins,
-    slot_ids: &[u32],
-    pos_ids: &[u32],
-    seed: u64,
-    tol: f32,
+    (layout, pins): KeptPins,
+    (slot_ids, pos_ids): (&[u32], &[u32]),
+    (seed, tol): (u64, f32),
 ) {
     let rows = slot_ids.len();
     let g = ragged_qsa_graph(spec);
@@ -523,23 +508,14 @@ fn qsa_dense_ragged() {
         return;
     };
     // Single-slot tail rows across layouts and KV formats.
-    let sl37 = vec![0u32; 37];
-    let po37: Vec<u32> = (0..37).collect();
+    let (sl37, po37): (Vec<u32>, Vec<u32>) = (vec![0; 37], (0..37).collect());
     for &(layout, mask) in &[
         (kept::DENSE, Mask::Causal),
         (&kept::PAGED16 as &'static dyn Layout, Mask::Causal),
         (kept::RING, Mask::Back(15)),
     ] {
-        let spec = RaggedSpec {
-            seqs: 1,
-            ctx: 64,
-            rows: 64,
-            heads: 24,
-            kv_heads: 2,
-            mask,
-            cfg: qsa_cfg(4, 128, 8),
-            ..Default::default()
-        };
+        let mut spec = live_spec(1, 64, 64, 24, 2, 128);
+        spec.mask = mask;
         for &(kv, tol) in &[
             (F32_FORM, 2.5e-2),
             (BF16_FORM, 2.5e-2),
@@ -547,42 +523,18 @@ fn qsa_dense_ragged() {
             (NVFP4_FORM, 1.5e-1),
         ] {
             for &io in &[F32_FORM, BF16_FORM] {
-                run_ragged_parity(
-                    &settings,
-                    spec,
-                    layout,
-                    pins_with(io, kv),
-                    &sl37,
-                    &po37,
-                    101,
-                    tol,
-                );
+                let kp = (layout, pins_with(io, kv));
+                run_ragged_parity(&settings, spec, kp, (&sl37, &po37), (101, tol));
             }
         }
     }
 
     // Diverse GQA packing ratios at `rows=131`.
     let (sl131, po131): (Vec<u32>, Vec<u32>) = (vec![0; 131], (0..131).collect());
+    let at = (&sl131[..], &po131[..]);
     for &(heads, kv_heads) in &[(12u64, 1u64), (8, 1), (3, 1)] {
-        let spec = RaggedSpec {
-            seqs: 1,
-            ctx: 131,
-            rows: 131,
-            heads,
-            kv_heads,
-            cfg: qsa_cfg(4, 128, 8),
-            ..Default::default()
-        };
-        run_ragged_parity(
-            &settings,
-            spec,
-            &kept::PAGED16,
-            pins_with(BF16_FORM, BF16_FORM),
-            &sl131,
-            &po131,
-            202 + heads,
-            2.5e-2,
-        );
+        let spec = live_spec(1, 131, 131, heads, kv_heads, 128);
+        run_ragged_parity(&settings, spec, paged_bf16(), at, (202 + heads, 2.5e-2));
     }
 }
 
@@ -594,28 +546,12 @@ fn qsa_dense_multislot() {
     // Interleaved 2-slot ragged batch within one CTA.
     let slots: Vec<u32> = (0..48).map(|i| (i % 2) as u32).collect();
     let pos: Vec<u32> = (0..48).map(|i| (i / 2) as u32).collect();
-    let bf16 = pins_with(BF16_FORM, BF16_FORM);
+    let at = (&slots[..], &pos[..]);
     for sink_mode in [0u8, 1, 2] {
-        let spec = RaggedSpec {
-            seqs: 2,
-            ctx: 64,
-            rows: 64,
-            heads: 24,
-            kv_heads: 2,
-            cfg: qsa_cfg(4, 128, 8),
-            sink_mode,
-            ..Default::default()
-        };
-        run_ragged_parity(
-            &settings,
-            spec,
-            &kept::PAGED16,
-            bf16.clone(),
-            &slots,
-            &pos,
-            303 + sink_mode as u64,
-            2.5e-2,
-        );
+        let mut spec = live_spec(2, 64, 64, 24, 2, 128);
+        spec.sink_mode = sink_mode;
+        let seed = 303 + sink_mode as u64;
+        run_ragged_parity(&settings, spec, paged_bf16(), at, (seed, 2.5e-2));
     }
 
     // Non-ragged whole-sequence parity (seqs=2, ctx=40).
@@ -630,11 +566,11 @@ fn qsa_dense_multislot() {
         draw_scaled(vec![2, 40, 2, 256], 0.4, &mut rng),
     ];
     let dev = Device::guess(&settings)
-        .pinned(bf16)
+        .pinned(pins_with(BF16_FORM, BF16_FORM))
         .with_compute(Compute::Bf16);
-    let plan = lower(&g, 0, &[(Seqs, 2), (Context, 40)], &dev).unwrap();
-    assert!(has_step(&plan, "fast_qsa_dense_attend"));
-    let (_, diff) = common::compare(&g, plan, &settings, &[kn], &ins);
+    let sizes = [(Seqs, 2), (Context, 40)];
+    let (got, want) = dense_pair(&settings, (&g, &sizes), &dev, &kn, &ins);
+    let diff = max_abs_diff(got.floats().unwrap(), want.floats().unwrap());
     assert!(diff < 2.5e-2, "whole-sequence parity diff={diff}");
 }
 
@@ -644,16 +580,8 @@ fn qsa_dense_prescale() {
         return;
     };
     // Large scale with tiny Q verifies FP32 post-QK scaling.
-    let spec = RaggedSpec {
-        seqs: 1,
-        ctx: 32,
-        rows: 32,
-        heads: 12,
-        kv_heads: 1,
-        scale: 64.0,
-        cfg: qsa_cfg(4, 64, 8),
-        ..Default::default()
-    };
+    let mut spec = live_spec(1, 32, 32, 12, 1, 64);
+    spec.scale = 64.0;
     let g = ragged_qsa_graph(spec);
     let sizes = [(Seqs, 1), (Context, 32), (Rows, 32)];
     let mut rng = Noise(505);
@@ -677,15 +605,7 @@ fn qsa_dense_incremental() {
     let Some(settings) = cuda_settings() else {
         return;
     };
-    let g = ragged_qsa_graph(RaggedSpec {
-        seqs: 1,
-        ctx: 96,
-        rows: 32,
-        heads: 12,
-        kv_heads: 1,
-        cfg: qsa_cfg(4, 64, 8),
-        ..Default::default()
-    });
+    let g = ragged_qsa_graph(live_spec(1, 96, 32, 12, 1, 64));
     let mut rng = Noise(808);
     let kn = draw_scaled(vec![16], 0.5, &mut rng);
     let steps = [

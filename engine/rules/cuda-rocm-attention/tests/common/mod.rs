@@ -3,16 +3,16 @@
 
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
-use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
+use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Picks, Rows, Seqs};
 use tessera_graph::{
     Act, DType, Dim, DimExpr, EntryKind, Graph, Mask, PathSeg, Port, Qsa, Role, TensorType,
 };
-use tessera_interp::{Tensor, run};
+use tessera_interp::Tensor;
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{COMMIT, Device, Limits, Plan, Settings, Shape, Source, Step, lower};
+use tessera_lower::{COMMIT, Device, Limits, PEEK, Plan, Settings, Shape, Source, Step, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
+use tessera_testkit::Noise;
 use tessera_trace::{Linear, Model, Weights};
 
 pub const REL_DIM: DimName = DimName::named("RelDim");
@@ -36,24 +36,18 @@ pub fn draw_scaled(shape: Vec<usize>, scale: f32, rng: &mut Noise) -> Tensor {
     Tensor::f32(shape, (0..n).map(|_| rng.draw() * scale).collect())
 }
 
+fn port(role: Role, dims: &[DimName], dt: DType) -> Port {
+    let sh = tessera_graph::Shape(dims.iter().map(|&d| d.into()).collect());
+    let ty = TensorType::new(sh, dt);
+    Port { role, ty }
+}
+
 pub fn f32_port(dims: &[DimName]) -> Port {
-    Port {
-        role: Role::Tokens,
-        ty: TensorType::new(
-            dims.iter().map(|&d| d.into()).collect::<Vec<_>>(),
-            DType::F32,
-        ),
-    }
+    port(Role::Tokens, dims, DType::F32)
 }
 
 pub fn u32_port(role: Role, dims: &[DimName]) -> Port {
-    Port {
-        role,
-        ty: TensorType::new(
-            dims.iter().map(|&d| d.into()).collect::<Vec<_>>(),
-            DType::U32,
-        ),
-    }
+    port(role, dims, DType::U32)
 }
 
 /// QSA settings with no M-RoPE or block cache.
@@ -82,6 +76,11 @@ pub fn as_f32(t: &Tensor) -> Vec<f32> {
 /// Some step of `plan` runs the kernel `name`.
 pub fn has_step(plan: &Plan, name: &str) -> bool {
     plan.steps.iter().any(|s| s.kernel.name() == name)
+}
+
+/// Bit patterns of `v`.
+pub fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
 }
 
 pub fn run_step(r: &mut dyn tessera_run::Run, ins: &[Tensor]) -> Tensor {
@@ -212,6 +211,36 @@ pub fn ragged_graph(c: RaggedCase, kept: bool, rows_cap: u64) -> Graph {
     m.finish([(Role::Logits, &out)])
 }
 
+/// Kept KV attention over `picks` listed keys per row.
+pub fn picked_graph(seqs: u64, ctx: u64, heads: u64, kv_heads: u64, dim: u64, picks: u64) -> Graph {
+    let m = Model::new(vec![
+        Dim::fixed(Seqs, seqs),
+        Dim::bounded(Context, ctx),
+        Dim::bounded(Rows, 64),
+        Dim::fixed(Heads, heads),
+        Dim::fixed(KvHeads, kv_heads),
+        Dim::fixed(HeadDim, dim),
+        Dim::fixed(Picks, picks),
+    ]);
+    let kept = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
+    let (kk, vk) = (m.kept(kept.clone()), m.kept(kept));
+    let kv = f32_port(&[Rows, KvHeads, HeadDim]);
+    let ports = [
+        f32_port(&[Rows, Heads, HeadDim]),
+        kv.clone(),
+        kv,
+        u32_port(Role::Slots, &[Rows]),
+        u32_port(Role::Positions, &[Rows]),
+        u32_port(Role::Picks, &[Rows, Picks]),
+    ];
+    let ins = m.entry_many(EntryKind::Step, &ports);
+    let by = [&ins[3], &ins[4]];
+    let (ka, va) = (ins[1].append(&kk, by), ins[2].append(&vk, by));
+    let scale = (dim as f32).sqrt().recip();
+    let out = m.attend_rows(Mask::Causal, scale, [&ins[0], &ka, &va], by, Some(&ins[5]));
+    m.finish([(Role::Logits, &out)])
+}
+
 /// Three conv SiLU rows, with optional RMS and bias.
 pub fn build_tri_io(
     wq: u64,
@@ -277,6 +306,15 @@ pub fn build_tri_io(
     };
     let [oq, ok, ov] = [&q, &k, &v].map(|t| t.add(t));
     m.finish([&oq, &ok, &ov].map(|t| (Role::Logits, t)))
+}
+
+/// Tri conv plan of `g` at `rows`, PEEK if `peek`.
+pub fn tri_plan(g: &Graph, seqs: u64, rows: usize, peek: bool, dev: &Device) -> Plan {
+    let mut sz = vec![(Seqs, seqs), (Rows, rows as u64)];
+    if peek {
+        sz.push((PEEK, 1));
+    }
+    lower(g, 0, &sz, dev).unwrap()
 }
 
 /// Random tri conv inputs at `(slot, pos)`, BF16-rounded if `bf`.
@@ -350,11 +388,7 @@ fn kept_graph_scaled(
         Dim::fixed(KvHeads, 8),
         Dim::fixed(HeadDim, dim),
     ]);
-    let r: DimExpr = if mult == 1 {
-        Rows.into()
-    } else {
-        DimExpr::Mul(Box::new(Rows.into()), Box::new(mult.into()))
-    };
+    let r = if mult == 1 { Rows.into() } else { Rows * mult };
     let tok = |sh| Port {
         role: Role::Tokens,
         ty: TensorType::new(sh, DType::F32),
@@ -404,25 +438,6 @@ pub fn kept_graph_seqs(s: u64, m: Mask, c: u64, r: u64, d: u64, sunk: bool) -> G
 /// Kept-KV attention with `2 * Rows` query/KV tokens.
 pub fn doubled_kept_graph(seqs: u64, ctx: u64, rows: u64, dim: u64) -> Graph {
     kept_graph_scaled(seqs, Mask::Causal, ctx, rows, dim, false, 2)
-}
-
-/// Runs `plan` and the interpreter on `g`: (cosine, max diff).
-pub fn compare(
-    g: &Graph,
-    plan: Plan,
-    settings: &Settings,
-    weights: &[Tensor],
-    inputs: &[Tensor],
-) -> (f32, f32) {
-    let want = run(g, weights, 0, inputs).unwrap();
-    let mut runner = open(plan, settings).unwrap();
-    for (i, w) in weights.iter().enumerate() {
-        runner.load(i as u32, w.view()).unwrap();
-    }
-    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-    let got = runner.run(&views).unwrap().remove(0);
-    let (got, want) = (got.floats().unwrap(), want[0].floats().unwrap());
-    (cosine_f32(got, want), max_abs_diff(got, want))
 }
 
 /// Fixed backend source text of `src`.

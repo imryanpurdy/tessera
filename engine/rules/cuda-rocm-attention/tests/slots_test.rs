@@ -59,21 +59,12 @@ fn flash_grid(p: &Plan) -> (usize, Arg) {
 fn cuda_mixed_spread() {
     let dev = Device::guess(&Settings::default()).on(common::igpu());
     let g = common::kept_graph_seqs(64, Mask::Causal, 8192, 2048, 128, false);
-    // One prompt keeps 32 query blocks per head.
-    assert_eq!(
-        flash_grid(&plan(&g, 8192, 2048, 1, &dev)),
-        (32 * 24, Arg::count(0))
-    );
-    // 63 more slots add 63 blocks per head.
-    assert_eq!(
-        flash_grid(&plan(&g, 8192, 2048, 64, &dev)),
-        (95 * 24, Arg::count(63))
-    );
     let serial = common::with_knobs(&dev, &["flash_sunk_cuda:spread=0"]);
-    assert_eq!(
-        flash_grid(&plan(&g, 8192, 2048, 64, &serial)),
-        (32 * 24, Arg::count(0))
-    );
+    // Spread adds one block per extra slot per head.
+    for (segs, d, blocks, extra) in [(1, &dev, 32, 0), (64, &dev, 95, 63), (64, &serial, 32, 0)] {
+        let got = flash_grid(&plan(&g, 8192, 2048, segs, d));
+        assert_eq!(got, (blocks * 24, Arg::count(extra)), "segments={segs}");
+    }
 }
 
 /// One step's Q, K, V, slots and positions.
@@ -116,8 +107,11 @@ fn spread_parity(
         let a = common::run_step(spread.as_mut(), inputs);
         let b = common::run_step(walk.as_mut(), inputs);
         let (a, b) = (a.floats().unwrap(), b.floats().unwrap());
-        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-        assert_eq!(bits(a), bits(b), "step {i}: spread and serial differ");
+        assert_eq!(
+            common::bits(a),
+            common::bits(b),
+            "step {i}: spread and serial differ"
+        );
         let w = want[0].floats().unwrap();
         let (cos, diff) = (cosine_f32(a, w), max_abs_diff(a, w));
         assert!(

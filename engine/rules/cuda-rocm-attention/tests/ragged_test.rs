@@ -8,9 +8,9 @@ mod common;
 use common::{RaggedCase as Case, f32_port, u32_port};
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
-use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Picks, Rows, Segments, Seqs};
+use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Segments, Seqs};
 use tessera_graph::Mask::{self, Back, Causal};
-use tessera_graph::{Act, DType, Dim, EntryKind, Graph, Role, TensorType};
+use tessera_graph::{Act, Dim, EntryKind, Graph, Role};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load, NVFP4_FORM};
 use tessera_lower::{Compute, Device, Pins, Plan, Settings, Step, lower};
@@ -59,7 +59,7 @@ impl G {
             G::Kept(s, m, c, r, d, sunk) => common::kept_graph_seqs(s, m, c, r, d, sunk),
             G::Twice(s, c, r, d) => common::doubled_kept_graph(s, c, r, d),
             G::Gate(c, h, kh, w, sliced) => gated_graph(c, h, kh, w, sliced),
-            G::Pick(s, c, h, kh, d, p) => picked_graph(s, c, h, kh, d, p),
+            G::Pick(s, c, h, kh, d, p) => common::picked_graph(s, c, h, kh, d, p),
         }
     }
 
@@ -107,35 +107,6 @@ fn gated_graph(ctx: u64, heads: u64, kv_heads: u64, width: u64, sliced_sig: bool
     let by = [&ins[3], &ins[4]];
     let out = m.attend_rows(Causal, scale, [&ins[0], &ins[1], &ins[2]], by, None);
     m.finish([(Role::Logits, &out.mul(&gate))])
-}
-
-fn picked_graph(seqs: u64, ctx: u64, heads: u64, kv_heads: u64, dim: u64, picks: u64) -> Graph {
-    let m = Model::new(vec![
-        Dim::fixed(Seqs, seqs),
-        Dim::bounded(Context, ctx),
-        Dim::bounded(Rows, 64),
-        Dim::fixed(Heads, heads),
-        Dim::fixed(KvHeads, kv_heads),
-        Dim::fixed(HeadDim, dim),
-        Dim::fixed(Picks, picks),
-    ]);
-    let kept = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
-    let (kk, vk) = (m.kept(kept.clone()), m.kept(kept));
-    let kv = f32_port(&[Rows, KvHeads, HeadDim]);
-    let ports = [
-        f32_port(&[Rows, Heads, HeadDim]),
-        kv.clone(),
-        kv,
-        u32_port(Role::Slots, &[Rows]),
-        u32_port(Role::Positions, &[Rows]),
-        u32_port(Role::Picks, &[Rows, Picks]),
-    ];
-    let ins = m.entry_many(EntryKind::Step, &ports);
-    let by = [&ins[3], &ins[4]];
-    let (ka, va) = (ins[1].append(&kk, by), ins[2].append(&vk, by));
-    let scale = (dim as f32).sqrt().recip();
-    let out = m.attend_rows(Causal, scale, [&ins[0], &ka, &va], by, Some(&ins[5]));
-    m.finish([(Role::Logits, &out)])
 }
 
 /// Device changes: compute, KV form, weight form, paged pool, knobs.

@@ -11,7 +11,7 @@ use tessera_graph::DimName::{Hidden, Rows, Seqs};
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{COMMIT, Device, PEEK, Pins, Platform, Source, lower};
+use tessera_lower::{COMMIT, Device, PEEK, Pins, Plan, Platform, Source, Step, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, max_abs_diff};
@@ -95,11 +95,15 @@ fn make_inputs(at: &[(u32, u32)], c: &Case, rng: &mut Noise) -> Vec<Tensor> {
     }
 }
 
-fn cuda_entry(src: Source) -> &'static str {
-    match src {
+fn cuda_entry(s: &Step) -> &'static str {
+    match s.kernel.source() {
         Source::Fixed { entry, .. } => entry,
         Source::Made(_) => panic!("expected fixed cuda entry"),
     }
+}
+
+fn entry_at(p: &Plan, i: usize) -> &'static str {
+    cuda_entry(&p.steps[i])
 }
 
 fn conv_step(p: &tessera_lower::Plan) -> &tessera_lower::Step {
@@ -130,55 +134,41 @@ fn row1_lowering_and_guards() {
         let g = build_graph_io(case, None, false);
         let plan = lower(&g, 0, &[(Seqs, 6), (Rows, 1)], &dev).unwrap();
         assert_eq!(plan.steps.len(), 1);
-        assert_eq!(cuda_entry(plan.steps[0].kernel.source()), *want);
+        assert_eq!(entry_at(&plan, 0), *want);
         assert_eq!(common::grid(&plan.steps[0]).0, *across);
         let pk = lower(&g, 0, &[(Seqs, 6), (Rows, 1), (PEEK, 1)], &dev).unwrap();
         assert_eq!((pk.commit().len(), pk.promotes), (1, 0));
         assert!(pk.steps[0].kernel.no_spare());
-        assert_eq!(
-            cuda_entry(pk.steps[0].kernel.source()),
-            format!("{want}_peek")
-        );
+        assert_eq!(entry_at(&pk, 0), format!("{want}_peek"));
         assert!(
             pk.steps[0].kernel.load(0).unwrap().written
                 < plan.steps[0].kernel.load(0).unwrap().written
         );
         let cs = &pk.steps[pk.commit().start];
-        assert_eq!(cuda_entry(cs.kernel.source()), "cf_row1_commit");
+        assert_eq!(cuda_entry(cs), "cf_row1_commit");
         assert_eq!(common::grid(cs).0, *across);
     }
 
     // Multi-row batches run one CTA row per slot.
-    let e0 = |p: &tessera_lower::Plan| cuda_entry(p.steps[0].kernel.source());
     let g_r = build_graph_io(&Case(2048, 4, 1, 128, sc, true), None, false);
     let p2 = lower(&g_r, 0, &[(Seqs, 6), (Rows, 2)], &dev).unwrap();
     assert_eq!(
-        (p2.steps.len(), e0(&p2), common::grid(&p2.steps[0])),
+        (p2.steps.len(), entry_at(&p2, 0), common::grid(&p2.steps[0])),
         (1, "cf_rows_rms_bf16", (16, 6, 32))
     );
     let pk2 = lower(&g_r, 0, &[(Seqs, 6), (Rows, 3), (PEEK, 1)], &dev).unwrap();
     assert_eq!(pk2.promotes, 0);
-    assert_eq!(
-        cuda_entry(pk2.steps[0].kernel.source()),
-        "cf_rows_rms_bf16_peek"
-    );
-    assert_eq!(
-        cuda_entry(pk2.steps[pk2.commit().start].kernel.source()),
-        "cf_rows_commit"
-    );
+    assert_eq!(entry_at(&pk2, 0), "cf_rows_rms_bf16_peek");
+    assert_eq!(entry_at(&pk2, pk2.commit().start), "cf_rows_commit");
 
     // Dilated multi-row and mixed F32/BF16 keep conv_rows_cuda.
     let g_dil = build_graph_io(&Case(2048, 4, 3, 0, None, true), None, false);
-    assert_eq!(
-        e0(&lower(&g_dil, 0, &[(Seqs, 6), (Rows, 2)], &dev).unwrap()),
-        "cc_rows32_bf16_s_io"
-    );
     let bf16_act = dev.clone().pinned(io_pins(true, true, false));
     let g_v = build_graph_io(&Case(2048, 4, 1, 0, None, true), None, false);
-    assert_eq!(
-        e0(&lower(&g_v, 0, &[(Seqs, 6), (Rows, 1)], &bf16_act).unwrap()),
-        "cc_rows32_bf16_s_io"
-    );
+    for (g, rows, d) in [(&g_dil, 2, &dev), (&g_v, 1, &bf16_act)] {
+        let p = lower(g, 0, &[(Seqs, 6), (Rows, rows)], d).unwrap();
+        assert_eq!(entry_at(&p, 0), "cc_rows32_bf16_s_io");
+    }
 
     // Uniform BF16 activations lower to _io fused and commit entries.
     let d_bf = dev.clone().pinned(io_pins(true, true, true));
@@ -198,12 +188,12 @@ fn row1_lowering_and_guards() {
     ] {
         let (g, d) = gs[gi];
         let p = lower(g, 0, &[(Seqs, 6), (Rows, rows)], d).unwrap();
-        assert_eq!(cuda_entry(conv_step(&p).kernel.source()), want);
+        assert_eq!(cuda_entry(conv_step(&p)), want);
         let pk = lower(g, 0, &[(Seqs, 6), (Rows, rows), (PEEK, 1)], d).unwrap();
         assert_eq!(pk.promotes, 0);
         let peek_want = format!("{}_peek_io", want.strip_suffix("_io").unwrap());
-        assert_eq!(cuda_entry(conv_step(&pk).kernel.source()), peek_want);
-        assert_eq!(cuda_entry(pk.steps[pk.commit().start].kernel.source()), cmt);
+        assert_eq!(cuda_entry(conv_step(&pk)), peek_want);
+        assert_eq!(entry_at(&pk, pk.commit().start), cmt);
     }
     let p_f32 = lower(&g_r, 0, &[(Seqs, 6), (Rows, 1)], &dev).unwrap();
     let p_bf = lower(&g_r_bf, 0, &[(Seqs, 6), (Rows, 1)], &d_bf).unwrap();
@@ -271,16 +261,12 @@ fn fused_live_parity() {
             if let Some(w) = &static_w {
                 runner.load(0, w.view()).unwrap();
             }
-            let (mut store, tol) = (
-                Store::default(),
-                if io_bf16 {
-                    3e-2
-                } else if c.5 {
-                    1e-3
-                } else {
-                    1e-4
-                },
-            );
+            let mut store = Store::default();
+            let tol = match (io_bf16, c.5) {
+                (true, _) => 3e-2,
+                (false, true) => 1e-3,
+                (false, false) => 1e-4,
+            };
             for (si, &batch) in steps.iter().enumerate() {
                 if batch.len() > 1 && (c.1 != 4 || c.2 != 1) {
                     continue;
@@ -345,13 +331,9 @@ fn fused_peek_commit() {
                 acc = make_inputs(&at, &c, &mut rng);
                 common::peek_commit(runner.as_mut(), &acc, commit);
             }
-            let (n, wd) = (keep as usize, c.0 as usize);
-            let kept = vec![
-                Tensor::f32(vec![n, wd], acc[0].floats().unwrap()[..n * wd].to_vec()),
-                acc[1].clone(),
-                Tensor::u32(vec![n], at[..n].iter().map(|&(s, _)| s).collect()),
-                Tensor::u32(vec![n], at[..n].iter().map(|&(_, p)| p).collect()),
-            ];
+            // Head rows of each input, except the full conv weight.
+            let mut kept = common::head_rows(&acc, keep as usize);
+            kept[1] = acc[1].clone();
             let _ = run_kept(&g, &[], &mut store, 0, &kept).unwrap();
             runner.replan(&sp).unwrap();
             let nxt = make_inputs(&[(0, 3 + keep)], &c, &mut rng);
@@ -419,7 +401,7 @@ fn tri_selection() {
             .on(plat.clone())
             .pinned(io_pins(w_bf, io_bf, false));
         let plan = lower(&g, 0, &[(Seqs, 2), (Rows, rows)], &dev).unwrap();
-        assert_eq!(cuda_entry(conv_step(&plan).kernel.source()), want);
+        assert_eq!(cuda_entry(conv_step(&plan)), want);
     }
     // Kimi PEEK verify lowers via tri peek + commit.
     let g_k = common::build_tri_io(2048, 2048, 4096, 128, true, true, false);
@@ -509,13 +491,7 @@ fn run_tri_batches(
 ) {
     let [w_bf, io_bf, bias, peek] = flags;
     let dev = Device::guess(s).pinned(io_pins(w_bf, io_bf, false));
-    let plan_for = |rows: usize| {
-        let mut sz = vec![(Seqs, 2), (Rows, rows as u64)];
-        if peek {
-            sz.push((PEEK, 1));
-        }
-        lower(g, 0, &sz, &dev).unwrap()
-    };
+    let plan_for = |rows| common::tri_plan(g, 2, rows, peek, &dev);
     let mut runner = open(plan_for(4), s).unwrap();
     let mut ref_w = Vec::new();
     for (i, w) in ws.into_iter().enumerate() {

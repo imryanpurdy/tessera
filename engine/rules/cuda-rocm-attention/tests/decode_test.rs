@@ -12,7 +12,7 @@ use tessera_graph::DimName::{Context, Rows};
 use tessera_graph::Mask;
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::FP8_FORM;
-use tessera_lower::{Compute, Device, Pins, Settings, Source, Step, lower};
+use tessera_lower::{Compute, Device, Pins, Plan, Settings, lower};
 use tessera_run::open;
 
 #[test]
@@ -55,14 +55,14 @@ fn cuda_bf16_live() -> Option<(Settings, Platform)> {
     gpu_live(Backend::Cuda).filter(|(_, p)| p.fp16_tile().is_some())
 }
 
-fn fixed_entries(steps: &[Step]) -> Vec<&str> {
-    steps
-        .iter()
-        .filter_map(|s| match s.kernel.source() {
-            Source::Fixed { entry, .. } => Some(entry),
-            _ => None,
-        })
-        .collect()
+/// FP8-KV device on the live GPU with `c` compute.
+fn fp8_dev(settings: &Settings, platform: Platform, c: Compute) -> Device {
+    let dev = Device::guess(settings).on(platform).with_compute(c);
+    dev.pinned(Pins::default().kept(FP8_FORM))
+}
+
+fn has_entry(plan: &Plan, e: &str) -> bool {
+    plan.steps.iter().any(|s| &*s.kernel.entry() == e)
 }
 
 /// Zero Q, K and V: 24 heads, 8 KV heads.
@@ -71,14 +71,8 @@ fn zeros(rows: usize) -> [Vec<f32>; 3] {
     [vec![0.0f32; rows * 24 * 128], kv.clone(), kv]
 }
 
-fn kv_inputs(
-    rows: usize,
-    q: Vec<f32>,
-    k: Vec<f32>,
-    v: Vec<f32>,
-    slots: Vec<u32>,
-    pos: Vec<u32>,
-) -> [Tensor; 5] {
+fn kv_inputs([q, k, v]: [Vec<f32>; 3], slots: Vec<u32>, pos: Vec<u32>) -> [Tensor; 5] {
+    let rows = slots.len();
     [
         Tensor::f32(vec![rows, 24, 128], q),
         Tensor::f32(vec![rows, 8, 128], k),
@@ -94,10 +88,7 @@ fn cuda_decode_cancel_exact() {
     let Some((settings, platform)) = gpu_live(Backend::Cuda) else {
         return;
     };
-    let dev = Device::guess(&settings)
-        .on(platform)
-        .with_compute(Compute::Exact)
-        .pinned(Pins::default().kept(FP8_FORM));
+    let dev = fp8_dev(&settings, platform, Compute::Exact);
     let plan = lower(&g, 0, &[(Context, 64), (Rows, 2)], &dev).unwrap();
     let mut runner = open(plan, &settings).unwrap();
     let mut store = Store::default();
@@ -117,7 +108,7 @@ fn cuda_decode_cancel_exact() {
         }
     }
     v[..kv_heads * dim].fill(1.0);
-    let inputs = kv_inputs(rows, q, k, v, vec![0, 0], vec![0, 1]);
+    let inputs = kv_inputs([q, k, v], vec![0, 0], vec![0, 1]);
     let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
     let got = run_step(runner.as_mut(), &inputs);
     let (g1, w1) = (
@@ -136,12 +127,9 @@ fn cuda_decode_bf16_range() {
     let Some((settings, platform)) = cuda_bf16_live() else {
         return;
     };
-    let dev = Device::guess(&settings)
-        .on(platform)
-        .with_compute(Compute::Bf16)
-        .pinned(Pins::default().kept(FP8_FORM));
+    let dev = fp8_dev(&settings, platform, Compute::Bf16);
     let plan = lower(&g, 0, &[(Context, 64), (Rows, 8)], &dev).unwrap();
-    assert!(fixed_entries(&plan.steps).contains(&"cuda_dec_verify_tc_128_fp8"));
+    assert!(has_entry(&plan, "cuda_dec_verify_tc_128_fp8"));
     let mut runner = open(plan, &settings).unwrap();
 
     let (rows, heads, kv_heads, dim) = (8usize, 24usize, 8usize, 128usize);
@@ -155,7 +143,7 @@ fn cuda_decode_bf16_range() {
         k[i * dim] = 1.0;
     }
     v[kv_heads * dim..2 * kv_heads * dim].fill(1.0);
-    let inputs = kv_inputs(rows, q, k, v, slots.clone(), pos.clone());
+    let inputs = kv_inputs([q, k, v], slots.clone(), pos.clone());
     let g1 = run_step(runner.as_mut(), &inputs).floats().unwrap()[heads * dim];
     assert!(
         g1.is_finite() && (g1 - 0.5).abs() < 1e-3,
@@ -172,7 +160,7 @@ fn cuda_decode_bf16_range() {
         km[h * dim + 1] = 16.0;
     }
     vm[..kv_heads * dim].fill(1.0);
-    let mix = kv_inputs(rows, qm, km, vm, slots, pos);
+    let mix = kv_inputs([qm, km, vm], slots, pos);
     let m1 = run_step(runner.as_mut(), &mix).floats().unwrap()[heads * dim];
     assert!(
         m1.is_finite() && (m1 - 0.804_43).abs() < 1e-3,
@@ -187,15 +175,10 @@ fn cuda_decode_bf16_tail() {
     };
     let (ctx, rows, heads, kv_heads, dim) = (32_768usize, 8usize, 24usize, 8usize, 128usize);
     let g = common::kept_graph_seqs(2, Mask::Causal, ctx as u64, rows as u64, 128, false);
-    let mut dev = Device::guess(&settings)
-        .on(platform)
-        .with_compute(Compute::Bf16)
-        .pinned(Pins::default().kept(FP8_FORM));
+    let mut dev = fp8_dev(&settings, platform, Compute::Bf16);
     dev.knobs.parse("cuda_decode_sunk:splits=1").unwrap();
     let plan = lower(&g, 0, &[(Context, ctx as u64), (Rows, rows as u64)], &dev).unwrap();
-    let entries = fixed_entries(&plan.steps);
-    assert!(entries.contains(&"cuda_dec_verify_tc_128_fp8"));
-    assert!(!entries.contains(&"rocm_dec_merge"));
+    assert!(has_entry(&plan, "cuda_dec_verify_tc_128_fp8") && !has_entry(&plan, "rocm_dec_merge"));
     let (k_slot, v_slot) = (plan.kept[0].1, plan.kept[1].1);
     let mut runner = open(plan, &settings).unwrap();
 
@@ -222,7 +205,7 @@ fn cuda_decode_bf16_tail() {
     }
     v.fill(448.0);
     let pos: Vec<u32> = ((ctx - rows)..ctx).map(|p| p as u32).collect();
-    let inputs = kv_inputs(rows, q, k, v, vec![0u32; rows], pos);
+    let inputs = kv_inputs([q, k, v], vec![0u32; rows], pos);
     let got = run_step(runner.as_mut(), &inputs);
     let g_last = got.floats().unwrap()[(rows - 1) * heads * dim];
     assert!(
