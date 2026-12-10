@@ -6,7 +6,7 @@ use tessera_cuda_attention as _;
 mod common;
 
 use common::{
-    HOST_BIT, SKIP, assert_close, assert_out, cuda_runs, find_entry, pack_feeds,
+    HOST_BIT, SKIP, assert_close, assert_out, find_entry, pack_feeds,
     ragged_gqa256_graph as ragged_graph,
 };
 use tessera_graph::DimName::{self, Context, Rows, Seqs};
@@ -14,6 +14,7 @@ use tessera_graph::{DType, Graph, Op};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load, NVFP4_FORM};
 use tessera_lower::{Compute, Device, Pins, Settings, kept, lower};
+use tessera_rule_cases::testing::cuda::{cuda_runs, find_step};
 use tessera_rule_cases::testing::reverse_pages;
 use tessera_run::{Backed, HostPool, open};
 use tessera_testkit::{Noise, fill, x_pair_of};
@@ -192,7 +193,7 @@ fn gqa256_fp8_picks_holes() {
             for settings in cuda_runs() {
                 let dev = fp8_dev(&settings, Pins::all(BF16_FORM).kept(kv_form), Some(splits));
                 let plan = lower(&g, 0, &sizes, &dev).unwrap();
-                common::step_named(&plan, "fast_gqa256_attend");
+                find_step(&plan, "fast_gqa256_attend");
                 let got = open(plan, &settings).unwrap().run(&views).unwrap();
                 let label = format!("{} picks={picks} splits={splits}", kv_form.name());
                 assert_out(&label, &got, &want, tol);
@@ -251,7 +252,7 @@ fn gqa256_fp8_sinks_splitk() {
                 let dev = fp8_dev(&settings, Pins::all(F32_FORM).kept(kv_form), Some(splits));
                 let plan = lower(&g, 0, &sizes, &dev).unwrap();
                 if splits > 1 {
-                    common::step_named(&plan, "fast_gqa256_reduce");
+                    find_step(&plan, "fast_gqa256_reduce");
                 }
                 let mut runner = open(plan, &settings).unwrap();
                 runner.load(0, w_sink.view()).unwrap();

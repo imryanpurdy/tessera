@@ -2,12 +2,12 @@
 
 #![allow(dead_code)]
 
-use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Picks, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::Load;
-use tessera_lower::{Compute, Device, Limits, Pins, Plan, Settings, Source, lower};
+use tessera_lower::{Compute, Pins, Plan, Settings, Source, lower};
+use tessera_rule_cases::testing::cuda::{cuda_dev, find_step};
 use tessera_rule_cases::testing::reverse_pages;
 use tessera_run::{Run, open};
 use tessera_testkit::graphs::QsaIndex;
@@ -242,31 +242,6 @@ pub fn empty_sink_case() -> EmptySinkCase {
     }
 }
 
-pub fn cuda_dev(arch: &str, compute: Compute) -> Device {
-    let mut lim = Limits::assumed();
-    lim.group_bytes = 96 * 1024;
-    Device::default()
-        .on(Platform::new(Asked {
-            backend: "cuda",
-            arch: arch.into(),
-            name: arch.into(),
-            driver: String::new(),
-            limits: lim,
-            units: 48,
-            bandwidth: 273e9,
-            integrated: true,
-            memory: 128 << 30,
-        }))
-        .with_compute(compute)
-}
-
-/// The CUDA run settings of this machine.
-pub fn cuda_runs() -> Vec<Settings> {
-    let mut out = tessera_run_device::testing::runs();
-    out.retain(|s| s.gpu() == Some(tessera_device::Backend::Cuda));
-    out
-}
-
 /// A QSA graph with `[compress, budget, rotary]` and theta `1e4`.
 pub fn qsa(seqs: u64, ctx: u64, rows: Option<u64>, [c, b, r]: [u32; 3]) -> QsaIndex {
     QsaIndex {
@@ -296,13 +271,9 @@ pub fn opened(plan: Plan, settings: &Settings, w: &[Tensor]) -> Box<dyn Run> {
     runner
 }
 
-pub fn step_named<'a>(p: &'a Plan, name: &str) -> &'a tessera_lower::Step {
-    p.steps.iter().find(|s| s.kernel.name() == name).unwrap()
-}
-
 /// The fixed entry and load key of step `kernel`.
 pub fn find_entry(plan: &Plan, kernel: &str) -> (&'static str, Option<u64>) {
-    let step = step_named(plan, kernel);
+    let step = find_step(plan, kernel);
     let Source::Fixed { entry, .. } = step.kernel.source() else {
         panic!("expected fixed source for {kernel}");
     };

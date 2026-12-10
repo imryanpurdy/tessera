@@ -1,11 +1,11 @@
 //! CUDA test platforms, runners and plan step helpers.
 
 use tessera_gpukit::backend::{Backend, picked};
-use tessera_gpukit::platform::Platform;
+use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DType, Dim, Graph, NodeId, Op, PathSeg, TensorType};
 use tessera_interp::{Tensor, run};
-use tessera_lower::{Device, Limits, Plan, Settings, Source, Step, lower};
+use tessera_lower::{Compute, Device, Limits, Plan, Settings, Source, Step, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{linear, push_node, with_bf16_x};
@@ -72,6 +72,31 @@ pub fn cuda_runner() -> Option<(Settings, Platform)> {
     let plan = lower(&g, 0, &[(Rows, 1)], &Device::guess(&set)).unwrap();
     let platform = open(plan, &set).unwrap().platform();
     Some((set, platform))
+}
+
+pub fn cuda_dev(arch: &str, compute: Compute) -> Device {
+    let mut lim = Limits::assumed();
+    lim.group_bytes = 96 * 1024;
+    Device::default()
+        .on(Platform::new(Asked {
+            backend: "cuda",
+            arch: arch.into(),
+            name: arch.into(),
+            driver: String::new(),
+            limits: lim,
+            units: 48,
+            bandwidth: 273e9,
+            integrated: true,
+            memory: 128 << 30,
+        }))
+        .with_compute(compute)
+}
+
+/// The CUDA run settings of this machine.
+pub fn cuda_runs() -> Vec<Settings> {
+    let mut out = runs();
+    out.retain(|s| s.gpu() == Some(Backend::Cuda));
+    out
 }
 
 pub fn find_step<'a>(plan: &'a Plan, name: &str) -> &'a Step {

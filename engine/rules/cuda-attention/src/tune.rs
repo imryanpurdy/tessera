@@ -1,13 +1,5 @@
 use super::{AttendKind, MLA_LATENT, Tree};
-use tessera_graph::DimName;
-use tessera_lower::module::Target;
-
-pub(super) fn plan_target<'a>(tree: &'a Tree<'_>, fallback: usize) -> Target<'a> {
-    Target {
-        rows: tree.size(DimName::Rows).unwrap_or(fallback as u64),
-        chip: &tree.chip,
-    }
-}
+use tessera_lower::plan_target;
 
 tessera_registry::knob_table! {
     kernel "fast_mla_attend" as MlaTune;

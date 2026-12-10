@@ -5,12 +5,13 @@ use tessera_cuda_attention as _;
 
 mod common;
 
-use common::{cuda_runs, opened, qsa};
+use common::{opened, qsa};
 use tessera_graph::DimName::{self, Context, Rows, Seqs};
 use tessera_graph::{Graph, QsaMrope};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
 use tessera_lower::{Device, Pins, Plan, Settings, kept, lower};
+use tessera_rule_cases::testing::cuda::{cuda_runs, find_step};
 use tessera_testkit::graphs::{QsaIndex, qsa_index};
 use tessera_testkit::{Noise, fill};
 
@@ -372,7 +373,7 @@ fn qwen4_mrope_whole() {
     let feeds: Vec<Tensor> = g.entries[0].inputs.iter().map(fill_in).collect();
     for settings in cuda_runs() {
         let (plan, got, want) = fast_and_parent(&settings, &g, &sizes, &w, &feeds);
-        let source = common::step_named(&plan, "fast_qsa_keys").kernel.source();
+        let source = find_step(&plan, "fast_qsa_keys").kernel.source();
         assert_eq!(source.entry(), "tessera_qsa_keys");
         assert_eq!(got, want, "fast_qsa against the portable CUDA plan");
     }

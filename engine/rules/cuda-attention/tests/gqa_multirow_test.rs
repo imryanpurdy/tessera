@@ -3,8 +3,6 @@
 use tessera_attention as _;
 use tessera_cuda_attention as _;
 
-mod common;
-
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
@@ -12,6 +10,7 @@ use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored};
 use tessera_lower::{Compute, Device, Pins, Settings, lower};
+use tessera_rule_cases::testing::cuda::{cuda_runs, find_step, step_entry};
 use tessera_run::{Run, open};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::Model;
@@ -59,7 +58,7 @@ fn cuda_live() -> Option<(Settings, Platform)> {
     if picked() != Some(Backend::Cuda) {
         return None;
     }
-    let settings = common::cuda_runs().into_iter().next()?;
+    let settings = cuda_runs().into_iter().next()?;
     let probe = lower(
         &gqa_graph(1, 64, 8, 16, 4, Mask::Causal),
         0,
@@ -87,7 +86,7 @@ fn opened(
     let spec = format!("fast_gqa_attend:splits={splits}");
     dev.knobs.parse(&spec).unwrap();
     let plan = lower(g, 0, sizes, &dev).unwrap();
-    let entry = common::find_entry(&plan, "fast_gqa_attend").0;
+    let entry = step_entry(find_step(&plan, "fast_gqa_attend"));
     assert_eq!(entry, want_entry, "splits={splits}");
     open(plan, settings).unwrap()
 }

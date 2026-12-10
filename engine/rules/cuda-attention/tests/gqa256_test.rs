@@ -11,6 +11,7 @@ use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
 use tessera_lower::{Compute, Device, Pins, lower};
+use tessera_rule_cases::testing::cuda::{cuda_runs, find_step};
 use tessera_run::open;
 
 /// The q dtype of the case format is f32 only.
@@ -65,19 +66,19 @@ fn gqa256_crafted_parity() {
     let step_sz = [(Seqs, 1), (Context, 64), (Rows, 1)];
     let whole_sz = [(Seqs, 1), (Context, ctx as u64)];
 
-    for settings in common::cuda_runs() {
+    for settings in cuda_runs() {
         let dev = |pins: Pins, compute| Device::guess(&settings).pinned(pins).with_compute(compute);
 
         let dev_h = dev(Pins::all(F32_FORM), Compute::Bf16);
         let plan_h = lower(&g_whole, 0, &whole_sz, &dev_h).unwrap();
-        common::step_named(&plan_h, "fast_gqa256_attend");
+        find_step(&plan_h, "fast_gqa256_attend");
         let got_h = open(plan_h, &settings).unwrap().run(&hole_views).unwrap();
         assert_out("holes", &got_h, &hole_want, 1.0e-2);
 
         let mut dev_s = dev(Pins::all(F32_FORM), Compute::Bf16);
         dev_s.knobs.parse("fast_gqa256_attend:splits=2").unwrap();
         let plan_s = lower(&sink.graph, 0, &step_sz, &dev_s).unwrap();
-        common::step_named(&plan_s, "fast_gqa256_reduce");
+        find_step(&plan_s, "fast_gqa256_reduce");
         let mut runner = open(plan_s, &settings).unwrap();
         runner.load(0, sink.weight.view()).unwrap();
         for (i, (v, w)) in [(&v0, &sink.w0), (&v1, &sink.w1)].into_iter().enumerate() {
@@ -87,7 +88,7 @@ fn gqa256_crafted_parity() {
 
         let pins_f = Pins::all(F32_FORM).kept(FP8_FORM);
         let plan_f = lower(&g_fp8, 0, &step_sz, &dev(pins_f, Compute::Bf16)).unwrap();
-        common::step_named(&plan_f, "fast_gqa256_attend");
+        find_step(&plan_f, "fast_gqa256_attend");
         let got_f = open(plan_f, &settings).unwrap().run(&fp8_views).unwrap();
         assert_out("fp8 Q=131072", &got_f, &fp8_exp, 1.0e-2);
     }

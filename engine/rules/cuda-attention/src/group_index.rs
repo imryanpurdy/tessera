@@ -392,7 +392,7 @@ fn check_group_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         && site.heads.is_multiple_of(16)
         && site.dim == 128
         && (128usize / ratio).is_multiple_of(8);
-    let tune = Tune::at(&tree.knobs, super::tune::plan_target(tree, rows));
+    let tune = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows));
     let auto_batch = {
         let b = (SCRATCH_FLOATS / max_groups).clamp(1, rows);
         if b >= 8 { (b / 8) * 8 } else { b }

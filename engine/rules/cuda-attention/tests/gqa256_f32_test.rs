@@ -14,6 +14,7 @@ use tessera_lower::{
     form::{BF16_FORM, F32_FORM, Load},
     kept, lower,
 };
+use tessera_rule_cases::testing::cuda::{cuda_runs, find_step};
 use tessera_run::{Backed, HostPool, open};
 
 use common::{
@@ -71,7 +72,7 @@ fn run_f32(
     ins: &[Tensor],
 ) -> Vec<Tensor> {
     let plan = lower(g, 0, sizes, dev).unwrap();
-    common::step_named(&plan, "fast_gqa256_f32_attend");
+    find_step(&plan, "fast_gqa256_f32_attend");
     let views: Vec<_> = ins.iter().map(Tensor::view).collect();
     open(plan, settings).unwrap().run(&views).unwrap()
 }
@@ -209,7 +210,7 @@ fn check_holes_and_windows(settings: &tessera_lower::Settings) {
         let g = forward_gqa256_graph(mask, 1, None, 4, 24, 2, 32);
         let sizes = [(Seqs, 1), (Context, 4)];
         let plan = lower(&g, 0, &sizes, &dev).unwrap();
-        let step = common::step_named(&plan, "fast_gqa256_f32_attend");
+        let step = find_step(&plan, "fast_gqa256_f32_attend");
         let args = &step.launches()[0].args;
         assert_eq!(args[17].u32(), Some(u32::MAX));
         assert_eq!(args[18].u32(), Some(want_after));
@@ -221,7 +222,7 @@ fn check_empty_sink(settings: &tessera_lower::Settings) {
     let sink = common::empty_sink_case();
     let dev = exact_dev_min1(settings);
     let plan = lower(&sink.graph, 0, &[(Seqs, 1), (Context, 64), (Rows, 1)], &dev).unwrap();
-    common::step_named(&plan, "fast_gqa256_f32_attend");
+    find_step(&plan, "fast_gqa256_f32_attend");
     let mut runner = open(plan, settings).unwrap();
     runner.load(0, sink.weight.view()).unwrap();
     for (label, feeds, want) in [("call0", &sink.f0, &sink.w0), ("empty", &sink.f1, &sink.w1)] {
@@ -364,7 +365,7 @@ fn check_split_pool(settings: &tessera_lower::Settings) {
     let dense_tbl = plan_pre.index_table.expect("dense index page table");
     assert_ne!(sparse_tbl, dense_tbl);
     for plan in [&plan_pre, &plan_dec] {
-        let step = common::step_named(plan, "fast_gqa256_f32_attend");
+        let step = find_step(plan, "fast_gqa256_f32_attend");
         assert_eq!(
             step.launches()[0].args[20],
             Arg::at(plan.table.unwrap(), 0),
@@ -444,7 +445,7 @@ fn check_bucketed_rows(settings: &tessera_lower::Settings) {
         .unwrap();
     let bucket = bound[0].1 as usize;
     assert!(bucket >= 16);
-    let rows_arg = &common::step_named(plan, "fast_gqa256_f32_attend").launches()[0].args[9];
+    let rows_arg = &find_step(plan, "fast_gqa256_f32_attend").launches()[0].args[9];
     let dim = |e: &Extent| {
         matches!(
             e,
@@ -573,7 +574,7 @@ fn check_same_channel_cancel(settings: &tessera_lower::Settings) {
 
 #[test]
 fn gqa256_f32_edges() {
-    for settings in common::cuda_runs() {
+    for settings in cuda_runs() {
         check_exact_and_range(&settings);
         check_holes_and_windows(&settings);
         check_empty_sink(&settings);

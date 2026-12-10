@@ -11,6 +11,7 @@ use tessera_graph::{DType, Graph, TensorType};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, FP8_FORM};
 use tessera_lower::{Compute, Device, Pins, kept, lower};
+use tessera_rule_cases::testing::cuda::{cuda_dev, cuda_runs, find_step};
 use tessera_run::{open, overrides::entry};
 use tessera_testkit::graphs::qsa_index;
 use tessera_testkit::{Noise, fill};
@@ -29,7 +30,7 @@ const TC: &str = "tessera_qsa_batch_tc_v2";
 
 fn qsa_entry(g: &Graph, sz: &[(DimName, u64)], dev: &Device) -> String {
     let p = lower(g, 0, sz, dev).unwrap();
-    entry(&common::step_named(&p, "fast_qsa_batch").kernel.source()).to_string()
+    entry(&find_step(&p, "fast_qsa_batch").kernel.source()).to_string()
 }
 
 fn assert_tc_selection(g: &Graph, ctx: u64, rows_list: &[u64]) {
@@ -40,7 +41,7 @@ fn assert_tc_selection(g: &Graph, ctx: u64, rows_list: &[u64]) {
             "sm_61", "sm_70", "sm_75", "sm_80", "sm_89", "sm_90", "sm_120", "sm_121",
         ];
         for arch in a {
-            let ex = common::cuda_dev(arch, Compute::Exact).pinned(pins.clone());
+            let ex = cuda_dev(arch, Compute::Exact).pinned(pins.clone());
             let want = if arch == "sm_61" { V2 } else { TC };
             assert_eq!(qsa_entry(g, &sz, &ex), V2);
             assert_eq!(qsa_entry(g, &sz, &ex.with_compute(Compute::Bf16)), want);
@@ -58,11 +59,11 @@ fn qsa_tc_selection() {
     assert_tc_selection(&long, 524_288, &[1, 8, 64]);
     // Shared timing or required favor without fp16_tile behaves cleanly.
     let pins = Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM);
-    let bf = |a| common::cuda_dev(a, Compute::Bf16).pinned(pins.clone());
+    let bf = |a| cuda_dev(a, Compute::Bf16).pinned(pins.clone());
     let sz = [(Seqs, 2), (Context, 524_288), (Rows, 1)];
     let mut dev = bf("sm_121");
     let scalar = lower(&long, 0, &sz, &dev.clone().with_compute(Compute::Exact)).unwrap();
-    dev.fit([(common::step_named(&scalar, "fast_qsa_batch"), 1.5e-4)]);
+    dev.fit([(find_step(&scalar, "fast_qsa_batch"), 1.5e-4)]);
     assert_eq!(qsa_entry(&long, &sz, &dev), TC);
     let no_tile = bf("sm_61").favoring("fast_qsa").requiring_favored(true);
     assert_eq!(qsa_entry(&long, &sz, &no_tile), V2);
@@ -87,7 +88,7 @@ fn qsa_tc_parity() {
     };
     let chunks = [mk(0, &mut n), mk(16, &mut n), mk(32, &mut n)];
     let pins = Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM);
-    for cfg in common::cuda_runs() {
+    for cfg in cuda_runs() {
         if Device::guess(&cfg).platform.fp16_tile().is_none() {
             continue;
         }
@@ -121,7 +122,7 @@ fn qsa_tc_knob() {
     assert!(tessera_lower::knob_faults().is_empty());
     let bare = tessera_registry::module::bare_bounds(include_str!("../src/qsa.cu"), Backend::Cuda);
     assert_eq!(bare, 0);
-    let dev = common::cuda_dev("sm_121", Compute::Bf16);
+    let dev = cuda_dev("sm_121", Compute::Bf16);
     for bad in [
         "fast_qsa:keys_min_blocks=0",
         "fast_qsa:keys_min_blocks=13",
@@ -352,11 +353,10 @@ fn qsa_topk_compact_parity() {
         [(Seqs, 1), (Context, 2048), (Rows, 8)],
     );
     let cases = gen_topk_cases();
-    for cfg in common::cuda_runs() {
+    for cfg in cuda_runs() {
         let dev = Device::guess(&cfg);
         let plan = lower(&g, 0, &sz, &dev).unwrap();
-        let Source::Fixed { text, entry } =
-            common::step_named(&plan, "fast_qsa_batch").kernel.source()
+        let Source::Fixed { text, entry } = find_step(&plan, "fast_qsa_batch").kernel.source()
         else {
             panic!("expected fixed QSA source");
         };

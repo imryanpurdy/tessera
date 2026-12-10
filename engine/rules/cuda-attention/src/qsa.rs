@@ -1,7 +1,7 @@
 //! CUDA QSA block key, tiled score, and top-k rule.
 
 use super::stage::{KeptSpan, page_shift, parse_span};
-use super::{COMMON, io_match, plain_io};
+use super::{MLA_COMMON_CUH, io_match, plain_io};
 use tessera_device::{Backend, cuda_rule, needs, rocm_rule};
 use tessera_graph::{Op, Order, Qsa, QsaMrope};
 use tessera_lower::form::Load as Stored;
@@ -35,7 +35,7 @@ tessera_lower::knob_table! {
 }
 
 const QSA_LOCAL: &[(&str, &str)] = &[
-    ("mla_common.cuh", COMMON),
+    ("mla_common.cuh", MLA_COMMON_CUH),
     ("qsa_compat.cuh", include_str!("qsa_compat.cuh")),
 ];
 
@@ -684,7 +684,7 @@ fn check_qsa_mode(
         )));
     }
     let picks = budget.checked_add(compress)?.checked_sub(1)?;
-    let target = super::tune::plan_target(tree, span.rows);
+    let target = tessera_lower::plan_target(tree, span.rows);
     let (score_batch, keys_min_blocks, min_blocks) = if rocm {
         let rt = RocmTune::at(&tree.knobs, target);
         (

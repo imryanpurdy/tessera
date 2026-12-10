@@ -1,16 +1,14 @@
 //! Selection and live CUDA parity tests for `cuda_delta_dec_fast`.
 
-mod common;
-
 use tessera_attention as _;
 use tessera_cuda_attention as _;
 
-use common::cuda_dev;
 use tessera_graph::DimName::{self, HeadDim, Heads, Hidden, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{COMMIT, Compute, Device, PEEK, Pins, Plan, Shape, Source, lower};
+use tessera_rule_cases::testing::cuda::{cuda_dev, cuda_runs};
 use tessera_run::{Run, open};
 use tessera_testkit::graphs::ragged_delta;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff, x_pair_of};
@@ -194,7 +192,7 @@ fn delta_dec_parity() {
     let (dims, lim) = ([24usize, 8, 128, 128], (1e-4, 0.999999));
     let g_f32 = ragged_delta(30, [24, 8, 128, 128], 64);
 
-    for settings in common::cuda_runs() {
+    for settings in cuda_runs() {
         let dev = Device::guess(&settings).with_compute(Compute::Bf16);
         let run_new = |g: &Graph, r: u64, x: &[Tensor; 7]| {
             let mut rn = open(low(g, &[(Rows, r)], &dev), &settings).unwrap();

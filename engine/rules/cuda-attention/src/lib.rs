@@ -23,7 +23,7 @@ use tessera_lower::{
     Tree,
 };
 
-const COMMON: &str = include_str!("mla_common.cuh");
+const MLA_COMMON_CUH: &str = include_str!("mla_common.cuh");
 const KERNEL: &str = concat!(include_str!("mla.cu"), "\n", include_str!("indexer.cu"));
 const KERNEL64: &str = include_str!("mla64.cu");
 const MLA_WIDTH: usize = 576;
@@ -112,7 +112,7 @@ impl AttendKind {
     }
 }
 
-const LOCAL: &[(&str, &str)] = &[("mla_common.cuh", COMMON)];
+const LOCAL: &[(&str, &str)] = &[("mla_common.cuh", MLA_COMMON_CUH)];
 
 tessera_device::device_module!(mla_source = Cuda("mla.cu", KERNEL, LOCAL));
 tessera_device::device_module!(mla64_source = Cuda("mla64.cu", KERNEL64, LOCAL));
