@@ -444,7 +444,9 @@ pub fn row_bucket(n: usize) -> usize {
     } else if n <= tessera_engine_settings::FAST_MAX_ROWS {
         n.div_ceil(256) * 256
     } else {
-        n.next_power_of_two()
+        let p = n.next_power_of_two();
+        let mid = p - (p >> 2);
+        if n <= mid { mid } else { p }
     }
 }
 
