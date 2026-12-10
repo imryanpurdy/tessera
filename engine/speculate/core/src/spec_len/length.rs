@@ -286,12 +286,35 @@ impl StepTiming {
         0.5f64.powf(self.age(s) as f64 / STALE_HALF_LIFE)
     }
 
+    fn is_fresh(&self, r: usize) -> bool {
+        self.verify[r].value().is_some() && self.age(self.verify[r]) <= FRESH_WINDOW / 2
+    }
+
+    /// Drops stale buckets out of order with a fresh bucket.
+    fn evict_regime(&mut self) {
+        for r in 1..=MAX_K + 1 {
+            let Some(v) = self.verify[r].value() else {
+                continue;
+            };
+            if self.is_fresh(r) {
+                continue;
+            }
+            for b in 1..=MAX_K + 1 {
+                if !self.is_fresh(b) {
+                    continue;
+                }
+                let f = self.verify[b].ewma;
+                if (b > r && f < v) || (b < r && f > v) {
+                    self.verify[r] = TimedSample::default();
+                    break;
+                }
+            }
+        }
+    }
+
     fn evict_stale(&mut self) {
-        let fresh = (1..=MAX_K + 1)
-            .filter(|&r| {
-                self.verify[r].value().is_some() && self.age(self.verify[r]) <= FRESH_WINDOW / 2
-            })
-            .count();
+        self.evict_regime();
+        let fresh = (1..=MAX_K + 1).filter(|&r| self.is_fresh(r)).count();
         let (lim, keep1) = if fresh >= 2 {
             (FRESH_WINDOW, false)
         } else {

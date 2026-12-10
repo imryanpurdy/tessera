@@ -21,3 +21,18 @@ fn skip_state_steps() {
         assert_eq!(got, want, "row {i}");
     }
 }
+
+#[test]
+fn stale_regime() {
+    let mut spec = SpecLen::adaptive(7, CostModel::dflash());
+    for _ in 0..4 {
+        for r in 1..=8 {
+            spec.observe_verify(r, 2.0 * (90.0 + 10.0 * r as f64));
+        }
+    }
+    for _ in 0..60 {
+        spec.observe_verify(8, 170.0);
+    }
+    let (v4, v8) = (spec.verify_ms(4), spec.verify_ms(8));
+    assert!(v4 < v8, "v4={v4} v8={v8}");
+}
