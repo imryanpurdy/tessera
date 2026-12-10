@@ -107,7 +107,7 @@ TESSERA_FN void two_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64* sta
     u64 n_bytes = u64(n) * Local<LOCAL_BF16>::BYTES;
     bool src_al = (from_p & 15ull) == 0ull, dst_al = (to_p & 15ull) == 0ull;
     bool safe_dst = (to_p == from_p) || ranges_disjoint(to_p, n_bytes, from_p, n_bytes);
-    bool direct_dst = single_piece && dst_al && safe_dst;
+    bool direct_dst = dst_al && safe_dst && (src_al || to_p != from_p);
 #if defined(ARX_RING_RS)
     if (!scatter_round_ring<W, true, LOCAL_BF16>(c, flag, state, blocks, send0, send1, recv, src,
                                                  dst, seq0, seq1, chunk, chunk, me, nr, lanes,
