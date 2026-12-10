@@ -127,6 +127,40 @@ struct Env {
     vision_path: Option<PathBuf>,
     /// Model or recipe for the default prompt router.
     router_model: Option<String>,
+    /// Mentat daemon host or `host:port`.
+    mentat: Option<String>,
+    /// Mentat cluster group name.
+    mentat_group: Option<String>,
+    /// Optional rank-0 IP or DNS hostname.
+    mentat_head: Option<String>,
+    /// Optional cluster rank count.
+    mentat_ranks: Option<u32>,
+    /// Optional fabric shape: `mesh` or `ring`.
+    mentat_shape: Option<String>,
+    /// Optional rendezvous TCP peer port.
+    mentat_port: Option<u16>,
+    /// Optional mentat join timeout in seconds.
+    mentat_timeout: Option<u64>,
+}
+
+/// Mentat cluster settings from `TESSERA_MENTAT*` variables.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct MentatEnv {
+    /// Daemon host or `host:port`, from `TESSERA_MENTAT`.
+    pub(crate) addr: Option<String>,
+    /// Cluster group name, from `TESSERA_MENTAT_GROUP`.
+    pub(crate) group: Option<String>,
+    /// Rank-0 IP or DNS hostname, from `TESSERA_MENTAT_HEAD`.
+    pub(crate) head: Option<String>,
+    /// Cluster rank count, from `TESSERA_MENTAT_RANKS`.
+    pub(crate) ranks: Option<u32>,
+    /// Fabric shape (`mesh` or `ring`), from `TESSERA_MENTAT_SHAPE`.
+    pub(crate) shape: Option<String>,
+    /// Rendezvous TCP peer port, from `TESSERA_MENTAT_PORT`.
+    pub(crate) port: Option<u16>,
+    /// Join timeout in seconds, from `TESSERA_MENTAT_TIMEOUT`.
+    pub(crate) timeout: Option<u64>,
 }
 
 /// A variable a request may set for one command.
@@ -223,6 +257,9 @@ static CURRENT: RwLock<Option<Settings>> = RwLock::new(None);
 /// The router model override from `TESSERA_ROUTER_MODEL`.
 static ROUTER_MODEL: RwLock<Option<String>> = RwLock::new(None);
 
+/// Mentat cluster overrides from `TESSERA_MENTAT*`.
+static MENTAT: RwLock<Option<MentatEnv>> = RwLock::new(None);
+
 /// `TESSERA_` variables, with any knobs over them.
 pub fn read() -> Settings {
     if let Some(current) = CURRENT.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -239,6 +276,17 @@ pub fn router_model() -> Option<String> {
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
+}
+
+/// Mentat cluster overrides from `TESSERA_MENTAT*` variables.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn mentat() -> MentatEnv {
+    read();
+    MENTAT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_default()
 }
 
 /// Active `Reads` mode from loaded settings, or `Reads::Cached`.
@@ -326,6 +374,15 @@ fn parse(knobs: &[(String, String)]) -> Settings {
         .from_iter(set)
         .unwrap_or_else(|e| panic!("TESSERA_ environment: {e}"));
     *ROUTER_MODEL.write().unwrap_or_else(|e| e.into_inner()) = env.router_model;
+    *MENTAT.write().unwrap_or_else(|e| e.into_inner()) = Some(MentatEnv {
+        addr: env.mentat,
+        group: env.mentat_group,
+        head: env.mentat_head,
+        ranks: env.mentat_ranks,
+        shape: env.mentat_shape,
+        port: env.mentat_port,
+        timeout: env.mentat_timeout,
+    });
     if let Some(device) = env.device {
         tessera_engine::select(device);
     }
