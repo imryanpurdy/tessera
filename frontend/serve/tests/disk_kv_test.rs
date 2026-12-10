@@ -40,7 +40,6 @@ fn disk_kv_restores() {
     assert!(opts.flag("--kv-store", "ssd:/tmp/kv".into()).is_none());
     assert!(opts.flag("--kv-keep", "bogus".into()).is_none());
     assert!(opts.flag("--kv-cache-dir", "/tmp/kv".into()).is_none());
-
     let pid = std::process::id();
     let (d, d_tp) = (
         tessera_testkit::scratch(&format!("{pid}-dk")),
@@ -84,7 +83,6 @@ fn disk_kv_restores() {
     assert_eq!(collect_ids(&evs), want);
     let st = eng.kv_store_stats().unwrap();
     assert_eq!((st.hits, st.saves), (1, 0));
-
     // Host-RAM tier restores after VRAM eviction without touching disk.
     let mut ram_recipe = recipe.clone();
     ram_recipe.share_kept(128);
@@ -100,7 +98,6 @@ fn disk_kv_restores() {
     assert_eq!(ram_evs.first(), Some(&Event::Kept(64)));
     assert_eq!(collect_ids(&ram_evs), want);
     assert_eq!(ram_eng.kv_store_stats().unwrap().hits, 1);
-
     let run_tp = |tokens: Vec<u32>| -> Vec<Event> {
         let [[sums, others], [control, told]] = loopback_links();
         let (r1, fd) = (recipe.clone(), d_tp.clone());

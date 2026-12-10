@@ -214,7 +214,6 @@ fn deep_warm_fails_offline() {
         ]
     );
     assert_eq!(*warm.lock().unwrap(), (2, 2));
-
     // Shallow warm passes while deep warm fails offline checks.
     let _session = tessera_engine::check::start("sm_121").unwrap();
     let cuda = with_backend(DevicePick::Gpu(Backend::Cuda));
@@ -239,7 +238,6 @@ fn host_tier_ratio() {
     let want_kv = 8 * (cfg.latent + cfg.rope) as usize;
     let want_idx = (g.kept.len() - 8) * cfg.index.as_ref().unwrap().dim as usize;
     assert_eq!((kv_w, idx_w), (want_kv, want_idx));
-
     let _session = tessera_engine::check::start("sm_120").unwrap();
     let cuda = with_backend(DevicePick::Gpu(Backend::Cuda));
     let opts = Options {
@@ -254,7 +252,6 @@ fn host_tier_ratio() {
     assert_eq!(cap, 1_048_576);
     assert_eq!(kv_vram, (262_144 * (kv_w + idx_w) - cap * idx_w) / kv_w);
     assert!(kv_vram >= 131_072, "got kv_vram={kv_vram}");
-
     // Explicit large RAM scales past 2.5x within VRAM budget.
     let fp8 = tessera_engine::form::named("fp8").unwrap();
     let big = Options {
@@ -270,7 +267,6 @@ fn host_tier_ratio() {
     assert_eq!(cap_b, (262_144 * (kv_w + idx_w) - 16_384 * kv_w) / idx_w);
     assert_eq!(kv_b, 16_384);
     assert!(kv_b * kv_w + cap_b * idx_w <= 262_144 * (kv_w + idx_w));
-
     // Smaller explicit RAM caps index rows within the budget.
     let small_mb = (500_000 * kv_w).div_ceil(1 << 20);
     let small = Options {
@@ -282,7 +278,6 @@ fn host_tier_ratio() {
     super::generate::apply_host_tier(&small, &cuda, &g, &mut r_small, false);
     let (kv_s, cap_s) = r_small.index_rows.expect("small ram split");
     assert!(cap_s < cap_b && cap_s >= 262_144 && kv_s > kv_b);
-
     // Stateful (sliding-ring) graphs skip host-tier VRAM shrinking.
     let mut hcfg = tessera_models::hy4::Config::hy4_small_sparse();
     (hcfg.stack.max_seqs, hcfg.stack.max_context) = (4, 4096);

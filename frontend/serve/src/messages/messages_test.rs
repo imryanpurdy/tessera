@@ -59,13 +59,8 @@ fn messages_tools_and_stream() {
     let (converted, images) = convert(Some(System::Text("s".into())), turns).unwrap();
     assert!(images.is_empty());
     assert_eq!(converted.len(), 3);
-    assert_eq!(
-        (
-            converted[1].reasoning.as_deref(),
-            converted[2].role.as_str()
-        ),
-        (Some("p"), "tool")
-    );
+    let reasoning = converted[1].reasoning.as_deref();
+    assert_eq!((reasoning, converted[2].role.as_str()), (Some("p"), "tool"));
     let mock = Arc::new(MockGenerator::saying(&[
         "<think>plan</think>",
         "<call:go>{\"x\":1}</call>",
@@ -88,11 +83,9 @@ fn messages_tools_and_stream() {
         whole["content"][0],
         json!({"type": "thinking", "thinking": "plan"})
     );
+    let called = &whole["content"][1];
     assert_eq!(
-        (
-            whole["content"][1]["name"].as_str(),
-            &whole["content"][1]["input"]
-        ),
+        (called["name"].as_str(), &called["input"]),
         (Some("go"), &json!({"x": 1}))
     );
     let mut streamed = body;
@@ -110,13 +103,9 @@ fn messages_tools_and_stream() {
     }
     let adaptive = json!({"model": "m", "max_tokens": 2, "thinking": {"type": "adaptive", "display": "updates"}, "output_config": {"effort": "high"}, "messages": [{"role": "user", "content": "h"}]});
     let budgeted = json!({"model": "m", "max_tokens": 2, "thinking": {"type": "enabled", "budget_tokens": 512}, "messages": [{"role": "user", "content": "h"}]});
-    assert_eq!(
-        (
-            json(&slot, "/v1/messages", Some(adaptive)).0,
-            json(&slot, "/v1/messages", Some(budgeted)).0
-        ),
-        (200, 200)
-    );
+    for thinking in [adaptive, budgeted] {
+        assert_eq!(json(&slot, "/v1/messages", Some(thinking)).0, 200);
+    }
     assert_eq!(
         mock.asked.lock().unwrap().take().unwrap().thinking_budget,
         Some(512)
@@ -189,9 +178,8 @@ fn messages_image_blocks() {
 fn glm53_vision_messages() {
     use crate::mocks::glm53v;
     use tessera_tasks::api::Finish;
-
     let slot = glm53v(&["TESSERA 60000 ", "and blue."], None);
-
+    let read = json!([{"type": "text", "text": "TESSERA 60000 and blue."}]);
     // Default multimodal request emits text blocks on whole and SSE.
     let img_req = json!({
         "model": "m",
@@ -203,28 +191,19 @@ fn glm53_vision_messages() {
     });
     let (status, whole) = json(&slot, "/v1/messages", Some(img_req.clone()));
     assert_eq!(status, 200);
-    assert_eq!(
-        whole["content"],
-        json!([{"type": "text", "text": "TESSERA 60000 and blue."}])
-    );
-
+    assert_eq!(whole["content"], read);
     let mut streamed = img_req.clone();
     streamed["stream"] = Value::Bool(true);
     let (s_status, sse) = call(&slot, "/v1/messages", Some(streamed));
     assert_eq!(s_status, 200);
     assert!(sse.contains("\"type\":\"text_delta\""));
     assert!(!sse.contains("\"type\":\"thinking_delta\""));
-
     // Explicit thinking=enabled without </think> recovers text on clean stop.
     let mut enabled = img_req;
     enabled["thinking"] = json!({"type": "enabled"});
     let (e_status, e_whole) = json(&slot, "/v1/messages", Some(enabled.clone()));
     assert_eq!(e_status, 200);
-    assert_eq!(
-        e_whole["content"],
-        json!([{"type": "text", "text": "TESSERA 60000 and blue."}])
-    );
-
+    assert_eq!(e_whole["content"], read);
     // Length truncation mid-thought preserves the thinking block.
     let cut = glm53v(&["Reading bottom text..."], Some(Finish::Length));
     let (c_status, c_whole) = json(&cut, "/v1/messages", Some(enabled));
@@ -234,7 +213,6 @@ fn glm53_vision_messages() {
         c_whole["content"],
         json!([{"type": "thinking", "thinking": "Reading bottom text..."}])
     );
-
     // Text-only GLM-5.3 still emits thinking + text when </think> is present.
     let text_gen = glm53v(&["plan", "</think>answer"], None);
     let text_req = json!({

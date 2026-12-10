@@ -15,7 +15,6 @@ use tessera_testkit::{Noise, weights};
 fn window_caps_taps() {
     let mut opts = Options::default();
     assert!(opts.flag("--draft", "/tmp/drafter".into()).is_some());
-
     let mut t_cfg = decoder::Config::toy(1, 48);
     t_cfg.tied = false;
     t_cfg.stack.taps = vec![1, 2];

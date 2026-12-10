@@ -78,11 +78,9 @@ fn health_waits() {
 fn small_routes() {
     let slot = loaded(&Arc::new(MockGenerator::default()), false);
     let (_, models) = json(&slot, "/v1/models", None);
+    let first = &models["data"][0];
     assert_eq!(
-        (
-            &models["data"][0]["id"],
-            &models["data"][0]["max_model_len"]
-        ),
+        (&first["id"], &first["max_model_len"]),
         (&json!("m"), &json!(16))
     );
     let (_, tokens) = json(&slot, "/tokenize", Some(json!({"prompt": "ab"})));
@@ -92,11 +90,8 @@ fn small_routes() {
     );
     let (_, text) = json(&slot, "/detokenize", Some(json!({"tokens": [97, 98]})));
     assert_eq!(text["prompt"], "ab");
-    let (_, embedded) = json(
-        &slot,
-        "/v1/embeddings",
-        Some(json!({"input": ["a", "bcd"]})),
-    );
+    let inputs = json!({"input": ["a", "bcd"]});
+    let (_, embedded) = json(&slot, "/v1/embeddings", Some(inputs));
     assert_eq!(embedded["data"][1]["embedding"], json!([3.0]));
     assert_eq!(embedded["usage"]["prompt_tokens"], 2);
     assert_eq!(call(&slot, "/v1/diarize", Some(json!({}))).0, 404);
@@ -136,10 +131,8 @@ fn speculative_usage() {
         ("/v1/responses", json!({"input": "hi"})),
         ("/v1/messages", json!({"max_tokens": 4, "messages": msgs})),
     ] {
-        assert_eq!(
-            json(&slot, path, Some(body)).1["usage"]["speculative"],
-            want
-        );
+        let (_, got) = json(&slot, path, Some(body));
+        assert_eq!(got["usage"]["speculative"], want);
     }
     let stream =
         json!({"messages": msgs, "stream": true, "stream_options": {"include_usage": true}});
@@ -165,7 +158,6 @@ fn retrieve_model() {
     assert_eq!(status, 404);
     assert_eq!(missing["error"]["type"], "NotFoundError");
     assert_eq!(missing["error"]["param"], "model");
-
     let (status, card) = json(&crate::mocks::glm53v(&[], None), "/v1/models/m", None);
     assert_eq!(
         (status, &card["vision"], &card["vision_model"]),

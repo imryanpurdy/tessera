@@ -52,7 +52,6 @@ fn health_boot_phases() {
     );
     bucket.finish();
     warm.finish();
-
     let options = Options {
         name: Some("m".into()),
         ..Options::default()
@@ -121,7 +120,6 @@ fn worker_panic_reports() {
     ranked.flag("--peers", "127.0.0.1:1,127.0.0.2:1").unwrap();
     assert_eq!(worker_name(0, 1, &ranked), "serve-engine-r0");
     assert_eq!(panic_message(&42u32), "unknown panic");
-
     // Panics report the named thread and message.
     let (got, saved) = run_case("serve-engine-r0", || {
         assert_eq!(std::thread::current().name(), Some("serve-engine-r0"));
@@ -133,7 +131,6 @@ fn worker_panic_reports() {
         "{err}"
     );
     assert_eq!(saved.as_deref(), Some(err.as_str()));
-
     // Clean `Ok(())` leaves `fault` empty. Returned `Err` propagates directly.
     assert_eq!(run_case("serve-engine", || Ok(())), (None, None));
     let miss = Some("missing weights".to_string());
@@ -149,7 +146,6 @@ fn models_fault_routes() {
     let models = served(Arc::new(OnceLock::new()), fault.clone());
     assert_eq!(models_call(&models, None, "/health", None).0, 503);
     assert_eq!(models_call(&models, None, "/v1/models", None).0, 503);
-
     let msg = "worker serve-engine-r0 (m) panicked: drive_step boom";
     let _ = fault.set(msg.into());
     for path in ["/health", "/v1/models", "/v1/models/m"] {
@@ -161,7 +157,6 @@ fn models_fault_routes() {
     let kind = body["error"]["type"].as_str();
     assert_eq!((status, kind), (500, Some("api_error")));
     assert_eq!(models_call(&models, None, "/version", None).0, 200);
-
     // Post-load crash flips `/health` from 200 to 500.
     let crashed = Fault::default();
     let live = served(

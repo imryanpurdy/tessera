@@ -57,29 +57,18 @@ fn chat_streamed() {
 #[test]
 fn refusals() {
     let slot = loaded(&Arc::new(MockGenerator::default()), false);
-    let cases = [
-        (json!({"model": "other", "prompt": "a"}), 404, "model"),
-        (json!({"prompt": "a", "tools": [{}]}), 400, "tools"),
-        (
-            json!({"prompt": "a", "presence_penalty": 2.5}),
-            400,
-            "presence_penalty",
-        ),
-        (
-            json!({"prompt": "a", "temperature": -0.1}),
-            400,
-            "temperature",
-        ),
-        (json!({"prompt": "a", "top_p": 0.0}), 400, "top_p"),
-        (json!({"prompt": "a", "top_k": -2}), 400, "top_k"),
-        (json!({"prompt": "a", "min_p": 1.5}), 400, "min_p"),
-        (
-            json!({"prompt": "abcd", "max_tokens": 13}),
-            400,
-            "max_tokens",
-        ),
-    ];
-    for (body, status, param) in cases {
+    for (param, value, status) in [
+        ("model", json!("other"), 404),
+        ("tools", json!([{}]), 400),
+        ("presence_penalty", json!(2.5), 400),
+        ("temperature", json!(-0.1), 400),
+        ("top_p", json!(0.0), 400),
+        ("top_k", json!(-2), 400),
+        ("min_p", json!(1.5), 400),
+        ("max_tokens", json!(13), 400),
+    ] {
+        let mut body = json!({"prompt": "abcd"});
+        body[param] = value;
         let (got, error) = json(&slot, "/v1/completions", Some(body));
         assert_eq!((got, &error["error"]["param"]), (status, &json!(param)));
         assert_eq!(error["error"]["code"], status);
@@ -188,22 +177,17 @@ fn unguided_slot(text: &str, parser: ResponseParser) -> crate::Slot {
 #[test]
 fn forced_tool_choice() {
     let tool = json!({"type": "function", "function": {"name": "ping"}});
-    let force_ping = json!({"type": "function", "function": {"name": "ping"}});
     // Mismatched function name fails on both whole and SSE.
     let bad_slot = unguided_slot("pong{}<tool_call|>", tool_parser());
     let req = json!({
         "messages": [{"role": "user", "content": "hi"}],
         "tools": [tool],
-        "tool_choice": force_ping,
+        "tool_choice": tool,
     });
     let (status, got) = json(&bad_slot, "/v1/chat/completions", Some(req.clone()));
     assert_eq!(status, 500);
-    assert!(
-        got["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("pingpong")
-    );
+    let message = got["error"]["message"].as_str().unwrap();
+    assert!(message.contains("pingpong"));
     let mut sse_req = req.clone();
     sse_req["stream"] = json!(true);
     let (_, sse) = call(&bad_slot, "/v1/chat/completions", Some(sse_req));
@@ -215,7 +199,7 @@ fn forced_tool_choice() {
     );
     // Matching function name succeeds on whole and SSE.
     let ok_slot = unguided_slot("{}<tool_call|>", tool_parser());
-    let (status, got) = json(&ok_slot, "/v1/chat/completions", Some(req));
+    let (status, got) = json(&ok_slot, "/v1/chat/completions", Some(req.clone()));
     assert_eq!(status, 200);
     assert_eq!(got["choices"][0]["finish_reason"], "tool_calls");
     assert_eq!(
@@ -224,11 +208,8 @@ fn forced_tool_choice() {
     );
     // Missing required tool call fails on whole and SSE.
     let miss_slot = unguided_slot("never mind", tool_parser());
-    let req_req = json!({
-        "messages": [{"role": "user", "content": "hi"}],
-        "tools": [{"type": "function", "function": {"name": "ping"}}],
-        "tool_choice": "required",
-    });
+    let mut req_req = req;
+    req_req["tool_choice"] = json!("required");
     let (status, got) = json(&miss_slot, "/v1/chat/completions", Some(req_req.clone()));
     assert_eq!(status, 500);
     assert!(got["error"]["message"].as_str().is_some());
@@ -556,22 +537,16 @@ fn chat_logprobs_content() {
     use tessera_tasks::api::{StepLogprob, TopLogprob};
     let cfg = json!({"response_template": {"fields": {}}}).to_string();
     let parser = ResponseParser::from_config(&cfg).unwrap().unwrap();
+    let top = |tok: &str, logprob: f32| TopLogprob {
+        token: tok.into(),
+        bytes: tok.as_bytes().to_vec(),
+        logprob,
+    };
     let entry = |tok: &str, lp: f32| StepLogprob {
         token: tok.into(),
         bytes: tok.as_bytes().to_vec(),
         logprob: lp,
-        top_logprobs: vec![
-            TopLogprob {
-                token: tok.into(),
-                bytes: tok.as_bytes().to_vec(),
-                logprob: lp,
-            },
-            TopLogprob {
-                token: "x".into(),
-                bytes: vec![b'x'],
-                logprob: -1.5,
-            },
-        ],
+        top_logprobs: vec![top(tok, lp), top("x", -1.5)],
     };
     let steps = vec![
         Step::Logprob(entry("hi", -0.2)),
@@ -590,7 +565,6 @@ fn chat_logprobs_content() {
     assert_eq!(content.len(), 1);
     assert_eq!(content[0]["token"], "hi");
     assert_eq!(content[0]["top_logprobs"].as_array().unwrap().len(), 2);
-
     let mut stream_req = req;
     stream_req["stream"] = json!(true);
     let (s_status, sse) = call(&slot, "/v1/chat/completions", Some(stream_req));

@@ -30,23 +30,19 @@ fn bad_schemas_refused() {
     let format = json!({"type": "json_schema", "json_schema": {"schema": true}});
     let body = json!({"prompt": "a", "response_format": format});
     let (status, error) = json(&slot, "/v1/completions", Some(body));
-    assert_eq!(
-        (status, &error["error"]["param"]),
-        (400, &json!("response_format"))
-    );
+    let param = &error["error"]["param"];
+    assert_eq!((status, param), (400, &json!("response_format")));
 }
 
 #[test]
 fn tool_wire_checks() {
     let slot = loaded(&Arc::new(MockGenerator::default()), true);
     let tool = json!({"type": "function", "function": {"name": "ping"}});
+    let hi = json!([{"role": "user", "content": "hi"}]);
     let cases = [
+        (json!({"messages": hi, "tools": [tool]}), "tools"),
         (
-            json!({"messages": [{"role": "user", "content": "hi"}], "tools": [tool]}),
-            "tools",
-        ),
-        (
-            json!({"messages": [{"role": "user", "content": "hi"}], "tool_choice": "required"}),
+            json!({"messages": hi, "tool_choice": "required"}),
             "tool_choice",
         ),
         (
@@ -60,11 +56,7 @@ fn tool_wire_checks() {
         let (status, error) = json(&slot, "/v1/chat/completions", Some(body));
         assert_eq!((status, &error["error"]["param"]), (400, &json!(param)));
     }
-    let none_body = json!({
-        "messages": [{"role": "user", "content": "hi"}],
-        "tool_choice": "none",
-        "tools": [tool],
-    });
+    let none_body = json!({"messages": hi, "tool_choice": "none", "tools": [tool]});
     assert_eq!(json(&slot, "/v1/chat/completions", Some(none_body)).0, 200);
     let history = json!({"messages": [
         {"role": "user", "content": "hi"},
@@ -181,11 +173,8 @@ fn thinking_keys() {
         ("sequence_penalty", json!("guard=1:1.5:8:10")),
     ];
     for (key, value) in bad {
-        let (status, error) = json(
-            &slot,
-            "/v1/completions",
-            Some(json!({"prompt": "a", key: value})),
-        );
+        let body = json!({"prompt": "a", key: value});
+        let (status, error) = json(&slot, "/v1/completions", Some(body));
         assert_eq!((status, &error["error"]["param"]), (400, &json!(key)));
     }
 }
@@ -193,39 +182,22 @@ fn thinking_keys() {
 #[test]
 fn tool_choice_validation() {
     let slot = loaded(&Arc::new(MockGenerator::default()), true);
-    let tool = json!({"type": "function", "function": {"name": "ping"}});
+    let named = |name: &str| json!({"type": "function", "function": {"name": name}});
+    let (tool, hi) = (named("ping"), json!([{"role": "user", "content": "hi"}]));
+    let json_object = json!({"type": "json_object"});
     let bad_cases = [
-        json!({"messages": [{"role": "user", "content": "hi"}], "tool_choice": "bogus"}),
-        json!({
-            "messages": [{"role": "user", "content": "hi"}],
-            "tools": [tool],
-            "tool_choice": {"type": "function", "function": {"name": "other"}},
-        }),
-        json!({
-            "messages": [{"role": "user", "content": "hi"}],
-            "tools": [tool],
-            "tool_choice": {"type": "function", "function": {"name": ""}},
-        }),
-        json!({
-            "messages": [{"role": "user", "content": "hi"}],
-            "tools": [tool],
-            "tool_choice": "required",
-            "response_format": {"type": "json_object"},
-        }),
+        json!({"messages": hi, "tool_choice": "bogus"}),
+        json!({"messages": hi, "tools": [tool], "tool_choice": named("other")}),
+        json!({"messages": hi, "tools": [tool], "tool_choice": named("")}),
+        json!({"messages": hi, "tools": [tool], "tool_choice": "required", "response_format": json_object}),
     ];
     for body in bad_cases {
         let (status, error) = json(&slot, "/v1/chat/completions", Some(body));
-        assert_eq!(
-            (status, &error["error"]["param"]),
-            (400, &json!("tool_choice"))
-        );
+        let param = &error["error"]["param"];
+        assert_eq!((status, param), (400, &json!("tool_choice")));
     }
     // Model without tool parser still rejects forced tool_choice on tools.
-    let req_body = json!({
-        "messages": [{"role": "user", "content": "hi"}],
-        "tools": [tool],
-        "tool_choice": {"type": "function", "function": {"name": "ping"}},
-    });
+    let req_body = json!({"messages": hi, "tools": [tool], "tool_choice": tool});
     let (status, error) = json(&slot, "/v1/chat/completions", Some(req_body));
     assert_eq!((status, &error["error"]["param"]), (400, &json!("tools")));
 }
@@ -261,8 +233,8 @@ fn openai_neutral_fields() {
     let slot = loaded(&Arc::new(MockGenerator::default()), true);
     let ok = json!({"messages": [{"role": "user", "content": "hi"}], "store": false, "metadata": {}, "service_tier": "auto", "prompt_cache_key": "session-1", "safety_identifier": "acct-1", "top_logprobs": null, "modalities": ["text"]});
     assert_eq!(json(&slot, "/v1/chat/completions", Some(ok)).0, 200);
-    let default_tier =
-        json!({"messages": [{"role": "user", "content": "hi"}], "service_tier": "default"});
+    let hi = json!([{"role": "user", "content": "hi"}]);
+    let default_tier = json!({"messages": hi, "service_tier": "default"});
     assert_eq!(
         json(&slot, "/v1/chat/completions", Some(default_tier)).0,
         200
@@ -278,11 +250,11 @@ fn openai_neutral_fields() {
     ];
     // `top_logprobs` needs `logprobs`.
     for (flag, want) in [(true, 200), (false, 400)] {
-        let body = json!({"messages": [{"role": "user", "content": "hi"}], "logprobs": flag, "top_logprobs": 3});
+        let body = json!({"messages": hi, "logprobs": flag, "top_logprobs": 3});
         assert_eq!(json(&slot, "/v1/chat/completions", Some(body)).0, want);
     }
     for (key, value) in bad {
-        let body = json!({"messages": [{"role": "user", "content": "hi"}], key: value});
+        let body = json!({"messages": hi, key: value});
         let (status, error) = json(&slot, "/v1/chat/completions", Some(body));
         assert_eq!((status, &error["error"]["param"]), (400, &json!(key)));
     }

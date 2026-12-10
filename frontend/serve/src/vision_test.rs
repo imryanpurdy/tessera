@@ -61,12 +61,10 @@ fn vision_path_spec_flags() {
     assert!(matches!(pick(&o).map(|e| e.pick), Ok(Pick::Given(f)) if f == ["--draft"]));
     o.flag("--mtp", "2".into()).unwrap();
     assert!(matches!(pick(&o).map(|e| e.pick), Ok(Pick::Given(f)) if f == ["--draft", "--mtp"]));
-
     let mut mtp = Options::default();
     mtp.flag("--vision-path", vp.into()).unwrap();
     mtp.flag("--mtp", "2".into()).unwrap();
     assert!(matches!(pick(&mtp).map(|e| e.pick), Ok(Pick::Given(f)) if f == ["--mtp"]));
-
     // Explicit `--vision-path` overrides `TESSERA_VISION_PATH`.
     let env = Settings {
         vision_path: Some("/env/vis.safetensors".into()),
