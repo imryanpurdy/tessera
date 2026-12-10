@@ -487,11 +487,28 @@ static __device__ __forceinline__ void topk_hist_reduce(TopkFinishSmem& sm, u32 
     prim::block_sync();
 }
 
+static __device__ __forceinline__ void topk_st_cs4(u32* p, uint4 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                 :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+#else
+    *reinterpret_cast<uint4*>(p) = v;
+#endif
+}
+
 static __device__ __forceinline__ void topk_store_256(
-    u64* pool_kv, u32 base, u32 lane, const u64 v[8], bool final_pass) {
+    u64* pool_kv, u32* out_row, u32 base, u32 lane, u32 limit, u32 first, bool aln_out,
+    const u64 v[8], bool final_pass) {
     if (final_pass) {
+        u32 p0 = base + lane * 8u;
+        if (p0 >= limit) return;
+        if (aln_out && p0 + 8u <= limit) {
+            topk_st_cs4(out_row + p0, make_uint4(first + (~u32(v[0])), first + (~u32(v[1])), first + (~u32(v[2])), first + (~u32(v[3]))));
+            topk_st_cs4(out_row + p0 + 4u, make_uint4(first + (~u32(v[4])), first + (~u32(v[5])), first + (~u32(v[6])), first + (~u32(v[7]))));
+        } else {
 #pragma unroll
-        for (u32 q = 0u; q < 8u; q++) pool_kv[base + lane * 8u + q] = v[q];
+            for (u32 q = 0u; q < 8u; q++) if (p0 + q < limit) out_row[p0 + q] = first + (~u32(v[q]));
+        }
     } else {
 #pragma unroll
         for (u32 q = 0u; q < 8u; q++) pool_kv[base + q * 32u + lane] = v[q];
@@ -500,8 +517,10 @@ static __device__ __forceinline__ void topk_store_256(
 
 template <u32 TH = TOPK_THREADS>
 static __device__ __forceinline__ void topk_bitonic_sort(
-    u64* pool_kv, u32 count, u32 width, u32 tid) {
-    if (count <= 1u) return;
+    u64* pool_kv, u32 count, u32 width, u32 tid, u32* out_row, u32 limit, u32 first) {
+    if (count == 0u) return;
+    if (count == 1u) { if (tid == 0u && limit > 0u) out_row[0] = first + (~u32(pool_kv[0])); return; }
+    bool aln_out = (reinterpret_cast<u64>(out_row) & 15ull) == 0ull;
     constexpr u32 WARPS = TH / 32u;
     u32 cap = 32u;
     while (cap < count) cap <<= 1u;
@@ -524,10 +543,10 @@ static __device__ __forceinline__ void topk_bitonic_sort(
             topk_merge256_local<4u>(v, lane, (lane & 8u) == 0u);
             topk_merge256_local<8u>(v, lane, (lane & 16u) == 0u);
             topk_merge256_local<16u>(v, lane, (base & 256u) == 0u);
-            topk_store_256(pool_kv, base, lane, v, cap == 256u);
+            topk_store_256(pool_kv, out_row, base, lane, limit, first, aln_out, v, cap == 256u);
         }
-        prim::block_sync();
         if (cap == 256u) return;
+        prim::block_sync();
         u32 pairs = cap >> 1u;
         constexpr u32 min_stride = fuse256 ? 512u : 256u;
         for (u32 size = 512u; size <= cap; size <<= 1u) {
@@ -557,18 +576,22 @@ static __device__ __forceinline__ void topk_bitonic_sort(
                     }
                     topk_merge256_local<16u>(v, lane, desc);
                 }
-                prim::block_sync();
-                if (base < cap) topk_store_256(pool_kv, base, lane, v, size == cap);
-                prim::block_sync();
+                if (size == cap) {
+                    if (base < cap) topk_store_256(pool_kv, out_row, base, lane, limit, first, aln_out, v, true);
+                } else {
+                    prim::block_sync();
+                    if (base < cap) topk_store_256(pool_kv, out_row, base, lane, limit, first, aln_out, v, false);
+                    prim::block_sync();
+                }
             } else {
                 for (u32 base = warp * 256u; base < cap; base += wstep) {
                     u64 v[8];
 #pragma unroll
                     for (u32 q = 0u; q < 8u; q++) v[q] = pool_kv[base + q * 32u + lane];
                     topk_merge256_local<16u>(v, lane, (base & size) == 0u);
-                    topk_store_256(pool_kv, base, lane, v, size == cap);
+                    topk_store_256(pool_kv, out_row, base, lane, limit, first, aln_out, v, size == cap);
                 }
-                prim::block_sync();
+                if (size != cap) prim::block_sync();
             }
         }
         return;
@@ -599,6 +622,7 @@ static __device__ __forceinline__ void topk_bitonic_sort(
             }
         }
         prim::block_sync();
+        for (u32 p = tid; p < limit; p += TH) out_row[p] = first + (~u32(pool_kv[p]));
         return;
     }
 
@@ -627,6 +651,7 @@ static __device__ __forceinline__ void topk_bitonic_sort(
         }
         prim::block_sync();
     }
+    for (u32 p = tid; p < limit; p += TH) out_row[p] = first + (~u32(pool_kv[p]));
 }
 
 // Keeps `key` when digit `b0` holds it.
@@ -783,8 +808,7 @@ extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_FINISH_GROUPS) void t
         }
     }
 
-    topk_bitonic_sort(sm.pool_kv, above, width, tid);
-    for (u32 p = tid; p < above; p += TOPK_THREADS) out_row[p] = first + (~u32(sm.pool_kv[p]));
+    topk_bitonic_sort(sm.pool_kv, above, width, tid, out_row, above, first);
     if (need_eq == 0u) {
         for (u32 p = above + tid; p < k; p += TOPK_THREADS) out_row[p] = whole;
     }
@@ -944,16 +968,13 @@ static __device__ __forceinline__ void topk_row_body(
     }
 
     if (above > 0u) {
-        topk_bitonic_sort<TH>(sm.kv, above, width, tid);
-        for (u32 p = tid; p < above; p += TH) out_row[p] = first + (~u32(sm.kv[p]));
+        topk_bitonic_sort<TH>(sm.kv, above, width, tid, out_row, above, first);
         if (mode == 3u) prim::block_sync();
     }
     if (mode == 3u) {
         for (u32 p = tid; p < eq_count; p += TH) sm.kv[p] = sm.kv[eq_off + p];
         prim::block_sync();
-        topk_bitonic_sort<TH>(sm.kv, eq_count, width, tid);
-        u32 want = k - above;
-        for (u32 p = tid; p < want; p += TH) out_row[above + p] = first + (~u32(sm.kv[p]));
+        topk_bitonic_sort<TH>(sm.kv, eq_count, width, tid, out_row + above, k - above, first);
     } else if (mode == 1u) {
         for (u32 p = above + tid; p < k; p += TH) out_row[p] = whole;
     }
