@@ -521,17 +521,15 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
     require!(vf == kv, "key form {kv} and value form {vf} differ");
     let tune = tune::AttendTune::at(tree, kind, rows);
     let fp8_q = tune.fp8_q();
-    let (i4_kv, i4_32_e, i4_16_e) = if kind == AttendKind::MlaNoPe {
-        (
-            "int4_512",
-            MLA_NOPE_I4_32_ENTRY,
-            "tessera_mla_attend_nope_int4_v512",
-        )
-    } else {
-        ("int4", MLA_I4_32_ENTRY, "tessera_mla_attend_int4_v512")
+    let (i4_32_e, i4_16_e) = match (kind, kv) {
+        (AttendKind::MlaNoPe, "int4_512") => {
+            (MLA_NOPE_I4_32_ENTRY, "tessera_mla_attend_nope_int4_v512")
+        }
+        (AttendKind::Mla, "int4") => (MLA_I4_32_ENTRY, "tessera_mla_attend_int4_v512"),
+        _ => ("", ""),
     };
     let i4_v512 =
-        fp8_q && kv == i4_kv && out_width == MLA_LATENT && rows >= tune.i4_v512_min_rows();
+        fp8_q && !i4_16_e.is_empty() && out_width == MLA_LATENT && rows >= tune.i4_v512_min_rows();
     let i4_32 = i4_v512 && heads >= tune.i4_wide_min_heads() && heads.is_multiple_of(32);
     if fb && !i4_32 {
         return None;

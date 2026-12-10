@@ -115,7 +115,16 @@ fn mla_int4_dispatch() {
     let chk_d = |p| entry(&plan_mla(&g, Device::default().on(p), a));
     assert_eq!(chk_d(pre.clone()), Some("int4_v512"));
     pre.row.as_mut().unwrap().mxfp8_tile = Some([16, 8, 32]);
-    assert_eq!(chk_d(pre), Some("int4_32_v512"));
+    assert_eq!(chk_d(pre.clone()), Some("int4_32_v512"));
+    for (w, want) in [(576, "64_512_int4"), (512, "64_nope_int4")] {
+        let gw = mla_graph(64, 192, w, false);
+        let p = plan_mla(
+            &gw,
+            Device::default().on(pre.clone()),
+            (192, 16, "iw", true, 0),
+        );
+        assert_eq!(entry(&p), Some(want));
+    }
 }
 
 #[test]
