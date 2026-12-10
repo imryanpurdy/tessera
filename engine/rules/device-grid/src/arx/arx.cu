@@ -249,12 +249,7 @@ TESSERA_FN void gather_rows_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, 
             for (u32 j = b_lo + tid; j < b_hi; j += stride) {
                 float4 v0, v1, v2, v3;
                 load_local16<LOCAL_BF16>(src, j, true, v0, v1, v2, v3);
-                prim::Fp8Blk blk = pack_fp8_16(v0, v1, v2, v3);
-                store_fp8_blk(send, j, blk);
-                if (direct_self) {
-                    prim::unpack_fp8_blk(blk, v0, v1, v2, v3);
-                    store_local16<LOCAL_BF16>(dst_me, j, true, v0, v1, v2, v3);
-                }
+                store_fp8_blk(send, j, pack_fp8_16(v0, v1, v2, v3));
             }
         } else {
             piece_bounds(slice, p, lo, hi);
@@ -263,34 +258,58 @@ TESSERA_FN void gather_rows_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, 
             for (u32 j = v_lo + tid; j < v_hi; j += stride) {
                 if constexpr (W == Wire::Bf16) {
                     if constexpr (LOCAL_BF16) {
-                        uint4 pk = reinterpret_cast<const uint4*>(src)[j];
-                        *reinterpret_cast<uint4*>(send + u64(j) * 16ull) = pk;
-                        if (direct_self) reinterpret_cast<uint4*>(dst_me)[j] = pk;
+                        *reinterpret_cast<uint4*>(send + u64(j) * 16ull) =
+                            reinterpret_cast<const uint4*>(src)[j];
                     } else {
                         float4 a = reinterpret_cast<const float4*>(src)[u64(j) * 2ull];
                         float4 b = reinterpret_cast<const float4*>(src)[u64(j) * 2ull + 1ull];
-                        uint4 pk = pack_bf16x8(a, b);
-                        *reinterpret_cast<uint4*>(send + u64(j) * 16ull) = pk;
-                        if (direct_self) {
-                            unpack_bf16x8(pk, a, b);
-                            reinterpret_cast<float4*>(dst_me)[u64(j) * 2ull] = a;
-                            reinterpret_cast<float4*>(dst_me)[u64(j) * 2ull + 1ull] = b;
-                        }
+                        *reinterpret_cast<uint4*>(send + u64(j) * 16ull) = pack_bf16x8(a, b);
                     }
                 } else {
                     if constexpr (LOCAL_BF16) {
                         uint2 pk = reinterpret_cast<const uint2*>(src)[j];
                         *reinterpret_cast<float4*>(send + u64(j) * 16ull) = unpack_bf16x4(pk);
-                        if (direct_self) reinterpret_cast<uint2*>(dst_me)[j] = pk;
                     } else {
-                        float4 v = reinterpret_cast<const float4*>(src)[j];
-                        *reinterpret_cast<float4*>(send + u64(j) * 16ull) = v;
-                        if (direct_self) reinterpret_cast<float4*>(dst_me)[j] = v;
+                        *reinterpret_cast<float4*>(send + u64(j) * 16ull) =
+                            reinterpret_cast<const float4*>(src)[j];
                     }
                 }
             }
         }
         publish_piece(c, blocks, state, p, MODE_GATHER_PIECE, seq, p, slice, lo, hi);
+    }
+
+    if (direct_self) {
+        for (u32 p = 0u; p < PIECES; p++) {
+            if constexpr (W == Wire::Fp8) {
+                u64 p_lo, p_hi;
+                piece_bounds_fp8(slice_chunks, p, p_lo, p_hi);
+                u32 b_lo = u32(p_lo << 6);
+                u32 b_hi = u32(p_hi << 6);
+                for (u32 j = b_lo + tid; j < b_hi; j += stride) {
+                    float4 v0, v1, v2, v3;
+                    prim::unpack_fp8_blk(load_fp8_blk(send, j, true), v0, v1, v2, v3);
+                    store_local16<LOCAL_BF16>(dst_me, j, true, v0, v1, v2, v3);
+                }
+            } else {
+                u64 lo, hi;
+                piece_bounds(slice, p, lo, hi);
+                u32 v_lo = u32(lo >> 4);
+                u32 v_hi = u32(hi >> 4);
+                for (u32 j = v_lo + tid; j < v_hi; j += stride) {
+                    if constexpr (W == Wire::Bf16) {
+                        uint4 pk = reinterpret_cast<const uint4*>(send)[j];
+                        store_bf16_vec<LOCAL_BF16>(dst_me, j, pk, true);
+                    } else if constexpr (LOCAL_BF16) {
+                        reinterpret_cast<uint2*>(dst_me)[j] =
+                            reinterpret_cast<const uint2*>(src)[j];
+                    } else {
+                        reinterpret_cast<float4*>(dst_me)[j] =
+                            reinterpret_cast<const float4*>(send)[j];
+                    }
+                }
+            }
+        }
     }
 
     finish_gather<W, LOCAL_BF16>(c, flag, state, blocks, send, recv, dst, seq, par, slice,
