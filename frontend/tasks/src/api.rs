@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tessera_chat::{Message, MessagePart, RenderOptions, ResponseParser};
 pub use tessera_engine::Read;
+pub use tessera_engine::codec::audio::AudioCodec;
 use tessera_engine::{Penalties, Sampling, VisualPrompt};
 
 /// The served model's name and context size.
@@ -272,9 +273,14 @@ pub trait Generator: Send + Sync {
         None
     }
 
+    /// The audio codec, when an audio encoder is attached.
+    fn audio_codec(&self) -> Option<&'static dyn AudioCodec> {
+        None
+    }
+
     /// Audio encoder identifier advertised on `/v1/models`, when attached.
     fn audio_model(&self) -> Option<&'static str> {
-        None
+        self.audio_codec().map(|c| c.profile().model)
     }
 }
 

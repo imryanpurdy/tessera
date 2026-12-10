@@ -719,3 +719,10 @@ fn codecs_registered() {
         assert!(tessera_engine::codec::find(kind).is_some(), "{kind}");
     }
 }
+
+#[test]
+fn audio_codecs_registered() {
+    for kind in ["nemotron_transcribe", "qwen3_asr"] {
+        assert!(tessera_engine::codec::audio::find(kind).is_some(), "{kind}");
+    }
+}

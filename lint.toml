@@ -121,6 +121,7 @@ crate_test_limits = [
     { path = "frontend/grammar/", max = 35, reason = "Measured 35. Target 15." },
     { path = "frontend/http/", max = 23, reason = "Measured 23. Target 15." },
     { path = "frontend/overlay/", max = 22, reason = "Measured 22. Target 15." },
+    { path = "frontend/realtime/", max = 16, reason = "Measured 16 after sharing the segment merge with the codec. Target 15." },
     { path = "frontend/recipe/", max = 30, reason = "Measured 30. Target 15." },
     { path = "frontend/script/", max = 16, reason = "Measured 16. Target 15." },
     { path = "frontend/serve/", max = 24, reason = "Measured 24. Target 15." },
@@ -250,7 +251,7 @@ timing_exempt = ["tools/calibrate/"]
 # layer or a lower one, dev-dependencies included.
 layers = [
     ["engine/ir/"],
-    ["engine/codecs/", "engine/gpu/", "engine/settings/"],
+    ["engine/gpu/", "engine/settings/"],
     ["engine/plan/sim/", "engine/plan/kernel-macro/"],
     ["engine/plan/codegen/"],
     ["engine/plan/steps/", "engine/plan/registry/"],
@@ -259,7 +260,7 @@ layers = [
     ["engine/plan/run/"],
     ["engine/plan/run-device/"],
     ["engine/rules/"],
-    ["engine/engine/", "engine/hooks/", "engine/models/", "engine/speculate/"],
+    ["engine/codecs/", "engine/engine/", "engine/hooks/", "engine/models/", "engine/speculate/"],
     ["frontend/"],
     ["tools/"],
     ["examples/"],

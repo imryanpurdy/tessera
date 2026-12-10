@@ -2334,6 +2334,7 @@ version = "0.1.0"
 dependencies = [
  "image",
  "scattered-collect",
+ "serde",
  "tessera-mem",
 ]
 
@@ -2368,6 +2369,25 @@ version = "0.1.0"
 dependencies = [
  "tessera-codec",
  "tessera-mem",
+]
+
+[[package]]
+name = "tessera-codec-nemotron-transcribe"
+version = "0.1.0"
+dependencies = [
+ "tessera-codec",
+ "tessera-mem",
+ "tessera-models-core",
+ "tessera-models-encoders",
+]
+
+[[package]]
+name = "tessera-codec-qwen3-asr"
+version = "0.1.0"
+dependencies = [
+ "tessera-codec",
+ "tessera-mem",
+ "tessera-models-encoders",
 ]
 
 [[package]]
@@ -2677,6 +2697,8 @@ dependencies = [
  "tessera-codec-hy4",
  "tessera-codec-inkling2",
  "tessera-codec-nemotron-parse",
+ "tessera-codec-nemotron-transcribe",
+ "tessera-codec-qwen3-asr",
  "tessera-codec-qwen35",
  "tessera-device",
  "tessera-device-grid",

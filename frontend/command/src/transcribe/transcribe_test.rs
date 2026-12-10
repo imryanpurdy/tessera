@@ -42,8 +42,8 @@ impl Generator for Stub {
         s(Step::Text { token: 1, text });
         Ok(())
     }
-    fn audio_model(&self) -> Option<&'static str> {
-        Some("qwen3_asr")
+    fn audio_codec(&self) -> Option<&'static dyn AudioCodec> {
+        tessera_engine::codec::audio::find("qwen3_asr")
     }
 }
 impl Diarize for Stub {

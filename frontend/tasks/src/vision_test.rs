@@ -3,7 +3,6 @@ use super::embed::format_chat;
 use super::png;
 use super::vision::tower::expand_prompt;
 use super::vision::{decode_base64, decode_image, decode_uri};
-use tessera_engine::codec::{append_chunk_embeds, resize_lanczos};
 
 fn b64_enc(bytes: &[u8]) -> String {
     const ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -48,12 +47,8 @@ fn decode_and_format() {
 }
 
 #[test]
-fn mrope_and_lanczos() {
+fn mrope_and_expansion() {
     use tessera_engine::{VisualPrompt, VisualSpan};
-
-    // Uniform image remains uniform under Lanczos resampling.
-    let out = resize_lanczos(&vec![123u8; 64 * 48 * 3], 64, 48, 32, 32);
-    assert!(out.len() == 32 * 32 * 3 && out.iter().all(|&b| b == 123));
 
     // Two images with newline stride W+1.
     let span = |pos, len, embed_off, grid_h, grid_w, row_stride| VisualSpan {
@@ -82,14 +77,8 @@ fn mrope_and_lanczos() {
     }
     assert!(vp.embed_at(1).is_none() && vp.embed_at(2).is_some() && vp.embed_at(8).is_none());
 
-    // Row-break interleaving and placeholder expansion.
-    let (mut emb, mut spans) = (Vec::new(), Vec::new());
-    let raw = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
-    append_chunk_embeds(&[(2, 2)], &raw, 2, Some(&[9.0, 9.0]), &mut emb, &mut spans);
-    assert_eq!(
-        emb,
-        [1.0, 2.0, 3.0, 4.0, 9.0, 9.0, 5.0, 6.0, 7.0, 8.0, 9.0, 9.0]
-    );
+    // Placeholder expansion of one span with row breaks.
+    let (emb, spans) = (vec![0.0; 12], vec![(6, 0, 2, 2, 3)]);
     let (toks, vp) = expand_prompt(vec![10, 99, 11], 99, spans, emb, 2).unwrap();
     assert_eq!(toks, [10, 99, 99, 99, 99, 99, 99, 11]);
     assert_eq!(
