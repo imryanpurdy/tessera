@@ -1,5 +1,42 @@
 # Changelog
 
+## [0.6.11](https://github.com/kindlingai/tessera/compare/v0.6.10...v0.6.11) (2026-12-10)
+
+
+### Features
+
+* **cuda-dflash:** expose warps and rn_warps tuning knobs ([#2793](https://github.com/kindlingai/tessera/issues/2793)) ([f9caa13](https://github.com/kindlingai/tessera/commit/f9caa134c127859804e09013d7ad35f81c99e415))
+* **recipe:** fetch hub weights through a local model-loader ([#2805](https://github.com/kindlingai/tessera/issues/2805)) ([c276295](https://github.com/kindlingai/tessera/commit/c2762957bd496345ed8ec2d2c55b0231f8263def))
+* **speculate:** reuse kept prefixes in batch DFly ([#2794](https://github.com/kindlingai/tessera/issues/2794)) ([d527512](https://github.com/kindlingai/tessera/commit/d5275121d9737ee629c664fc693a825b7810d9e7))
+
+
+### Bug Fixes
+
+* **cuda-dflash:** keep cuda_batched out of the dflash bridge suite ([#2819](https://github.com/kindlingai/tessera/issues/2819)) ([0c3daab](https://github.com/kindlingai/tessera/commit/0c3daab8332096eb2c758c599e955b6f8e66b081))
+* **rope:** use high-precision phase reduction at long context ([#1600](https://github.com/kindlingai/tessera/issues/1600)) ([d9abd03](https://github.com/kindlingai/tessera/commit/d9abd0323c05516cd8e8b698ef0adf82617e4697))
+* **sizer:** avoid panic in passive runner and skip qwen3-tts projection under sizing ([#2824](https://github.com/kindlingai/tessera/issues/2824)) ([7b6459c](https://github.com/kindlingai/tessera/commit/7b6459c281f79f1e7860badad092a912bba1af91))
+* **speculate:** fail followers on a rank message that does not decode ([#2795](https://github.com/kindlingai/tessera/issues/2795)) ([8e6b318](https://github.com/kindlingai/tessera/commit/8e6b3180d7fc0aeb7dca5c30781774daf310a8b6))
+
+
+### Performance
+
+* **arx:** fuse reduce_scatter with narrow and add_rms_norm ([#2799](https://github.com/kindlingai/tessera/issues/2799)) ([a135e7d](https://github.com/kindlingai/tessera/commit/a135e7d6164a78b83748d31ca2057228ac5c612a))
+* **arx:** write local rank output directly in multi-piece two-shot all-reduce ([#2822](https://github.com/kindlingai/tessera/issues/2822)) ([568949f](https://github.com/kindlingai/tessera/commit/568949f569b0ba67b2229d332df3e6bf243b1ed6))
+* **cuda-attention:** batch FP8 MLA pointer resolution across warps and optimize MXFP8 softmax ([#2814](https://github.com/kindlingai/tessera/issues/2814)) ([45a1228](https://github.com/kindlingai/tessera/commit/45a1228bcefa57f0b0ac2269bd94afccc50fe58c))
+* **cuda-attention:** batch FP8 pointer resolution and optimize MXFP8 softmax in mla64 ([#2821](https://github.com/kindlingai/tessera/issues/2821)) ([d962632](https://github.com/kindlingai/tessera/commit/d962632b76cdf465169014ff66cb5bc10d65d79a))
+* **cuda-attention:** optimize mla64 MXFP8 pipeline and gate sm_121 multi-row on context length ([#2809](https://github.com/kindlingai/tessera/issues/2809)) ([046ea79](https://github.com/kindlingai/tessera/commit/046ea79705471e9f337ae2dd762f019c163680ba))
+* **cuda-attention:** pre-resolve FP8 KV pointers, overlap rope staging, and pack Q scales ([#2804](https://github.com/kindlingai/tessera/issues/2804)) ([4ccb83a](https://github.com/kindlingai/tessera/commit/4ccb83a9c0c3ccda2713b0b0a44f59b99349b549))
+* **cuda-dflash:** fix split-K partial load accounting in cuda_mxfp8_verify ([#2820](https://github.com/kindlingai/tessera/issues/2820)) ([e7bea85](https://github.com/kindlingai/tessera/commit/e7bea85ef3d48a076f8a493546744b9cac61879f))
+* **cuda-head:** split tm_swiglu gate and up projections across grid.x when split-K is active ([#2811](https://github.com/kindlingai/tessera/issues/2811)) ([dc963a3](https://github.com/kindlingai/tessera/commit/dc963a3ba7e4e08c23a45045770cda190be03ed1))
+* **cuda-kernels:** 12-bit pass-0 radix, warp-shuffle find, and warp-atomic gather in fast_top_k ([#2797](https://github.com/kindlingai/tessera/issues/2797)) ([2863977](https://github.com/kindlingai/tessera/commit/2863977dca6c401bdbee90dacea960022c888813))
+* **cuda-kernels:** add 512-thread 2-CTA wide-row top-k path for sm_121 ([#2825](https://github.com/kindlingai/tessera/issues/2825)) ([254589c](https://github.com/kindlingai/tessera/commit/254589c5451df5c7074124478a5d209dec23b035))
+* **cuda-linear:** add coalesced warp-dot cuda_batched matmul kernel ([#2815](https://github.com/kindlingai/tessera/issues/2815)) ([eb7edc9](https://github.com/kindlingai/tessera/commit/eb7edc9e6c2fec1da8d6da4e3a2318988bb8a1f1))
+* **cuda-linear:** halve barriers and overlap inline X quant in cmx_128_inline_loop ([#2803](https://github.com/kindlingai/tessera/issues/2803)) ([2449726](https://github.com/kindlingai/tessera/commit/2449726dfa9ef4210ef06c4db2d1e193d87201f8))
+* **cuda-rocm-trellis:** skip split-K on sm_121 decode when ob &gt;= 48 ([#2813](https://github.com/kindlingai/tessera/issues/2813)) ([a35c263](https://github.com/kindlingai/tessera/commit/a35c26308ee5a805df340dd26e8b85a06667e4be))
+* **cuda-trellis:** enable in-L2 fused-cast and swizzle 4 for sm_121 MoE prefill ([#2823](https://github.com/kindlingai/tessera/issues/2823)) ([f127679](https://github.com/kindlingai/tessera/commit/f1276794737130b55bfa357e7195345412aafb09))
+* **cuda-trellis:** enable single-OB MoE prefill down when down_pre fits sm_121 L2 ([#2817](https://github.com/kindlingai/tessera/issues/2817)) ([12f185a](https://github.com/kindlingai/tessera/commit/12f185a27bb40bcf2a5bc843699cc909fdb3686d))
+* **rules:** unroll multi-row BF16 GEMV weight loads 2x on CUDA ([#2818](https://github.com/kindlingai/tessera/issues/2818)) ([6f0ec7a](https://github.com/kindlingai/tessera/commit/6f0ec7ac0cc18a370fbab5423c94f8adfce7140b))
+
 ## [0.6.10](https://github.com/kindlingai/tessera/compare/v0.6.9...v0.6.10) (2026-12-10)
 
 
