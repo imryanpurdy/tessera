@@ -153,12 +153,12 @@ fn attend_source(k: &SplitAttend) -> Source {
     } else if k.is_kv3() {
         defs.push(("MLA64_KV3", 1));
     }
-    if k.rot_q {
-        defs.push(("MLA_ROT_Q", 1));
-    }
-    if k.rot_out {
-        defs.push(("MLA_ROT_OUT", 1));
-    }
+    let flags = [
+        (k.rot_q, "MLA_ROT_Q"),
+        (k.rot_out, "MLA_ROT_OUT"),
+        (k.fp8_db, "MLA_FP8_DB"),
+    ];
+    defs.extend(flags.into_iter().filter(|f| f.0).map(|(_, n)| (n, 1)));
     attend_entry(
         k.entry,
         k.kind.is_wide(),
@@ -178,7 +178,7 @@ fn attend_source(k: &SplitAttend) -> Source {
     order = Order::PerConfig,
     source = attend_source(self),
     launches = attend_launches,
-    load = attend_load, load_key = tessera_lower::load_key(((self.kind, self.rows, self.heads, self.kv_heads, self.out_width, self.keys), (self.context, self.kept.name(), self.picks, self.from_list, self.has_sinks), (self.scale.to_bits(), self.window, self.splits, self.min_blocks, self.kv_form.name(), self.entry, self.stage.is_some(), self.q_split), (self.x_bf16, self.y_bf16, self.rot_q, self.rot_out))),
+    load = attend_load, load_key = tessera_lower::load_key(((self.kind, self.rows, self.heads, self.kv_heads, self.out_width, self.keys), (self.context, self.kept.name(), self.picks, self.from_list, self.has_sinks), (self.scale.to_bits(), self.window, self.splits, self.min_blocks, self.kv_form.name(), self.entry, self.stage.is_some(), self.q_split), (self.x_bf16, self.y_bf16, self.rot_q, self.rot_out, self.fp8_db))),
     unproven,
 )]
 struct SplitAttend {
@@ -201,6 +201,7 @@ struct SplitAttend {
     y_bf16: bool,
     rot_q: bool,
     rot_out: bool,
+    fp8_db: bool,
     kv_form: &'static dyn Stored,
     entry: &'static str,
     stage: Option<(usize, usize)>,
@@ -262,11 +263,12 @@ fn attend_needs(k: &SplitAttend) -> Needs {
     } else {
         k.kind.dynamic_smem()
     };
+    let smem = if k.fp8_db { 47_984 } else { k.kind.smem() };
     Needs {
         dynamic_shared,
         fp16_tile: true,
         mxfp8_tile: is_i4_32(k.entry),
-        ..needs(Backend::Cuda, k.kind.smem(), k.threads())
+        ..needs(Backend::Cuda, smem, k.threads())
     }
 }
 
@@ -640,6 +642,7 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
     let stage = (matches!(kind, AttendKind::Mla | AttendKind::Mla64) && a.picked)
         .then(|| StageHost::plan(tune, rows, keys, context, kept, picks, window, kv_form))
         .flatten();
+    let fp8_db = fp8_q && !kind.is_wide() && kv == "fp8" && out_width == MLA_LATENT;
     let attend = SplitAttend {
         kind,
         rows,
@@ -660,6 +663,7 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
         y_bf16: splits == 1 && y_bf16,
         rot_q,
         rot_out: splits == 1 && rot_out,
+        fp8_db: fp8_db && rows <= tune.fp8_db_max_rows(),
         kv_form,
         entry,
         stage: stage.map(|(s, _)| (s.ids_off, s.kv_off)),

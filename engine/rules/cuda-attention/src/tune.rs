@@ -20,6 +20,7 @@ tessera_registry::knob_table! {
     reduce_min_blocks, knob 1..=16, unset;
     reduce_threads = 160, knob 32..=1024;
     fp8_q = 0, knob 0..=1;
+    fp8_db_max_rows = 32, knob 0..=4096;
     i4_v512_min_rows = 16, knob 1..=128;
     i4_wide_min_heads = 32, knob 32..=128;
     host_stage_min_rows = 16, knob 0..=4096;
@@ -145,6 +146,13 @@ impl<'a> AttendTune<'a> {
             Self::Mla(t) => t.fp8_q() != 0,
             Self::Mla64(t) => t.fp8_q() != 0,
             _ => false,
+        }
+    }
+
+    pub(super) fn fp8_db_max_rows(self) -> usize {
+        match self {
+            Self::Mla(t) => t.fp8_db_max_rows(),
+            _ => 0,
         }
     }
 

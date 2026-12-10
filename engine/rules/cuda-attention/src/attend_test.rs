@@ -304,6 +304,10 @@ fn mla_fp8_opt() {
         ] {
             assert_eq!(entry_of(&ring_tree(gr, dev, rows), check), want);
         }
+        let db4 = draft_out(&ring_tree(&g, &opt, 4), m);
+        let sb64 = draft_out(&ring_tree(&g, &opt, 64), m);
+        assert!(draft_cuda_text(&db4[0]).contains("#define MLA_FP8_DB 1"));
+        assert!(!draft_cuda_text(&sb64[0]).contains("#define MLA_FP8_DB 1"));
         let nope16 = "tessera_mla_attend_nope_int4_v512";
         for (gr, w32, w16) in [
             (&g, MLA_I4_32_ENTRY, "tessera_mla_attend_int4_v512"),
