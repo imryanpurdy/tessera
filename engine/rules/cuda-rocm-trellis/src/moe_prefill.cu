@@ -284,9 +284,11 @@ extern "C" __global__ __launch_bounds__(PF_THREADS, PF_PREP_BLK) void PF_FN(pf_p
         prim::block_sync();
         u32 n_v4 = cnt * (PF_TILE >> 2u), off_v4 = t0 * (PF_TILE >> 2u);
         uint4 *dst0 = reinterpret_cast<uint4*>(base_out) + off_v4, *dst1 = reinterpret_cast<uint4*>(base_out + PF_STRIDE) + off_v4;
-        for (u32 i = tid; i < n_v4; i += 256u) {
-            trellis::store_cs_v4(dst0 + i, reinterpret_cast<const uint4*>(btab[0])[i]);
-            trellis::store_cs_v4(dst1 + i, reinterpret_cast<const uint4*>(btab[1])[i]);
+        for (u32 i = tid; i < 2u * n_v4; i += 256u) {
+            u32 s = i >= n_v4 ? 1u : 0u;
+            u32 idx = s ? (i - n_v4) : i;
+            trellis::store_cs_v4((s ? dst1 : dst0) + idx,
+                                 reinterpret_cast<const uint4*>(btab[s])[idx]);
         }
     }
 }
