@@ -289,15 +289,17 @@ fn cuda_conv_commit_sentinel() {
     let g = graph_with(64, 4, 1, false, 0, false);
     for (rows, want_name, peek_launches) in [
         (32u64, "conv_rows_cuda", 1usize),
-        (128, "conv_span_cuda", 2),
+        (128, "conv_span_cuda", 1),
     ] {
         let peek_sizes = [(Seqs, 4), (Rows, rows), (PEEK, 1)];
         let plan = lower(&g, 0, &peek_sizes, &dev).unwrap();
+        assert_eq!(plan.promotes, 0);
         let peek_step = plan
             .steps
             .iter()
             .find(|s| s.kernel.name() == want_name)
             .expect("peek cuda conv");
+        assert!(peek_step.kernel.no_spare());
         assert_eq!(peek_step.kernel.launches(peek_step).len(), peek_launches);
         let cmt_steps = &plan.steps[plan.commit()];
         let cmt_step = cmt_steps

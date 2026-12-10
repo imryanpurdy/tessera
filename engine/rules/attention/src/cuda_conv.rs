@@ -88,7 +88,7 @@ fn form_bf16(form: &dyn Stored) -> Option<bool> {
     load = conv_load,
     load_key = load_key((
         self.span,
-        self.keeping == Keeping::Commits,
+        (self.keeping == Keeping::Commits, self.keeping == Keeping::Peeks),
         self.seqs,
         self.rows,
         self.width,
@@ -101,6 +101,7 @@ fn form_bf16(form: &dyn Stored) -> Option<bool> {
         (self.warps, self.rtile, self.min_blocks),
     )),
     commit = conv_commit,
+    no_spare,
     pdl,
 )]
 struct CudaConv {
@@ -319,10 +320,10 @@ fn conv_launches(k: &CudaConv, step: &Step) -> Vec<Launch> {
         Arg::count(post_arg),
     ];
     if !k.span {
-        // Stores and Peeks both write outputs and `keep`.
+        // Mode 1 skips state writes on Peeks.
         let c_blocks = k.width.div_ceil(ROWS_THREADS * 4);
         let across = c_blocks * if rows.most() == 1 { 1 } else { k.seqs };
-        base.push(Arg::count(0usize));
+        base.push(Arg::count(usize::from(k.keeping == Keeping::Peeks)));
         return vec![Launch {
             args: base,
             shape: grid(across, ROWS_THREADS),
@@ -345,10 +346,10 @@ fn conv_launches(k: &CudaConv, step: &Step) -> Vec<Launch> {
         args: state_args,
         shape: grid(k.seqs * c_blocks, threads),
     };
-    if k.keeping == Keeping::Commits {
-        vec![st]
-    } else {
-        vec![out, st]
+    match k.keeping {
+        Keeping::Commits => vec![st],
+        Keeping::Peeks => vec![out],
+        Keeping::Stores => vec![out, st],
     }
 }
 

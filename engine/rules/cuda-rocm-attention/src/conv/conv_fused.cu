@@ -286,17 +286,19 @@ extern "C" __global__ CF_BOUNDS void NAME(                                      
 CF_COMMIT_PAIR(cf_row1_commit, false)
 CF_COMMIT_PAIR(cf_rows_commit, true)
 
-#define CF_FUSED_ENTRY(NAME, W_BF16, POST_RMS, ROWS, IO_BF16)                                      \
+#define CF_FUSED_ENTRY(NAME, W_BF16, POST_RMS, ROWS, IO_BF16, PEEK)                                \
 extern "C" __global__ CF_BOUNDS void NAME(                                                         \
     const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ slots,          \
     const u32* __restrict__ positions, const float* state, float* __restrict__ out, float* keep,   \
     float eps, float scale, u32 rows, u32 seqs, u32 width, u32 taps, u32 dilation, u32 rms_dim) {  \
     TESSERA_PDL();                                                                                 \
-    fused_body<W_BF16, POST_RMS, ROWS, IO_BF16>(                                                   \
+    fused_body<W_BF16, POST_RMS, ROWS, IO_BF16, false, PEEK>(                                      \
         x, w, slots, positions, state, out, keep, eps, scale, rows, seqs, width, taps, dilation,   \
         rms_dim, blockIdx.x);                                                                      \
 }
-#define CF_FUSED_PAIR(B, W, P, R) CF_FUSED_ENTRY(B, W, P, R, false) CF_FUSED_ENTRY(B##_io, W, P, R, true)
+#define CF_FUSED_PAIR(B, W, P, R)                                                                  \
+    CF_FUSED_ENTRY(B, W, P, R, false, false) CF_FUSED_ENTRY(B##_io, W, P, R, true, false)          \
+    CF_FUSED_ENTRY(B##_peek, W, P, R, false, true) CF_FUSED_ENTRY(B##_peek_io, W, P, R, true, true)
 
 CF_FUSED_PAIR(cf_row1_silu_f32, false, false, false)
 CF_FUSED_PAIR(cf_row1_silu_bf16, true, false, false)
@@ -307,18 +309,20 @@ CF_FUSED_PAIR(cf_rows_silu_bf16, true, false, true)
 CF_FUSED_PAIR(cf_rows_rms_f32, false, true, true)
 CF_FUSED_PAIR(cf_rows_rms_bf16, true, true, true)
 
-#define CF_BFUSED_ENTRY(NAME, W_BF16, ROWS, IO_BF16)                                               \
+#define CF_BFUSED_ENTRY(NAME, W_BF16, ROWS, IO_BF16, PEEK)                                         \
 extern "C" __global__ CF_BOUNDS void NAME(                                                         \
     const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ slots,          \
     const u32* __restrict__ positions, const float* state, float* __restrict__ out, float* keep,   \
     float eps, float scale, u32 rows, u32 seqs, u32 width, u32 taps, u32 dilation, u32 rms_dim,    \
     const u8* __restrict__ bias, u32 b_mode) {                                                     \
     TESSERA_PDL();                                                                                 \
-    fused_body<W_BF16, false, ROWS, IO_BF16, true>(                                                \
+    fused_body<W_BF16, false, ROWS, IO_BF16, true, PEEK>(                                          \
         x, w, slots, positions, state, out, keep, eps, scale, rows, seqs, width, taps, dilation,   \
         rms_dim, blockIdx.x, bias, b_mode);                                                        \
 }
-#define CF_BFUSED_PAIR(B, W, R) CF_BFUSED_ENTRY(B, W, R, false) CF_BFUSED_ENTRY(B##_io, W, R, true)
+#define CF_BFUSED_PAIR(B, W, R)                                                                    \
+    CF_BFUSED_ENTRY(B, W, R, false, false) CF_BFUSED_ENTRY(B##_io, W, R, true, false)              \
+    CF_BFUSED_ENTRY(B##_peek, W, R, false, true) CF_BFUSED_ENTRY(B##_peek_io, W, R, true, true)
 
 CF_BFUSED_PAIR(cf_row1_bsilu_f32, false, false)
 CF_BFUSED_PAIR(cf_row1_bsilu_bf16, true, false)

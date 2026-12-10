@@ -61,24 +61,53 @@ fn bias_mode(form: Option<&'static dyn Stored>) -> usize {
     form.map_or(0, |f| if f.name() == "bf16" { 2 } else { 1 })
 }
 
-fn pick_entry(m: bool, commit: bool, bf16: bool, rms: bool, io: bool, bias: bool) -> &'static str {
-    let pair = match (m, commit, bias, rms, bf16) {
-        (false, true, _, _, _) => ["cf_row1_commit", "cf_row1_commit_io"],
-        (true, true, _, _, _) => ["cf_rows_commit", "cf_rows_commit_io"],
-        (false, false, false, false, false) => ["cf_row1_silu_f32", "cf_row1_silu_f32_io"],
-        (false, false, false, false, true) => ["cf_row1_silu_bf16", "cf_row1_silu_bf16_io"],
-        (false, false, false, true, false) => ["cf_row1_rms_f32", "cf_row1_rms_f32_io"],
-        (false, false, false, true, true) => ["cf_row1_rms_bf16", "cf_row1_rms_bf16_io"],
-        (true, false, false, false, false) => ["cf_rows_silu_f32", "cf_rows_silu_f32_io"],
-        (true, false, false, false, true) => ["cf_rows_silu_bf16", "cf_rows_silu_bf16_io"],
-        (true, false, false, true, false) => ["cf_rows_rms_f32", "cf_rows_rms_f32_io"],
-        (true, false, false, true, true) => ["cf_rows_rms_bf16", "cf_rows_rms_bf16_io"],
-        (false, false, true, _, false) => ["cf_row1_bsilu_f32", "cf_row1_bsilu_f32_io"],
-        (false, false, true, _, true) => ["cf_row1_bsilu_bf16", "cf_row1_bsilu_bf16_io"],
-        (true, false, true, _, false) => ["cf_rows_bsilu_f32", "cf_rows_bsilu_f32_io"],
-        (true, false, true, _, true) => ["cf_rows_bsilu_bf16", "cf_rows_bsilu_bf16_io"],
-    };
-    pair[usize::from(io)]
+fn pick_entry(
+    m: bool,
+    keeping: Keeping,
+    bf16: bool,
+    rms: bool,
+    io: bool,
+    bias: bool,
+) -> &'static str {
+    const COMMIT: [[&str; 2]; 2] = [
+        ["cf_row1_commit", "cf_row1_commit_io"],
+        ["cf_rows_commit", "cf_rows_commit_io"],
+    ];
+    const FWD: [[&str; 2]; 24] = [
+        ["cf_row1_silu_f32", "cf_row1_silu_f32_io"],
+        ["cf_row1_silu_f32_peek", "cf_row1_silu_f32_peek_io"],
+        ["cf_row1_silu_bf16", "cf_row1_silu_bf16_io"],
+        ["cf_row1_silu_bf16_peek", "cf_row1_silu_bf16_peek_io"],
+        ["cf_row1_rms_f32", "cf_row1_rms_f32_io"],
+        ["cf_row1_rms_f32_peek", "cf_row1_rms_f32_peek_io"],
+        ["cf_row1_rms_bf16", "cf_row1_rms_bf16_io"],
+        ["cf_row1_rms_bf16_peek", "cf_row1_rms_bf16_peek_io"],
+        ["cf_row1_bsilu_f32", "cf_row1_bsilu_f32_io"],
+        ["cf_row1_bsilu_f32_peek", "cf_row1_bsilu_f32_peek_io"],
+        ["cf_row1_bsilu_bf16", "cf_row1_bsilu_bf16_io"],
+        ["cf_row1_bsilu_bf16_peek", "cf_row1_bsilu_bf16_peek_io"],
+        ["cf_rows_silu_f32", "cf_rows_silu_f32_io"],
+        ["cf_rows_silu_f32_peek", "cf_rows_silu_f32_peek_io"],
+        ["cf_rows_silu_bf16", "cf_rows_silu_bf16_io"],
+        ["cf_rows_silu_bf16_peek", "cf_rows_silu_bf16_peek_io"],
+        ["cf_rows_rms_f32", "cf_rows_rms_f32_io"],
+        ["cf_rows_rms_f32_peek", "cf_rows_rms_f32_peek_io"],
+        ["cf_rows_rms_bf16", "cf_rows_rms_bf16_io"],
+        ["cf_rows_rms_bf16_peek", "cf_rows_rms_bf16_peek_io"],
+        ["cf_rows_bsilu_f32", "cf_rows_bsilu_f32_io"],
+        ["cf_rows_bsilu_f32_peek", "cf_rows_bsilu_f32_peek_io"],
+        ["cf_rows_bsilu_bf16", "cf_rows_bsilu_bf16_io"],
+        ["cf_rows_bsilu_bf16_peek", "cf_rows_bsilu_bf16_peek_io"],
+    ];
+    if keeping == Keeping::Commits {
+        return COMMIT[usize::from(m)][usize::from(io)];
+    }
+    let kind = if bias { 2 } else { usize::from(rms) };
+    let idx = usize::from(m) * 12
+        + kind * 4
+        + (usize::from(bf16) << 1)
+        + usize::from(keeping == Keeping::Peeks);
+    FWD[idx][usize::from(io)]
 }
 
 /// Multi-row launches run one CTA row per slot.
@@ -144,11 +173,13 @@ fn walk_load(blocks: usize, rows: Extent, seqs: usize, reads: Vec<f64>, written:
     launches = fused_launches,
     load = fused_load,
     load_key = load_key((
-        self.keeping == Keeping::Commits, self.seqs, self.rows, self.width, self.taps,
+        (self.keeping == Keeping::Commits, self.keeping == Keeping::Peeks),
+        self.seqs, self.rows, self.width, self.taps,
         self.dilation, self.rms_dim, self.w_form.name(), bias_mode(self.bias_form),
         self.io_bf16, self.rocm, self.bound,
     )),
     commit = fused_commit,
+    no_spare,
     pdl,
 )]
 struct ConvFused {
@@ -171,7 +202,7 @@ struct ConvFused {
 fn fused_source(k: &ConvFused) -> Source {
     let entry = pick_entry(
         multi(k.rows),
-        k.keeping == Keeping::Commits,
+        k.keeping,
         k.w_form.name() == "bf16",
         k.rms_dim > 0,
         k.io_bf16,
@@ -210,21 +241,22 @@ fn fused_commit(k: &ConvFused) -> Option<KernelRef> {
 fn conv_load(
     blocks: usize,
     rows: Extent,
-    seqs: usize,
-    width: usize,
-    hist: usize,
+    [seqs, width, hist]: [usize; 3],
     w_bytes: f64,
     io_bf16: bool,
+    keeping: Keeping,
 ) -> Option<Load> {
     let row_bytes = (if io_bf16 { 2 } else { 4 } * rows.most() * width) as f64;
     let state_bytes = (4 * hist * width * rows.most().min(seqs)) as f64;
-    Some(walk_load(
-        blocks,
-        rows,
-        seqs,
-        vec![row_bytes + state_bytes, w_bytes],
-        row_bytes + state_bytes,
-    ))
+    let (reads, written) = match keeping {
+        Keeping::Stores => (
+            vec![row_bytes + state_bytes, w_bytes],
+            row_bytes + state_bytes,
+        ),
+        Keeping::Peeks => (vec![row_bytes + state_bytes, w_bytes], row_bytes),
+        Keeping::Commits => (vec![row_bytes + state_bytes], state_bytes),
+    };
+    Some(walk_load(blocks, rows, seqs, reads, written))
 }
 
 fn fused_load(k: &ConvFused, _: usize) -> Option<Load> {
@@ -232,11 +264,10 @@ fn fused_load(k: &ConvFused, _: usize) -> Option<Load> {
     conv_load(
         k.width.div_ceil(CHANNELS_PER_CTA),
         k.rows,
-        k.seqs,
-        k.width,
-        (k.taps - 1) * k.dilation,
+        [k.seqs, k.width, (k.taps - 1) * k.dilation],
         (k.w_form.bytes(k.width * k.taps) + b_bytes) as f64,
         k.io_bf16,
+        k.keeping,
     )
 }
 
@@ -522,11 +553,10 @@ fn tri_load(k: &ConvTri, _: usize) -> Option<Load> {
     conv_load(
         blocks,
         k.rows,
-        k.seqs,
-        total_w,
-        (k.taps - 1) * k.dilation,
+        [k.seqs, total_w, (k.taps - 1) * k.dilation],
         w_bytes,
         k.io_bf16,
+        k.keeping,
     )
 }
 

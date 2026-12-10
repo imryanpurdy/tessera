@@ -11,7 +11,7 @@ use tessera_graph::DimName::{Hidden, Rows, Seqs};
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Backend, Device, PEEK, Pins, Shape, Source, lower};
+use tessera_lower::{Arg, Backend, Device, PEEK, Pins, Shape, Source, lower};
 use tessera_run::open;
 use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, max_abs_diff};
@@ -284,20 +284,44 @@ fn conv_knobs_bf16_parity() {
         (&bf16_dev, 1, "cc_commit32_io", 2),
     ] {
         let plan = lower(&g_silu, 0, &[(Seqs, 4), (Rows, rows), (PEEK, 1)], dev).unwrap();
+        assert_eq!(plan.promotes, 0);
         let st = plan
             .steps
             .iter()
             .find(|s| s.kernel.name() == "conv_rows_cuda")
             .unwrap();
+        assert!(st.kernel.no_spare());
         let cs = &plan.steps[plan.commit().start];
         assert_eq!(cuda_src(cs.kernel.source()).0, want);
         assert_eq!(st.kernel.load(0).unwrap().threads, across * 32);
+        let st_l = st.kernel.launches(st);
+        assert_eq!(st_l[0].args.last(), Some(&Arg::count(1)));
         for s in [st, cs] {
             assert!(
                 matches!(s.kernel.launches(s)[0].shape, Shape::Grid { across: a, .. } if a == across)
             );
         }
     }
+    // Span PEEK runs output only in place.
+    let pk_sp = lower(&g_silu, 0, &[(Seqs, 4), (Rows, 80), (PEEK, 1)], &f32_dev).unwrap();
+    assert_eq!(pk_sp.promotes, 0);
+    let sp_st = pk_sp
+        .steps
+        .iter()
+        .find(|s| s.kernel.name() == "conv_span_cuda")
+        .unwrap();
+    let sp_cs = &pk_sp.steps[pk_sp.commit().start];
+    assert!(sp_st.kernel.no_spare());
+    assert_eq!(sp_st.kernel.launches(sp_st).len(), 1);
+    assert_eq!(sp_cs.kernel.launches(sp_cs).len(), 1);
+    assert_eq!(
+        sp_st.kernel.launches(sp_st)[0].args.last(),
+        Some(&Arg::count(0))
+    );
+    assert_eq!(
+        sp_cs.kernel.launches(sp_cs)[0].args.last(),
+        Some(&Arg::count(1))
+    );
 
     let Some(settings) = cuda_settings() else {
         return;

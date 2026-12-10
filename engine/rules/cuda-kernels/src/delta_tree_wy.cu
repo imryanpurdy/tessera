@@ -45,21 +45,24 @@ TESSERA_FN u32 twy_sw16(u32 r, u32 cu) { return cu ^ (((r >> 1u) & 3u) << 2u); }
 TESSERA_FN u32 twy_sw8(u32 r, u32 cu) { return cu ^ (((r >> 2u) & 1u) << 2u); }
 TESSERA_FN u32 twy_sw32(u32 r, u32 c) { return c ^ r; }
 
-// 32-row WY shared workspace (32,944 B).
+// 32-row WY shared workspace (32,768 B, 3 CTAs/SM).
 struct alignas(16) TwySmem {
-    u32 row_idx[TWY_CHUNK], meta[12], buf_k[TWY_CHUNK][TWY_STRIDE_K];
+    u32 buf_k[TWY_CHUNK][TWY_STRIDE_K];
     union {
         u32 buf_q[TWY_CHUNK][TWY_STRIDE_K];
         struct { float rhs[TWY_CHUNK][16], pad[TWY_CHUNK][16]; u32 u_hilo[2][32][TWY_STRIDE_U]; } solve;
         struct { float q[TWY_DK], k[TWY_DK], v[32], pred[4][32], out[4][32]; } seq;
     } work_a;
-    union { struct { float L[TWY_CHUNK][TWY_CHUNK], CQ[TWY_CHUNK][TWY_CHUNK]; } tri; u32 kdec_hi[TWY_DK][TWY_STRIDE_U]; } work_lcq;
+    union {
+        struct { float L[TWY_CHUNK][TWY_CHUNK]; union { float CQ[TWY_CHUNK][TWY_CHUNK]; u32 CQ_u[TWY_CHUNK][TWY_CHUNK]; }; } tri;
+        u32 kdec_hi[TWY_DK][TWY_STRIDE_U];
+    } work_lcq;
     union {
         u32 buf_s[2][16][TWY_STRIDE_K], kdec_lo[TWY_DK][TWY_STRIDE_U];
         struct { u32 l_hi[TWY_CHUNK][TWY_STRIDE_U], l_lo[TWY_CHUNK][TWY_STRIDE_U], cq_bf[TWY_CHUNK][TWY_STRIDE_U], rhs_hilo[2][16][TWY_STRIDE_U]; } tc;
     } wb;
 };
-static_assert(sizeof(TwySmem) == 32944u, "TwySmem size");
+static_assert(sizeof(TwySmem) == 32768u, "TwySmem size");
 // 32-row, 32-col Mamba-2 SSD shared workspace (29,360 B).
 struct alignas(16) SsdSmem {
     u32 row_idx[TWY_CHUNK], meta[12], buf_k[TWY_CHUNK][TWY_STRIDE_K], buf_q[TWY_CHUNK][TWY_STRIDE_K];
@@ -84,6 +87,15 @@ template <> struct TwySmemSel<true> { using type = TwyCommitSmem; };
 TESSERA_FN float& twy_aux(TwySmem& sm, u32 b, u32 i) { return sm.work_lcq.tri.CQ[(b << 1u) + (i >> 4u)][16u + (i & 15u)]; }
 TESSERA_FN float& twy_aux(SsdSmem& sm, u32 b, u32 i) { return sm.aux[b][i]; }
 TESSERA_FN float& twy_aux(TwyCommitSmem& sm, u32 b, u32 i) { return sm.aux[b][i]; }
+TESSERA_FN u32& twy_row(TwySmem& sm, u32 i) { return sm.work_lcq.tri.CQ_u[8u + (i >> 4u)][16u + (i & 15u)]; }
+TESSERA_FN u32 twy_row(const TwySmem& sm, u32 i) { return sm.work_lcq.tri.CQ_u[8u + (i >> 4u)][16u + (i & 15u)]; }
+TESSERA_FN u32& twy_row(SsdSmem& sm, u32 i) { return sm.row_idx[i]; }
+TESSERA_FN u32 twy_row(const SsdSmem& sm, u32 i) { return sm.row_idx[i]; }
+TESSERA_FN u32& twy_row(TwyCommitSmem& sm, u32 i) { return sm.row_idx[i]; }
+TESSERA_FN u32 twy_row(const TwyCommitSmem& sm, u32 i) { return sm.row_idx[i]; }
+TESSERA_FN u32* twy_meta(TwySmem& sm) { return &sm.work_lcq.tri.CQ_u[10u][16u]; }
+TESSERA_FN u32* twy_meta(SsdSmem& sm) { return sm.meta; }
+TESSERA_FN u32* twy_meta(TwyCommitSmem& sm) { return sm.meta; }
 TESSERA_FN auto twy_mat_l(TwySmem& sm) -> float (&)[TWY_CHUNK][TWY_CHUNK] { return sm.work_lcq.tri.L; }
 TESSERA_FN auto twy_mat_l(TwyCommitSmem& sm) -> float (&)[TWY_CHUNK][TWY_CHUNK] { return sm.lu.L; }
 TESSERA_FN auto twy_rhs(TwySmem& sm) -> float (&)[TWY_CHUNK][16] { return sm.work_a.solve.rhs; }
@@ -112,41 +124,42 @@ TESSERA_FN bool twy_slot_hit(const u32* slots, u32 rows, u32 s, u32 tid) {
     for (u32 r = tid; r < rows; r += TWY_THREADS) if (slots[r] == s) { hit = true; break; }
     return __syncthreads_or(hit ? 1 : 0) != 0;
 }
-TESSERA_FN void twy_scan_chunk(const u32* slots, const u32* positions, u32 rows, u32 s, u32 row_idx[TWY_CHUNK], u32 meta[12], u32 warp, u32 lane) {
-    u32 cursor = meta[7];
+template <typename Smem>
+TESSERA_FN void twy_scan_chunk(const u32* slots, const u32* positions, u32 rows, u32 s, Smem& sm, u32 cursor, u32 l_loaded, u32 l_prev, u32 warp, u32 lane) {
+    u32* meta = twy_meta(sm);
     if (warp == 0u) {
         bool fast = false;
         if (cursor + TWY_CHUNK <= rows) {
-            u32 sl = slots[cursor + lane], po = positions[cursor + lane], prev_po = __shfl_up_sync(0xFFFFFFFFu, po, 1), l_loaded = meta[4];
-            if (__all_sync(0xFFFFFFFFu, ((sl == s) && (lane == 0u ? (l_loaded == 0u || (po != 0u && po != meta[5])) : (po != 0u && po != prev_po))) ? 1 : 0)) {
-                row_idx[lane] = cursor + lane;
-                if (lane == TWY_CHUNK - 1u) meta[8] = po;
+            u32 sl = slots[cursor + lane], po = positions[cursor + lane], prev_po = __shfl_up_sync(0xFFFFFFFFu, po, 1);
+            if (__all_sync(0xFFFFFFFFu, ((sl == s) && (lane == 0u ? (l_loaded == 0u || (po != 0u && po != l_prev)) : (po != 0u && po != prev_po))) ? 1 : 0)) {
+                twy_row(sm, lane) = cursor + lane;
+                if (lane == TWY_CHUNK - 1u) meta[4] = po;
                 if (lane == 0u) { meta[0] = TWY_CHUNK; meta[1] = cursor + TWY_CHUNK; meta[2] = (l_loaded == 0u) ? ((po == 0u) ? 2u : 1u) : 0u; meta[3] = 0xFFFFFFFFu; }
                 fast = true;
             }
         }
         if (!fast && lane == 0u) {
-            u32 c = 0u, cur = cursor, act = 0u, l_loaded = meta[4], l_prev = meta[5], l_dup = 0xFFFFFFFFu;
+            u32 c = 0u, cur = cursor, act = 0u, ld = l_loaded, pv = l_prev, l_dup = 0xFFFFFFFFu;
             while (cur < rows && c < TWY_CHUNK) {
                 if (slots[cur] != s) { cur++; continue; }
                 u32 po = positions[cur];
-                if (l_loaded == 0u) { l_loaded = 1u; act = (po == 0u) ? 2u : 1u; }
-                else if (po == l_prev) { if (c > 0u) break; l_dup = cur; cur++; break; }
+                if (ld == 0u) { ld = 1u; act = (po == 0u) ? 2u : 1u; }
+                else if (po == pv) { if (c > 0u) break; l_dup = cur; cur++; break; }
                 else if (po == 0u) { if (c > 0u) break; act = 2u; }
-                row_idx[c++] = cur++; l_prev = po;
+                twy_row(sm, c++) = cur++; pv = po;
             }
-            meta[0] = c; meta[1] = cur; meta[2] = act; meta[3] = l_dup; meta[8] = l_prev;
+            meta[0] = c; meta[1] = cur; meta[2] = act; meta[3] = l_dup; meta[4] = pv;
         }
     }
     __syncthreads();
 }
-TESSERA_FN void twy_copy_dup(void* out, u32 dup_r, u32 pr, u32 heads, u32 h, u32 width, u32 v_base, u32 vtile, u32 o_fmt, u32 tid, u32 meta[12]) {
+TESSERA_FN void twy_copy_dup(void* out, u32 dup_r, u32 pr, u32 heads, u32 h, u32 width, u32 v_base, u32 vtile, u32 o_fmt, u32 tid) {
     if (tid < vtile && v_base + tid < width) twy_copy_io(out, (u64(dup_r) * u64(heads) + u64(h)) * u64(width) + u64(v_base + tid), (pr != 0xFFFFFFFFu) ? ((u64(pr) * u64(heads) + u64(h)) * u64(width) + u64(v_base + tid)) : 0ull, pr != 0xFFFFFFFFu, o_fmt);
-    __syncthreads(); if (tid == 0u) meta[7] = meta[1]; __syncthreads();
+    __syncthreads();
 }
-template <bool CHECK_Q, bool LOAD_Q = true>
+template <bool CHECK_Q, bool LOAD_Q = true, typename Smem>
 TESSERA_FN bool twy_load_qk(
-    u32 buf_k[TWY_CHUNK][TWY_STRIDE_K], u32 buf_q[TWY_CHUNK][TWY_STRIDE_K], const u32 row_idx[TWY_CHUNK],
+    u32 buf_k[TWY_CHUNK][TWY_STRIDE_K], u32 buf_q[TWY_CHUNK][TWY_STRIDE_K], const Smem& sm,
     const void* q, const void* k, u32 kv_heads, u32 kh, u32 cnt, u32 q_fmt, u32 k_fmt,
     bool bf16_u4, bool f32_f4, u32 tid, u32 klim, float flim) {
     bool bad = false, half = (!LOAD_Q && cnt <= 16u);
@@ -157,7 +170,7 @@ TESSERA_FN bool twy_load_qk(
             u32 lin = tid + (it << 7u), r = lin >> 4u, c4 = lin & 15u;
             uint4 kv = make_uint4(0u, 0u, 0u, 0u), qv = make_uint4(0u, 0u, 0u, 0u);
             if (r < cnt) {
-                u64 idx4 = (u64(row_idx[r]) * u64(kv_heads) + u64(kh)) * 16ull + u64(c4);
+                u64 idx4 = (u64(twy_row(sm, r)) * u64(kv_heads) + u64(kh)) * 16ull + u64(c4);
                 kv = kp4[idx4]; if constexpr (LOAD_Q) qv = qp4[idx4];
                 if (twy_bf16x2_bad(kv.x, klim) || twy_bf16x2_bad(kv.y, klim) || twy_bf16x2_bad(kv.z, klim) || twy_bf16x2_bad(kv.w, klim)) bad = true;
                 if constexpr (LOAD_Q && CHECK_Q) if (twy_bf16x2_bad(qv.x, klim) || twy_bf16x2_bad(qv.y, klim) || twy_bf16x2_bad(qv.z, klim) || twy_bf16x2_bad(qv.w, klim)) bad = true;
@@ -172,7 +185,7 @@ TESSERA_FN bool twy_load_qk(
         for (u32 it = 0u, nit = half ? 4u : 8u; it < nit; it++) {
             u32 lin = tid + (it << 7u), r = lin >> 5u, c4 = lin & 31u, sw0 = (c4 << 1u) ^ ((r & 7u) << 2u);
             if (r < cnt) {
-                u64 off = (u64(row_idx[r]) * u64(kv_heads) + u64(kh)) * 128ull + u64(c4 << 2u);
+                u64 off = (u64(twy_row(sm, r)) * u64(kv_heads) + u64(kh)) * 128ull + u64(c4 << 2u);
                 float4 kv4 = *reinterpret_cast<const float4*>(kf + off);
                 if (!(fabsf(kv4.x) <= flim && fabsf(kv4.y) <= flim && fabsf(kv4.z) <= flim && fabsf(kv4.w) <= flim)) bad = true;
                 buf_k[r][sw0] = twy_pack_bf16(kv4.x, kv4.y); buf_k[r][sw0 + 1u] = twy_pack_bf16(kv4.z, kv4.w);
@@ -189,7 +202,7 @@ TESSERA_FN bool twy_load_qk(
             u32 lin = tid + (it << 7u), r = lin >> 6u, cu = lin & 63u;
             float2 kv = make_float2(0.0f, 0.0f), qv = make_float2(0.0f, 0.0f);
             if (r < cnt) {
-                u64 p_idx = (u64(row_idx[r]) * u64(kv_heads) + u64(kh)) * 64ull + u64(cu);
+                u64 p_idx = (u64(twy_row(sm, r)) * u64(kv_heads) + u64(kh)) * 64ull + u64(cu);
                 kv = twy_load_pair(k, p_idx, k_fmt); if constexpr (LOAD_Q) qv = twy_load_pair(q, p_idx, q_fmt);
                 if (!(fabsf(kv.x) <= flim && fabsf(kv.y) <= flim)) bad = true;
                 if constexpr (LOAD_Q && CHECK_Q) if (!(fabsf(qv.x) <= flim && fabsf(qv.y) <= flim)) bad = true;
@@ -402,9 +415,9 @@ TESSERA_FN void twy_scale_s(float s_reg[2][NT][4], float factor) {
 #pragma unroll
     for (u32 mi = 0u; mi < 2u; mi++) for (u32 ni = 0u; ni < NT; ni++) { s_reg[mi][ni][0] *= factor; s_reg[mi][ni][1] *= factor; s_reg[mi][ni][2] *= factor; s_reg[mi][ni][3] *= factor; }
 }
-struct TwyCtx { u32 s, h, kh, v_base, tid, warp, lane, g, t, wm, wn, q_fmt, k_fmt, v_fmt, g_fmt, r_fmt, o_fmt; bool bf16_u4, f32_f4; u64 state_base; };
+struct TwyCtx { u32 s, h, kh, v_base, tid, warp, lane, g, t, wm, wn, q_fmt, k_fmt, v_fmt, g_fmt, r_fmt, o_fmt, loaded, prev_pos, prev_row, cursor; bool bf16_u4, f32_f4; u64 state_base; };
 template <u32 VTILE, bool COMMIT = false>
-TESSERA_FN bool twy_init_cta(TwyCtx& c, const void* q, const void* k, const u32* slots, u32 meta[12], u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 io_mask) {
+TESSERA_FN bool twy_init_cta(TwyCtx& c, const void* q, const void* k, const u32* slots, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 io_mask) {
     u32 v_tiles = (width + VTILE - 1u) / VTILE, v_tile = blockIdx.x % v_tiles, sh = blockIdx.x / v_tiles;
     c.s = sh / heads; c.h = sh % heads; c.v_base = v_tile * VTILE; c.tid = threadIdx.x;
     if (c.s >= seqs || rows == 0u || !twy_slot_hit(slots, rows, c.s, c.tid)) return false;
@@ -414,20 +427,22 @@ TESSERA_FN bool twy_init_cta(TwyCtx& c, const void* q, const void* k, const u32*
     c.bf16_u4 = (c.k_fmt == 1u && (COMMIT || c.q_fmt == 1u) && (qk_bits & 15ull) == 0ull);
     c.f32_f4 = (c.k_fmt == 0u && (COMMIT || c.q_fmt == 0u) && (qk_bits & 15ull) == 0ull);
     c.state_base = u64(sh) * u64(TWY_DK) * u64(width) + u64(c.v_base);
-    if (c.tid == 0u) { meta[4] = 0u; meta[5] = 0xFFFFFFFFu; meta[6] = 0xFFFFFFFFu; meta[7] = 0u; }
-    __syncthreads(); return true;
+    c.loaded = 0u; c.prev_pos = 0xFFFFFFFFu; c.prev_row = 0xFFFFFFFFu; c.cursor = 0u;
+    return true;
 }
-template <u32 VTILE, u32 NT, bool COMMIT = false>
-TESSERA_FN u32 twy_fetch_chunk(const TwyCtx& c, float s_reg[2][NT][4], const u32* slots, const u32* positions, const float* state, void* out, u32 heads, u32 width, u32 rows, u32 row_idx[TWY_CHUNK], u32 meta[12]) {
-    twy_scan_chunk(slots, positions, rows, c.s, row_idx, meta, c.warp, c.lane);
-    u32 cnt = meta[0], action = meta[2], dup_r = meta[3];
+template <u32 VTILE, u32 NT, bool COMMIT = false, typename Smem>
+TESSERA_FN u32 twy_fetch_chunk(TwyCtx& c, float s_reg[2][NT][4], const u32* slots, const u32* positions, const float* state, void* out, u32 heads, u32 width, u32 rows, Smem& sm) {
+    twy_scan_chunk(slots, positions, rows, c.s, sm, c.cursor, c.loaded, c.prev_pos, c.warp, c.lane);
+    u32* meta = twy_meta(sm);
+    u32 cnt = meta[0], next_cur = meta[1], action = meta[2], dup_r = meta[3], new_prev = meta[4];
     if (dup_r != 0xFFFFFFFFu) {
-        if constexpr (COMMIT) { if (c.tid == 0u) meta[7] = meta[1]; __syncthreads(); }
-        else twy_copy_dup(out, dup_r, meta[6], heads, c.h, width, c.v_base, VTILE, c.o_fmt, c.tid, meta);
+        if constexpr (COMMIT) { __syncthreads(); }
+        else twy_copy_dup(out, dup_r, c.prev_row, heads, c.h, width, c.v_base, VTILE, c.o_fmt, c.tid);
+        c.cursor = next_cur;
         return 0xFFFFFFFFu;
     }
     if (cnt == 0u) return 0u;
-    if (c.tid == 0u) { meta[4] = 1u; meta[5] = meta[8]; meta[6] = row_idx[cnt - 1u]; meta[7] = meta[1]; }
+    c.loaded = 1u; c.prev_pos = new_prev; c.prev_row = twy_row(sm, cnt - 1u); c.cursor = next_cur;
     if (action == 2u) twy_zero_s<NT>(s_reg); else if (action == 1u) twy_load_s<NT>(s_reg, state, c.state_base, width, c.v_base, c.warp, c.g, c.t);
     __syncthreads(); return cnt;
 }
@@ -435,7 +450,7 @@ template <bool SSD, typename Smem>
 TESSERA_FN bool twy_scan_decay_rate(Smem& sm, const void* decay, const void* rate, u32 heads, u32 h, u32 cnt, u32 g_fmt, u32 r_fmt, u32 lane) {
     bool bad = false; float gv = 0.0f, bv = 0.0f;
     if (lane < cnt) {
-        u64 rh = u64(sm.row_idx[lane]) * u64(heads) + u64(h);
+        u64 rh = u64(twy_row(sm, lane)) * u64(heads) + u64(h);
         float raw_g = twy_load_io(decay, rh, g_fmt); bv = twy_load_io(rate, rh, r_fmt);
         if (!(raw_g <= 0.0f) || !(fabsf(bv) <= (SSD ? 1e4f : 16.0f))) bad = true;
         gv = fmaxf(fminf(raw_g, 0.0f), -88.0f);
@@ -455,11 +470,11 @@ TESSERA_FN void twy_rhs_row(
     Smem& sm, const void* v, u32 rr, u32 dr, u32 heads, u32 h, u32 width, u32 vb, u32 c0, u32 c1, u32 cnt, u32 v_fmt, float pk0, float pk1) {
     float br = twy_aux(sm, 1u, rr), eg = twy_aux(sm, 2u, rr), (&rhs)[TWY_CHUNK][16] = twy_rhs(sm);
     if (rr < cnt && vb + c1 < width) {
-        u64 v_off = (u64(sm.row_idx[rr]) * u64(heads) + u64(h)) * u64(width) + u64(vb + c0);
+        u64 v_off = (u64(twy_row(sm, rr)) * u64(heads) + u64(h)) * u64(width) + u64(vb + c0);
         float2 vv = ((v_off & 1ull) == 0ull) ? twy_load_pair(v, v_off >> 1u, v_fmt) : make_float2(twy_load_io(v, v_off, v_fmt), twy_load_io(v, v_off + 1ull, v_fmt));
         rhs[dr][c0] = br * (vv.x - eg * pk0); rhs[dr][c1] = br * (vv.y - eg * pk1);
     } else {
-        rhs[dr][c0] = (rr < cnt && vb + c0 < width) ? br * (twy_load_io(v, (u64(sm.row_idx[rr]) * u64(heads) + u64(h)) * u64(width) + u64(vb + c0), v_fmt) - eg * pk0) : 0.0f;
+        rhs[dr][c0] = (rr < cnt && vb + c0 < width) ? br * (twy_load_io(v, (u64(twy_row(sm, rr)) * u64(heads) + u64(h)) * u64(width) + u64(vb + c0), v_fmt) - eg * pk0) : 0.0f;
         rhs[dr][c1] = 0.0f;
     }
 }
@@ -492,25 +507,25 @@ TESSERA_FN void twy_run(
     float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store, u32 io_mask) {
     __shared__ typename TwySmemSel<COMMIT>::type sm;
     TwyCtx c;
-    if (!twy_init_cta<TWY_VTILE, COMMIT>(c, q, k, slots, sm.meta, seqs, heads, kv_heads, width, rows, io_mask)) return;
+    if (!twy_init_cta<TWY_VTILE, COMMIT>(c, q, k, slots, seqs, heads, kv_heads, width, rows, io_mask)) return;
     u32 h = c.h, kh = c.kh, v_base = c.v_base, tid = c.tid, warp = c.warp, lane = c.lane, g = c.g, t = c.t, wm = c.wm, wn = c.wn;
     u32 q_fmt = c.q_fmt, k_fmt = c.k_fmt, v_fmt = c.v_fmt, g_fmt = c.g_fmt, r_fmt = c.r_fmt, o_fmt = c.o_fmt;
     float s_reg[2][TWY_NT][4]; twy_zero_s<TWY_NT>(s_reg);
 
-    while (sm.meta[7] < rows) {
-        u32 cnt = twy_fetch_chunk<TWY_VTILE, TWY_NT, COMMIT>(c, s_reg, slots, positions, state, out, heads, width, rows, sm.row_idx, sm.meta);
+    while (c.cursor < rows) {
+        u32 cnt = twy_fetch_chunk<TWY_VTILE, TWY_NT, COMMIT>(c, s_reg, slots, positions, state, out, heads, width, rows, sm);
         if (cnt == 0xFFFFFFFFu) continue;
         if (cnt == 0u) break;
         if (cnt <= 3u) {
 #pragma unroll 1
             for (u32 step = 0u; step < cnt; step++)
-                twy_seq_step<false, COMMIT, TWY_VTILE, TWY_NT>(twy_seq(sm), s_reg, q, k, v, decay, rate, out, scale, heads, kv_heads, width, h, kh, v_base, sm.row_idx[step], io_mask, tid, warp, g, t);
-            if (!COMMIT && store == 0u && sm.meta[7] >= rows) break;
+                twy_seq_step<false, COMMIT, TWY_VTILE, TWY_NT>(twy_seq(sm), s_reg, q, k, v, decay, rate, out, scale, heads, kv_heads, width, h, kh, v_base, twy_row(sm, step), io_mask, tid, warp, g, t);
+            if (!COMMIT && store == 0u && c.cursor >= rows) break;
             continue;
         }
         bool bad = (warp == 0u) && twy_scan_decay_rate<false>(sm, decay, rate, heads, h, cnt, g_fmt, r_fmt, lane);
-        if constexpr (COMMIT) bad |= twy_load_qk<false, false>(sm.buf_k, sm.buf_k, sm.row_idx, nullptr, k, kv_heads, kh, cnt, 0u, k_fmt, c.bf16_u4, c.f32_f4, tid, 0x4280u, 64.0f);
-        else bad |= twy_load_qk<false, true>(sm.buf_k, sm.work_a.buf_q, sm.row_idx, q, k, kv_heads, kh, cnt, q_fmt, k_fmt, c.bf16_u4, c.f32_f4, tid, 0x4280u, 64.0f);
+        if constexpr (COMMIT) bad |= twy_load_qk<false, false>(sm.buf_k, sm.buf_k, sm, nullptr, k, kv_heads, kh, cnt, 0u, k_fmt, c.bf16_u4, c.f32_f4, tid, 0x4280u, 64.0f);
+        else bad |= twy_load_qk<false, true>(sm.buf_k, sm.work_a.buf_q, sm, q, k, kv_heads, kh, cnt, q_fmt, k_fmt, c.bf16_u4, c.f32_f4, tid, 0x4280u, 64.0f);
         twy_pack_s0_hilo(sm.wb.buf_s, s_reg, 0u, warp, g, t);
         __syncthreads();
 
@@ -546,7 +561,7 @@ TESSERA_FN void twy_run(
         if (__syncthreads_or(bad ? 1 : 0) != 0) {
 #pragma unroll 1
             for (u32 step = 0u; step < cnt; step++)
-                twy_seq_step<false, COMMIT, TWY_VTILE, TWY_NT>(twy_seq(sm), s_reg, q, k, v, decay, rate, out, scale, heads, kv_heads, width, h, kh, v_base, sm.row_idx[step], io_mask, tid, warp, g, t);
+                twy_seq_step<false, COMMIT, TWY_VTILE, TWY_NT>(twy_seq(sm), s_reg, q, k, v, decay, rate, out, scale, heads, kv_heads, width, h, kh, v_base, twy_row(sm, step), io_mask, tid, warp, g, t);
             continue;
         }
         if constexpr (COMMIT) {
@@ -577,7 +592,7 @@ TESSERA_FN void twy_run(
             }
         }
         u32 c0 = (wn << 3u) + (t << 1u), c1 = c0 + 1u, ks = short_c ? 1u : 2u;
-        bool need_state = COMMIT || (store != 0u) || (sm.meta[7] < rows);
+        bool need_state = COMMIT || (store != 0u) || (c.cursor < rows);
         if constexpr (COMMIT) {
             if (short_c) {
                 u32 sr0 = g, sr1 = g + 8u;
@@ -638,8 +653,8 @@ TESSERA_FN void twy_run(
                     __syncthreads();
                     twy_gemm_32x16_tc<false>(pq[vh], twy_smem_addr(&sm.wb.tc.cq_bf[0][0]), 0u, twy_smem_addr(&sm.work_a.solve.u_hilo[0][vh << 4u][0]), twy_smem_addr(&sm.work_a.solve.u_hilo[1][vh << 4u][0]), wm, wn, lane, (wm == 0u) ? 1u : ks);
                     if (vb + c0 < width) {
-                        if (r0 < cnt) twy_store_pair(out, (u64(sm.row_idx[r0]) * u64(heads) + u64(h)) * u64(width) + u64(vb + c0), pq[vh][0] * scale, pq[vh][1] * scale, o_fmt, vb + c1 < width);
-                        if (r1 < cnt) twy_store_pair(out, (u64(sm.row_idx[r1]) * u64(heads) + u64(h)) * u64(width) + u64(vb + c0), pq[vh][2] * scale, pq[vh][3] * scale, o_fmt, vb + c1 < width);
+                        if (r0 < cnt) twy_store_pair(out, (u64(twy_row(sm, r0)) * u64(heads) + u64(h)) * u64(width) + u64(vb + c0), pq[vh][0] * scale, pq[vh][1] * scale, o_fmt, vb + c1 < width);
+                        if (r1 < cnt) twy_store_pair(out, (u64(twy_row(sm, r1)) * u64(heads) + u64(h)) * u64(width) + u64(vb + c0), pq[vh][2] * scale, pq[vh][3] * scale, o_fmt, vb + c1 < width);
                     }
                 }
             }
@@ -685,7 +700,7 @@ TESSERA_FN void twy_run(
         }
         __syncthreads();
     }
-    if (store != 0u && sm.meta[4] != 0u) twy_store_s<TWY_NT>(s_reg, keep, c.state_base, width, v_base, warp, g, t);
+    if (store != 0u && c.loaded != 0u) twy_store_s<TWY_NT>(s_reg, keep, c.state_base, width, v_base, warp, g, t);
 }
 
 // 32-col V-tile single-BF16 Mamba-2 SSD chunk scan.
@@ -695,23 +710,23 @@ TESSERA_FN void ssd_run(
     u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store, u32 io_mask) {
     __shared__ SsdSmem sm;
     TwyCtx c;
-    if (!twy_init_cta<SSD_VTILE>(c, q, k, slots, sm.meta, seqs, heads, kv_heads, width, rows, io_mask)) return;
+    if (!twy_init_cta<SSD_VTILE>(c, q, k, slots, seqs, heads, kv_heads, width, rows, io_mask)) return;
     bool v_bf16_u4 = (c.v_fmt == 1u && (reinterpret_cast<u64>(v) & 15ull) == 0ull);
     bool v_f32_f4 = (c.v_fmt == 0u && (reinterpret_cast<u64>(v) & 15ull) == 0ull);
     bool o_bf16_u4 = (c.o_fmt == 1u && (reinterpret_cast<u64>(out) & 15ull) == 0ull);
     float s_reg[2][4][4]; twy_zero_s<4u>(s_reg);
 
-    while (sm.meta[7] < rows) {
-        u32 cnt = twy_fetch_chunk<SSD_VTILE, 4u>(c, s_reg, slots, positions, state, out, heads, width, rows, sm.row_idx, sm.meta);
+    while (c.cursor < rows) {
+        u32 cnt = twy_fetch_chunk<SSD_VTILE, 4u>(c, s_reg, slots, positions, state, out, heads, width, rows, sm);
         if (cnt == 0xFFFFFFFFu) continue;
         if (cnt == 0u) break;
         bool bad = (cnt <= 3u) || ((c.warp == 0u) && twy_scan_decay_rate<true>(sm, decay, rate, heads, c.h, cnt, c.g_fmt, c.r_fmt, c.lane));
-        if (cnt > 3u) bad |= twy_load_qk<true>(sm.buf_k, sm.buf_q, sm.row_idx, q, k, kv_heads, c.kh, cnt, c.q_fmt, c.k_fmt, c.bf16_u4, c.f32_f4, c.tid, 0x461Cu, 1e4f);
+        if (cnt > 3u) bad |= twy_load_qk<true>(sm.buf_k, sm.buf_q, sm, q, k, kv_heads, c.kh, cnt, c.q_fmt, c.k_fmt, c.bf16_u4, c.f32_f4, c.tid, 0x461Cu, 1e4f);
         if (__syncthreads_or(bad ? 1 : 0) != 0) {
 #pragma unroll 1
             for (u32 step = 0u; step < cnt; step++)
                 twy_seq_step<true, false, SSD_VTILE, 4u>(sm.wb.seq, s_reg, q, k, v, decay, rate, out, 1.0f, heads, kv_heads, width, c.h, c.kh, c.v_base, sm.row_idx[step], io_mask, c.tid, c.warp, c.g, c.t);
-            if (store == 0u && sm.meta[7] >= rows) break;
+            if (store == 0u && c.cursor >= rows) break;
             continue;
         }
         u32 h = c.h, v_base = c.v_base, tid = c.tid, warp = c.warp, lane = c.lane, g = c.g, t = c.t, wm = c.wm, wn = c.wn, v_fmt = c.v_fmt, o_fmt = c.o_fmt;
@@ -798,7 +813,7 @@ TESSERA_FN void ssd_run(
                 }
             }
         }
-        if (store == 0u && sm.meta[7] >= rows) break;
+        if (store == 0u && c.cursor >= rows) break;
         twy_scale_s<4u>(s_reg, sm.aux[2][cnt - 1u]);
 #pragma unroll 1
         for (u32 it = 0u; it < 8u; it++) {
@@ -819,7 +834,7 @@ TESSERA_FN void ssd_run(
         }
         __syncthreads();
     }
-    if (store != 0u && sm.meta[4] != 0u) twy_store_s<4u>(s_reg, keep, c.state_base, width, c.v_base, c.warp, c.g, c.t);
+    if (store != 0u && c.loaded != 0u) twy_store_s<4u>(s_reg, keep, c.state_base, width, c.v_base, c.warp, c.g, c.t);
 }
 
 #endif  // defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800

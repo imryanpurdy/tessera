@@ -133,7 +133,16 @@ fn row1_lowering_and_guards() {
         assert_eq!(cuda_entry(plan.steps[0].kernel.source()), *want);
         assert_eq!(common::grid(&plan.steps[0]).0, *across);
         let pk = lower(&g, 0, &[(Seqs, 6), (Rows, 1), (PEEK, 1)], &dev).unwrap();
-        assert_eq!(pk.commit().len(), 1);
+        assert_eq!((pk.commit().len(), pk.promotes), (1, 0));
+        assert!(pk.steps[0].kernel.no_spare());
+        assert_eq!(
+            cuda_entry(pk.steps[0].kernel.source()),
+            format!("{want}_peek")
+        );
+        assert!(
+            pk.steps[0].kernel.load(0).unwrap().written
+                < plan.steps[0].kernel.load(0).unwrap().written
+        );
         let cs = &pk.steps[pk.commit().start];
         assert_eq!(cuda_entry(cs.kernel.source()), "cf_row1_commit");
         assert_eq!(common::grid(cs).0, *across);
@@ -148,6 +157,11 @@ fn row1_lowering_and_guards() {
         (1, "cf_rows_rms_bf16", (16, 6, 32))
     );
     let pk2 = lower(&g_r, 0, &[(Seqs, 6), (Rows, 3), (PEEK, 1)], &dev).unwrap();
+    assert_eq!(pk2.promotes, 0);
+    assert_eq!(
+        cuda_entry(pk2.steps[0].kernel.source()),
+        "cf_rows_rms_bf16_peek"
+    );
     assert_eq!(
         cuda_entry(pk2.steps[pk2.commit().start].kernel.source()),
         "cf_rows_commit"
@@ -186,6 +200,9 @@ fn row1_lowering_and_guards() {
         let p = lower(g, 0, &[(Seqs, 6), (Rows, rows)], d).unwrap();
         assert_eq!(cuda_entry(conv_step(&p).kernel.source()), want);
         let pk = lower(g, 0, &[(Seqs, 6), (Rows, rows), (PEEK, 1)], d).unwrap();
+        assert_eq!(pk.promotes, 0);
+        let peek_want = format!("{}_peek_io", want.strip_suffix("_io").unwrap());
+        assert_eq!(cuda_entry(conv_step(&pk).kernel.source()), peek_want);
         assert_eq!(cuda_entry(pk.steps[pk.commit().start].kernel.source()), cmt);
     }
     let p_f32 = lower(&g_r, 0, &[(Seqs, 6), (Rows, 1)], &dev).unwrap();

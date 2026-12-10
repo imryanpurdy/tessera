@@ -89,7 +89,12 @@ fn twy_cuda_parity() {
     assert!(hit(&dg(2, [4, 2, 128, 24], Fh, Bf), 16, &d16, TWY));
     assert!(hit(&dg(1, [32, 16, 128, 128], Bf, F32), 16, &d_mx, TWY));
     let no_d = |a, kb, c| !hit(&q4, 16, &dev(a, kb, c, p_bf.clone()), TWY);
-    assert!(no_d("sm_121", 48, Exact) && no_d("sm_75", 48, Cbf) && no_d("sm_121", 32, Cbf));
+    assert!(
+        no_d("sm_121", 48, Exact)
+            && no_d("sm_75", 48, Cbf)
+            && !no_d("sm_121", 32, Cbf)
+            && no_d("sm_121", 31, Cbf)
+    );
     let mut gvd = dg(2, [4, 2, 128, 128], Bf, Bf);
     gvd.entries[0].inputs[3].ty.shape.0.push(HeadDim.into());
     gvd.nodes[3].ty.shape.0.push(HeadDim.into());

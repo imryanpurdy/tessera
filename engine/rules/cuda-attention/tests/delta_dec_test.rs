@@ -15,8 +15,11 @@ use tessera_testkit::{Noise, cosine_f32, max_abs_diff, x_pair_of};
 use tessera_trace::Model;
 
 const FAST: &str = "cuda_delta_dec128_fast";
+const FAST_CMT: &str = "cuda_delta_dec128_fast_commit";
 const V4: &str = "cuda_delta_dec128_v4";
 const V4_BF: &str = "cuda_delta_dec128_v4_bf16";
+const V4_CMT: &str = "cuda_delta_dec128_v4_commit";
+const V4_CMT_BF: &str = "cuda_delta_dec128_v4_commit_bf16";
 
 fn low(g: &Graph, b: &[(DimName, u64)], d: &Device) -> Plan {
     lower(g, 0, b, d).unwrap()
@@ -173,17 +176,40 @@ fn delta_dec_lowering() {
     let p_bf = Pins::all(BF16_FORM)
         .activations(BF16_FORM)
         .outputs(BF16_FORM);
-    let pb = low(&g_bf, &[(Rows, 6)], &dev.clone().pinned(p_bf));
+    let pb = low(&g_bf, &[(Rows, 6)], &dev.clone().pinned(p_bf.clone()));
     assert_eq!(entry_of(&pb, 0), V4_BF);
     assert_eq!(pb.steps[0].write.form.name(), "bf16");
     let d_mx = dev.clone().pinned(Pins::all(F32_FORM).outputs(BF16_FORM));
     assert_eq!(entry_of(&low(&g_prod, &[(Rows, 4)], &d_mx), 0), V4_BF);
 
-    // Peek plan exposes commit twin with matching v4 entry.
+    // Peek plan uses Q-less commit twin with half SMEM.
     let pk = low(&g_prod, &[(Rows, 6), (PEEK, 1)], &dev);
+    assert_eq!(pk.promotes, 0);
     assert!(!pk.commit().is_empty());
+    assert!(pk.steps[0].kernel.no_spare());
     assert_eq!(entry_of(&pk, 0), V4);
-    assert_eq!(entry_of(&pk, pk.commit().start), V4);
+    assert_eq!(entry_of(&pk, pk.commit().start), V4_CMT);
+    assert_eq!(pk.steps[0].kernel.needs().group_bytes, 3_072);
+    assert_eq!(
+        pk.steps[pk.commit().start].kernel.needs().group_bytes,
+        1_536
+    );
+
+    let pk1 = low(&g_prod, &[(Rows, 1), (PEEK, 1)], &dev);
+    assert_eq!(
+        (entry_of(&pk1, 0), entry_of(&pk1, pk1.commit().start)),
+        (FAST, FAST_CMT)
+    );
+    assert_eq!(
+        pk1.steps[pk1.commit().start].kernel.needs().group_bytes,
+        640
+    );
+
+    let pk_bf = low(&g_bf, &[(Rows, 6), (PEEK, 1)], &dev.clone().pinned(p_bf));
+    assert_eq!(entry_of(&pk_bf, pk_bf.commit().start), V4_CMT_BF);
+    // Output-only BF16 commit skips BF16 branch.
+    let pk_mx = low(&g_prod, &[(Rows, 4), (PEEK, 1)], &d_mx);
+    assert_eq!(entry_of(&pk_mx, pk_mx.commit().start), V4_CMT);
 }
 
 /// Live CUDA parity across F32, BF16, mixed, resets, and peeks.

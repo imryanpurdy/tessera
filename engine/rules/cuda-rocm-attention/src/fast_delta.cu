@@ -9,7 +9,7 @@ using namespace tessera;
 
 constexpr u32 FAST_DELTA_WY_THREADS = 128u;
 #if !defined(FAST_DELTA_WY_BLK)
-#define FAST_DELTA_WY_BLK 2
+#define FAST_DELTA_WY_BLK 3
 #endif
 #if !defined(FAST_DELTA_REC_BLK)
 #define FAST_DELTA_REC_BLK FAST_DELTA_WY_BLK
@@ -74,7 +74,7 @@ TESSERA_FN void delta_load_buf(const float* src, u16 s_buf[32][128], u32 tid) {
     #pragma unroll
     for (u32 i = 0u; i < 4u; i++) out[tid + i * 128u] = __ldg(in + tid + i * 128u);
 }
-TESSERA_FN void delta_warp_red(float d0, float d1, float s_red[4][16][36], u32 warp, u32 rg, u32 vc) {
+TESSERA_FN void delta_warp_red(float d0, float d1, float s_red[4][16][32], u32 warp, u32 rg, u32 vc) {
     for (u32 off = 4u; off < 32u; off <<= 1u) { d0 += __shfl_xor_sync(0xFFFFFFFFu, d0, off); d1 += __shfl_xor_sync(0xFFFFFFFFu, d1, off); }
     if (rg == 0u) { s_red[warp][0][vc] += d0; s_red[warp][0][vc + 1u] += d1; }
 }
@@ -220,7 +220,7 @@ TESSERA_FN void delta_unpack_u4(uint4 v, float out[8]) {
         out[2u * i + 1u] = __uint_as_float(w[i] & 0xFFFF0000u);
     }
 }
-TESSERA_FN void delta_inv_t(const float s_A[32][32], float s_T[32][32], u32 tid, u32 warp, u32 lane, u32 c_len) {
+TESSERA_FN void delta_inv_t(const float s_A[31][32], float s_T[32][32], u32 tid, u32 warp, u32 lane, u32 c_len) {
     u32 base = warp * 8u;
     if (lane < 8u) {
         float tr[8];
@@ -229,7 +229,7 @@ TESSERA_FN void delta_inv_t(const float s_A[32][32], float s_T[32][32], u32 tid,
             float v = (lane == i) ? 1.0f : 0.0f;
             if (lane < i) {
                 #pragma unroll
-                for (u32 m = 0u; m < i; m++) if (m >= lane) v = fmaf(-s_A[base + i][base + m], tr[m], v);
+                for (u32 m = 0u; m < i; m++) if (m >= lane) v = fmaf(-s_A[base + i - 1u][base + m], tr[m], v);
             }
             tr[i] = v;
             s_T[base + i][base + lane] = (base + i < c_len) ? v : 0.0f;
@@ -239,7 +239,7 @@ TESSERA_FN void delta_inv_t(const float s_A[32][32], float s_T[32][32], u32 tid,
     u32 pair = tid >> 6u, r8 = (tid >> 3u) & 7u, c8 = tid & 7u, rb = pair * 16u + 8u, cb = pair * 16u;
     float x = 0.0f;
     #pragma unroll
-    for (u32 m = c8; m < 8u; m++) x = fmaf(-s_A[rb + r8][cb + m], s_T[cb + m][cb + c8], x);
+    for (u32 m = c8; m < 8u; m++) x = fmaf(-s_A[rb + r8 - 1u][cb + m], s_T[cb + m][cb + c8], x);
     s_T[rb + r8][cb + c8] = x;
     prim::block_sync();
     float y = 0.0f;
@@ -253,8 +253,8 @@ TESSERA_FN void delta_inv_t(const float s_A[32][32], float s_T[32][32], u32 tid,
     #pragma unroll
     for (u32 m = c16; m < 16u; m++) {
         float tm = s_T[m][c16];
-        x0 = fmaf(-s_A[16u + r16][m], tm, x0);
-        x1 = fmaf(-s_A[24u + r16][m], tm, x1);
+        x0 = fmaf(-s_A[15u + r16][m], tm, x0);
+        x1 = fmaf(-s_A[23u + r16][m], tm, x1);
     }
     s_T[16u + r16][c16] = x0; s_T[24u + r16][c16] = x1;
     prim::block_sync();
@@ -266,8 +266,9 @@ TESSERA_FN void delta_inv_t(const float s_A[32][32], float s_T[32][32], u32 tid,
     s_T[24u + r16][c16] = (24u + r16 < c_len) ? y1 : 0.0f;
     prim::block_sync();
 }
+TESSERA_FN u32 delta_red_sw(u32 row, u32 col) { return col ^ ((row & 3u) << 3u) ^ ((row >> 2u) & 1u); }
 TESSERA_FN void delta_tile_32x32(
-    const u16 s_buf[32][128], const u16 s_sb[4][32][36], float s_red[4][16][36],
+    const u16 s_buf[32][128], const u16 s_sb[4][32][36], float s_red[4][16][32],
     float s_qs[32][32], u16 s_ut_t[32][36], u32 tid, u32 warp, u32 rg, u32 col, u32 k_base, u32 c_len, bool is_ws) {
     #pragma unroll
     for (u32 half = 0u; half < 2u; half++) {
@@ -288,14 +289,14 @@ TESSERA_FN void delta_tile_32x32(
         }
         #pragma unroll
         for (u32 nc = 0u; nc < 4u; nc++) {
-            u32 vc0 = nc * 8u + col;
-            s_red[warp][rg][vc0] = acc[nc][0]; s_red[warp][rg][vc0 + 1u] = acc[nc][1];
-            s_red[warp][rg + 8u][vc0] = acc[nc][2]; s_red[warp][rg + 8u][vc0 + 1u] = acc[nc][3];
+            u32 sw0 = delta_red_sw(rg, nc * 8u + col), sw1 = sw0 ^ 1u;
+            s_red[warp][rg][sw0] = acc[nc][0]; s_red[warp][rg][sw1] = acc[nc][1];
+            s_red[warp][rg + 8u][sw0] = acc[nc][2]; s_red[warp][rg + 8u][sw1] = acc[nc][3];
         }
         prim::block_sync();
         for (u32 i = tid; i < 512u; i += 128u) {
-            u32 tr = i >> 5u, vc = i & 31u, t = t_base + tr;
-            float val = s_red[0][tr][vc] + s_red[1][tr][vc] + s_red[2][tr][vc] + s_red[3][tr][vc];
+            u32 tr = i >> 5u, vc = i & 31u, t = t_base + tr, sw = delta_red_sw(tr, vc);
+            float val = s_red[0][tr][sw] + s_red[1][tr][sw] + s_red[2][tr][sw] + s_red[3][tr][sw];
             if (is_ws) s_ut_t[vc][t] = (t < c_len) ? delta_f2mma(s_qs[t][vc] - val) : u16(0u); else s_qs[t][vc] = val;
         }
         prim::block_sync();
@@ -428,24 +429,23 @@ extern "C" __global__ __launch_bounds__(FAST_DELTA_WY_THREADS, FAST_DELTA_WY_BLK
     u32 d_bf16 = (bf16_mask >> 3u) & 1u, r_bf16 = (bf16_mask >> 4u) & 1u;
     float* dst = scratch + u64(c * heads + h) * CHUNK_WORDS;
     u32* dst_meta = reinterpret_cast<u32*>(dst + OFF_META);
-    // Check contiguity: all c_len rows share slot s0 and.
-    __shared__ u32 s_ok;
+    // 32 KiB static shared memory fits 3 CTAs/SM.
+    __shared__ alignas(16) union { u16 k[32][128]; u16 kupd[128][32]; } s_ku;
+    __shared__ alignas(16) float s_g[32][128], s_A[31][32], s_rate[32];
+    __shared__ alignas(16) union { u32 ok; float wp[4][128]; u16 p[32][32]; float t[32][32]; } s_matT;
+    // Check contiguity across all rows in this chunk.
     if (tid == 0u) {
         u32 s0 = slots[r0], p0 = positions[r0], ok = 1u;
         for (u32 t = 1u; t < c_len; t++) {
             u32 pr = positions[r0 + t];
             if (slots[r0 + t] != s0 || pr == 0u || pr == positions[r0 + t - 1u]) { ok = 0u; break; }
         }
-        s_ok = ok;
+        s_matT.ok = ok;
         dst_meta[0] = s0; dst_meta[1] = p0; dst_meta[2] = c_len; dst_meta[3] = ok;
     }
     prim::block_sync();
-    if (s_ok == 0u) return;
-    // 32.9 KB static shared memory fits 3 CTAs/SM.
-    __shared__ float s_rate[32];
-    __shared__ alignas(16) union { u16 k[32][128]; u16 kupd[128][32]; } s_ku;
-    __shared__ alignas(16) float s_g[32][128], s_A[32][32];
-    __shared__ alignas(16) union { float wp[4][128]; u16 p[32][32]; float t[32][32]; } s_matT;
+    if (s_matT.ok == 0u) return;
+    prim::block_sync();
     u16 *dst_W = reinterpret_cast<u16*>(dst + OFF_W), *dst_QG = reinterpret_cast<u16*>(dst + OFF_QG);
     u16 *dst_U = reinterpret_cast<u16*>(dst + OFF_U);
     if (tid < 32u) s_rate[tid] = (tid < c_len) ? delta_load_f(rate, u64((r0 + tid) * heads + h), r_bf16) : 0.0f;
@@ -543,7 +543,7 @@ extern "C" __global__ __launch_bounds__(FAST_DELTA_WY_THREADS, FAST_DELTA_WY_BLK
             for (u32 e = 0u; e < 8u; e++) dp0 = fmaf(qi[e], ki[e], dp0);
             #pragma unroll
             for (u32 off = 8u; off > 0u; off >>= 1u) dp0 += __shfl_xor_sync(hmask, dp0, off);
-            if (hl == 0u) { s_matT.p[i][i] = delta_f2mma(dp0); s_A[i][i] = 0.0f; }
+            if (hl == 0u) { s_matT.p[i][i] = delta_f2mma(dp0); if (i > 0u) s_A[i - 1u][i] = 0.0f; }
             if (i > 0u) {
                 float4 gi0 = *reinterpret_cast<const float4*>(&s_g[i][d0]);
                 float4 gi1 = *reinterpret_cast<const float4*>(&s_g[i][d0 + 4u]);
@@ -562,7 +562,7 @@ extern "C" __global__ __launch_bounds__(FAST_DELTA_WY_THREADS, FAST_DELTA_WY_BLK
                     for (u32 off = 8u; off > 0u; off >>= 1u) {
                         dp += __shfl_xor_sync(hmask, dp, off); da += __shfl_xor_sync(hmask, da, off);
                     }
-                    if (hl == 0u) { s_matT.p[i][ju] = delta_f2mma(dp); s_A[i][ju] = bi * da; }
+                    if (hl == 0u) { s_matT.p[i][ju] = delta_f2mma(dp); s_A[i - 1u][ju] = bi * da; }
                     if (jj > 0) {
                         float4 g0 = *reinterpret_cast<const float4*>(&s_g[ju][d0]);
                         float4 g1 = *reinterpret_cast<const float4*>(&s_g[ju][d0 + 4u]);
@@ -571,11 +571,11 @@ extern "C" __global__ __launch_bounds__(FAST_DELTA_WY_THREADS, FAST_DELTA_WY_BLK
                     }
                 }
             }
-            if (hl > i) { s_matT.p[i][hl] = 0u; s_A[i][hl] = 0.0f; }
-            if (hl + 16u > i) { s_matT.p[i][hl + 16u] = 0u; s_A[i][hl + 16u] = 0.0f; }
+            if (hl > i) { s_matT.p[i][hl] = 0u; if (i > 0u) s_A[i - 1u][hl] = 0.0f; }
+            if (hl + 16u > i) { s_matT.p[i][hl + 16u] = 0u; if (i > 0u) s_A[i - 1u][hl + 16u] = 0.0f; }
         } else {
             s_matT.p[i][hl] = 0u; s_matT.p[i][hl + 16u] = 0u;
-            s_A[i][hl] = 0.0f; s_A[i][hl + 16u] = 0.0f;
+            if (i > 0u) { s_A[i - 1u][hl] = 0.0f; s_A[i - 1u][hl + 16u] = 0.0f; }
         }
     }
     prim::block_sync();
@@ -658,11 +658,11 @@ extern "C" __global__ __launch_bounds__(FAST_DELTA_WY_THREADS, FAST_DELTA_REC_BL
     u32 q_bf16 = (bf16_mask >> 0u) & 1u, k_bf16 = (bf16_mask >> 1u) & 1u, v_bf16 = (bf16_mask >> 2u) & 1u;
     u32 d_bf16 = (bf16_mask >> 3u) & 1u, r_bf16 = (bf16_mask >> 4u) & 1u, o_bf16 = (bf16_mask >> 5u) & 1u;
     bool o_f2 = ((width & 1u) == 0u) && delta_aligned(out, o_bf16 ? 3ull : 7ull);
-    // 32.4 KB static shared memory via unioned scratch.
+    // 32,128 B static shared memory fits 3 CTAs/SM.
     __shared__ alignas(16) union { u16 buf[32][128]; struct { float q[128], k[128], g[128], v[32]; } seq; } s_u;
     __shared__ alignas(16) union { u16 sb[4][32][36]; struct { u16 p[32][32]; float g_last[128]; } post; } s_m;
     __shared__ u16 s_ut_t[32][36];
-    __shared__ float s_red[4][16][36], s_qs[32][32], s_last_out[32];
+    __shared__ float s_red[4][16][32], s_qs[32][32], s_last_out[32];
     float s_reg[2][4][4];
     u64 state_base = u64(sh) * u64(key_width) * u64(width);
     u32 loaded = 0u, prev = 0u, n_chunks = (rows + 31u) >> 5u;

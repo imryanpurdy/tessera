@@ -10,7 +10,7 @@ use tessera_lower::{
 };
 
 const DEC_MAX_ROWS: usize = 16;
-const CFG: [(usize, usize, usize); 2] = [(64, 16, 1_280), (256, 32, 3_072)];
+const CFG: [(usize, usize, usize, usize); 2] = [(64, 16, 1_280, 640), (256, 32, 3_072, 1_536)];
 
 tessera_registry::knob_table! {
     kernel "cuda_delta_dec_fast";
@@ -28,17 +28,26 @@ fn form_bf16(form: &dyn Stored) -> Option<bool> {
         .or_else(|| (n == F32_FORM.name()).then_some(false))
 }
 
-fn dec_source(wide: bool, flags: u8) -> Source {
-    const NAMES: [&str; 4] = [
+fn dec_source(wide: bool, flags: u8, commit: bool) -> Source {
+    const NAMES: [&str; 8] = [
         "cuda_delta_dec128_fast",
         "cuda_delta_dec128_fast_bf16",
         "cuda_delta_dec128_v4",
         "cuda_delta_dec128_v4_bf16",
+        "cuda_delta_dec128_fast_commit",
+        "cuda_delta_dec128_fast_commit_bf16",
+        "cuda_delta_dec128_v4_commit",
+        "cuda_delta_dec128_v4_commit_bf16",
     ];
-    let entry = NAMES[(usize::from(wide) << 1) | usize::from(flags != 0)];
+    let has_bf16 = if commit {
+        (flags & 0x1e) != 0
+    } else {
+        flags != 0
+    };
+    let idx = (usize::from(commit) << 2) | (usize::from(wide) << 1) | usize::from(has_bf16);
     Source::Fixed {
         text: ByBackend::from_fn(|_| delta_dec_text()),
-        entry,
+        entry: NAMES[idx],
     }
 }
 
@@ -50,9 +59,9 @@ fn dec_source(wide: bool, flags: u8) -> Source {
     guess = GUESS * 0.20,
     accepts = dec_accepts,
     emits = dec_emits,
-    needs = dec_needs(self.wide),
+    needs = dec_needs(self.wide, self.keeping == Keeping::Commits),
     order = Order::PerConfig,
-    source = dec_source(self.wide, self.flags),
+    source = dec_source(self.wide, self.flags, self.keeping == Keeping::Commits),
     launches = dec_launches,
     commit = dec_commit,
     no_spare,
@@ -64,9 +73,9 @@ struct CudaDeltaDecFast {
     flags: u8,
 }
 
-fn dec_needs(wide: bool) -> Needs {
-    let (threads, _, smem) = CFG[usize::from(wide)];
-    needs(Backend::Cuda, smem, threads)
+fn dec_needs(wide: bool, commit: bool) -> Needs {
+    let (threads, _, smem, c_smem) = CFG[usize::from(wide)];
+    needs(Backend::Cuda, if commit { c_smem } else { smem }, threads)
 }
 
 fn dec_accepts(k: &CudaDeltaDecFast, input: usize, form: &dyn Stored) -> bool {
@@ -85,7 +94,7 @@ fn dec_emits(k: &CudaDeltaDecFast, form: &dyn Stored) -> bool {
 fn dec_launches(k: &CudaDeltaDecFast, step: &Step) -> Vec<Launch> {
     let (s, rows) = (&k.site, k.keeping.rows(k.site.rows));
     let sf = usize::from(k.keeping != Keeping::Peeks) | (usize::from(k.flags) << 8);
-    let (threads, tile_w, _) = CFG[usize::from(k.wide)];
+    let (threads, tile_w, _, _) = CFG[usize::from(k.wide)];
     let across = s.seqs.min(rows.most()) * s.heads * (s.width / tile_w);
     let tail = [
         step.out(),

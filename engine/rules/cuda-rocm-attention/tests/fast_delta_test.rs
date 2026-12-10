@@ -160,6 +160,13 @@ fn fast_delta_wy_knob() {
         assert_ne!(a.kernel.load_key(), b.kernel.load_key());
     }
     assert_eq!(common::grid(step_of(&p0, "fast_delta_rec")), (4, 8, 128));
+    // Both WY stages fit 32 KiB SMEM.
+    let dev32 = Device::default()
+        .on(common::test_platform("cuda", "sm_121", 32 * 1024))
+        .with_compute(Compute::Bf16);
+    let p32 = low(&g, 64, &dev32);
+    assert!(step_of(&p32, "fast_delta_prep").kernel.needs().group_bytes <= 32 * 1024);
+    assert!(step_of(&p32, "fast_delta_rec").kernel.needs().group_bytes <= 32 * 1024);
     let d0 = step_of(&low(&g, 4, &dev), "fast_delta_rows").clone();
     let d1 = step_of(&low(&g, 4, &ovr), "fast_delta_rows").clone();
     assert!(!src_of(&d1).starts_with(wy) && d0.kernel.load_key() == d1.kernel.load_key());

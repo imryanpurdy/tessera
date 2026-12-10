@@ -12,7 +12,7 @@ use tessera_lower::{
 const TWY_THREADS_DEF: usize = 128;
 const TWY_VTILE: usize = 16;
 const SSD_VTILE: usize = 32;
-const TWY_SMEM_BYTES: usize = 32_944;
+const TWY_SMEM_BYTES: usize = 32_768;
 const TWY_COMMIT_SMEM_BYTES: usize = 21_168;
 const SSD_SMEM_BYTES: usize = 29_360;
 const DEC_FAST_MAX_ROWS: usize = 16;
