@@ -592,7 +592,7 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
             && !a.picked
             && matches!(heads, 16 | 32)
             && rows >= tune.multirow_min_rows()
-            && seen_k >= tune.multirow_min_keys();
+            && seen_k >= tune.multirow_min_keys(kv, fp8_q, heads);
         let fits = if multi_row {
             true
         } else if exact {

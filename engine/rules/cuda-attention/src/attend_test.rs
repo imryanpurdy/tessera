@@ -646,10 +646,41 @@ fn mla64_multi_row_plan() {
     assert!(check_mla64(&t_sm, t_sm.outputs[0].0).unwrap().is_err());
     let t_ok = ring_tree(
         &g2k,
-        &with_knob(sm, "fast_mla_attend_64:multirow_min_keys=512"),
+        &with_knob(sm.clone(), "fast_mla_attend_64:multirow_min_keys=512"),
         512,
     );
     assert!(check_mla64(&t_ok, t_ok.outputs[0].0).unwrap().is_ok());
+    let sm_fp8 = with_knob(sm, "fast_mla_attend_64:fp8_q=1");
+    for (h, ctx, want_ok) in [
+        (16u64, 8192u64, false),
+        (16, 16384, true),
+        (32, 4096, false),
+        (32, 6144, true),
+    ] {
+        let mut gf = ring_graph(h, 1, MLA_WIDTH as u64, true);
+        gf.dims[1] = Dim::bounded(Rows, 4096);
+        gf.dims[2] = Dim::bounded(Context, ctx);
+        let att_id = gf.entries[0].outputs[0].node.0 as usize;
+        if let Op::Attend(a) = &mut gf.nodes[att_id].op {
+            a.mask = Mask::Causal;
+        }
+        slice_latent(&mut gf);
+        let mut tf = Tree::upto(
+            &gf,
+            0,
+            tessera_lower::Wants::ALL,
+            &[(Rows, 4096), (Seqs, 2), (Context, ctx)],
+            &[],
+            &sm_fp8.pins,
+            sm_fp8.kept,
+            &sm_fp8.division(),
+            0,
+        )
+        .unwrap();
+        tf.knobs = sm_fp8.knobs.clone();
+        tf.chip.clone_from(&sm_fp8.platform.arch);
+        assert_eq!(check_mla64(&tf, tf.outputs[0].0).unwrap().is_ok(), want_ok);
+    }
 }
 
 #[test]
