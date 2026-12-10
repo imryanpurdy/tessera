@@ -438,6 +438,7 @@ mod wide_top_k {
             (16, 16_385, 2048, &[]),
             (16, 32_768, 2048, &[]),
             (16, 32_768, 2048, &["fast_top_k:row_wide_min_width=16384"]),
+            (16, 65_536, 2048, &["fast_top_k:row_full_min_width=49152"]),
         ] {
             let spec = WideTopK {
                 max_rows: rows as u64,

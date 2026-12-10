@@ -990,4 +990,9 @@ extern "C" __global__ __launch_bounds__(TOPK_WIDE_THREADS, TOPK_WIDE_GROUPS) voi
     topk_row_body<TOPK_WIDE_THREADS>(x, out, rows, width, k, first, whole);
 }
 
+extern "C" __global__ __launch_bounds__(TOPK_FULL_THREADS, TOPK_FULL_GROUPS) void tessera_topk_row_full(
+    const float* x, u32* out, u32 rows, u32 width, u32 k, u32 first, u32 whole) {
+    topk_row_body<TOPK_FULL_THREADS>(x, out, rows, width, k, first, whole);
+}
+
 #endif

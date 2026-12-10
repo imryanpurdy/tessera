@@ -10,6 +10,7 @@ tessera_lower::kernel_module! {
         "fast_top_k",
         "fast_top_k_row",
         "fast_top_k_row_wide",
+        "fast_top_k_row_full",
     ],
     entries = [
         "tessera_topk_hist",
@@ -17,5 +18,6 @@ tessera_lower::kernel_module! {
         "tessera_topk_finish",
         "tessera_topk_row",
         "tessera_topk_row_wide",
+        "tessera_topk_row_full",
     ],
 }

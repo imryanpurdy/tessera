@@ -35,6 +35,7 @@ tessera_lower::knob_table! {
     mid_row_max_width = 0, knob 0..=1_048_576;
     row_wide_min_width = 0, knob 0..=1_048_576;
     row_wide_max_rows = 0, knob 0..=1024;
+    row_full_min_width = 0, knob 0..=1_048_576;
     small_target_ctas = 64, chip "sm_121";
     target_splits = 16, chip "sm_121";
     min_width = 2048, chip "sm_121";
@@ -44,19 +45,21 @@ tessera_lower::knob_table! {
     mid_row_max_width = 16_384, chip "sm_121";
     row_wide_min_width = 16_384, chip "sm_121";
     row_wide_max_rows = 96, chip "sm_121";
+    row_full_min_width = 49_152, chip "sm_121";
 }
 
 tessera_lower::kernel_base! {
     abstract {
-        // Names for the histogram, filter, finish, row and wide-row kernels.
-        names: [&'static str; 5],
-        entries: [&'static str; 5],
+        // Names for hist, filter, finish, row, wide and full.
+        names: [&'static str; 6],
+        entries: [&'static str; 6],
     }
     concrete {
         // Each thread owns eight bins of one digit.
         bins: TOPK_BINS = 2048;
         threads: TOPK_THREADS = 256;
         wide_threads: TOPK_WIDE_THREADS = 512;
+        full_threads: TOPK_FULL_THREADS = 1024;
         max_splits: TOPK_MAX_SPLITS = MAX_SPLITS;
         // Tied entries one row keeps in scratch.
         cand_cap: TOPK_CAND_CAP = 65536;
@@ -69,6 +72,7 @@ tessera_lower::kernel_base! {
         finish_groups: TOPK_FINISH_GROUPS = 2;
         row_groups: TOPK_ROW_GROUPS = 3;
         wide_groups: TOPK_WIDE_GROUPS = 2;
+        full_groups: TOPK_FULL_GROUPS = 1;
     }
 }
 
@@ -78,6 +82,7 @@ const fn required(_: &Port) -> &'static [&'static str] {
         "bins",
         "threads",
         "wide_threads",
+        "full_threads",
         "max_splits",
         "cand_cap",
         "row_buf",
@@ -90,6 +95,7 @@ const FILTER: usize = 1;
 const FINISH: usize = 2;
 const ROW: usize = 3;
 const ROW_WIDE: usize = 4;
+const ROW_FULL: usize = 5;
 
 /// One backend's file and its values after knobs.
 #[derive(Clone, Copy, Debug)]
@@ -100,10 +106,10 @@ struct Text {
 
 impl Text {
     fn threads(&self, which: usize) -> usize {
-        if which == ROW_WIDE {
-            self.tune.wide_threads()
-        } else {
-            self.tune.threads()
+        match which {
+            ROW_FULL => self.tune.full_threads(),
+            ROW_WIDE => self.tune.wide_threads(),
+            _ => self.tune.threads(),
         }
     }
 
@@ -363,9 +369,12 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
         if rows < plan.min_row_rows() || width < plan.min_row_width() {
             return None;
         }
+        let full_min = plan.row_full_min_width();
         let wide_min = plan.row_wide_min_width();
         let wide_rows = plan.row_wide_max_rows();
-        let kind = if (wide_min > 0 && width >= wide_min) || (wide_rows > 0 && rows <= wide_rows) {
+        let kind = if full_min > 0 && width >= full_min {
+            ROW_FULL
+        } else if (wide_min > 0 && width >= wide_min) || (wide_rows > 0 && rows <= wide_rows) {
             ROW_WIDE
         } else {
             ROW
