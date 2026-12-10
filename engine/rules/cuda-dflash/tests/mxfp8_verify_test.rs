@@ -102,8 +102,11 @@ fn verify_wins() {
     assert!(pa.steps[0].rule == r && meta(&pa).1.contains("MV_MID_BF16 1"));
     ps(&mut dk, "cuda_mxfp8_verify:splits=4,rows=7..7");
     ps(&mut dk, "cuda_mxfp8_verify:sk_m8_min_blocks=2,rows=7..7");
-    let (e7, t7) = meta(&c(7, 0, &dk));
+    let ((e7, t7), (e1, t1)) = (meta(&c(7, 0, &dk)), meta(&lo(128, 6144, 5, true, 0, &dg)));
+    ps(&mut dk, "cuda_mxfp8_verify:min_chunks=2");
+    let (_, t2) = meta(&lo(128, 6144, 5, true, 0, &dk));
     assert!(e7 == es[3] && meta(&c(8, 0, &dk)).0 == es[2] && t7.contains("MV_SK_M8_BLK 2"));
+    assert!(e1 == es[3] && t1.contains("MV_ONE_CHUNK 1") && !t2.contains("MV_ONE_CHUNK 1"));
 }
 
 #[test]
@@ -121,7 +124,9 @@ fn verify_parity() {
     let (mx8, mut rng) = (named("mxfp8").unwrap(), Noise(0x5B08_F816));
     let p = Pins::default().pin("w", mx8).activations(BF16_FORM);
     let dev = d0.pinned(p.outputs(BF16_FORM)).with_compute(Compute::Bf16);
-    for (m, n, k, e) in [(5, 3584, 7168, 0), (6, 7168, 576, 0), (16, 1535, 7168, 2)] {
+    let a = [(5, 3584, 7168, 0), (6, 7168, 576, 0)];
+    let b = [(16, 1535, 7168, 2), (5, 128, 6144, 0)];
+    for (m, n, k, e) in [a, b].concat() {
         let mut t = |r: u64, c: u64, f: &dyn Load| {
             let v: Vec<f32> = (0..(r * c) as usize).map(|_| rng.draw() * 0.5).collect();
             let sh = vec![r as usize, c as usize];

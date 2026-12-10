@@ -33,6 +33,7 @@ tessera_registry::knob_table! {
     splits, knob 1..=16, unset;
     min_groups = 128, knob 1..=2048;
     target_groups = 192, knob 1..=2048;
+    min_chunks = 1, knob 1..=4;
     m8_min_blocks, knob 1..=6, unset;
     m16_min_blocks, knob 1..=5, unset;
     sk_m8_min_blocks, knob 1..=6, unset;
@@ -47,13 +48,19 @@ fn plain_bf16(form: &dyn Stored) -> Option<bool> {
     }
 }
 
-fn smem_bytes(k: usize, split: bool) -> usize {
-    let base = if k.is_multiple_of(512) {
+fn one_chunk(k: usize, ks: usize) -> bool {
+    ks > 1 && k.is_multiple_of(512) && ks == k / 512
+}
+
+fn smem_bytes(k: usize, ks: usize) -> usize {
+    let base = if one_chunk(k, ks) {
+        16 * 140 * 4
+    } else if k.is_multiple_of(512) {
         2 * 16 * 140 * 4
     } else {
         2 * 16 * 140 * 4 + 32
     };
-    base + if split { 16 } else { 0 }
+    base + if ks > 1 { 16 } else { 0 }
 }
 
 fn pick_ks(n: usize, k: usize, tune: &VerifyTune<'_>) -> usize {
@@ -68,11 +75,10 @@ fn pick_ks(n: usize, k: usize, tune: &VerifyTune<'_>) -> usize {
     if nb == 0 || nb >= tune.min_groups() || nchunks < 4 {
         return 1;
     }
-    tune.target_groups()
-        .div_ceil(nb)
-        .min(16)
-        .min(nchunks / 2)
-        .max(1)
+    let cap = (nchunks / tune.min_chunks()).clamp(1, 16);
+    let want = tune.target_groups().div_ceil(nb).clamp(1, cap);
+    let max_chunks = nchunks.div_ceil(want);
+    nchunks.div_ceil(max_chunks)
 }
 
 /// Validates dimensions and 32-bit index bounds for `cuda_mxfp8_verify`.
@@ -118,7 +124,7 @@ pub fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
     emits = x_accepts(self.bf16[1], form),
     needs = Needs {
         mxfp8_tile: true,
-        ..needs(Backend::Cuda, smem_bytes(self.dims[2], self.ks > 1), THREADS)
+        ..needs(Backend::Cuda, smem_bytes(self.dims[2], self.ks), THREADS)
     },
     order = Order::PerConfig,
     source = ver_source(self),
@@ -157,6 +163,7 @@ fn ver_source(k: &CudaMxfp8Verify) -> Source {
         (k.mode == 0, "MV_PLAIN"),
         (k.mid_bf16, "MV_MID_BF16"),
         (k.dims[2].is_multiple_of(512), "MV_K512"),
+        (one_chunk(k.dims[2], k.ks), "MV_ONE_CHUNK"),
     ] {
         defs.extend(on.then_some((name, 1)));
     }
@@ -252,7 +259,7 @@ fn ver_load(k: &CudaMxfp8Verify, _: usize) -> Option<Load> {
         reads,
         written,
         flight: 512.0,
-        group_bytes: smem_bytes(kk, k.ks > 1) as f64,
+        group_bytes: smem_bytes(kk, k.ks) as f64,
     })
 }
 

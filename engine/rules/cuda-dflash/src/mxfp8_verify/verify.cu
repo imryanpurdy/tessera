@@ -21,6 +21,9 @@
 #ifndef MV_K512
 #define MV_K512 0
 #endif
+#ifndef MV_ONE_CHUNK
+#define MV_ONE_CHUNK 0
+#endif
 #if defined(TESSERA_CUDA)
 using namespace tessera;
 namespace {
@@ -96,10 +99,10 @@ TESSERA_FN u32 mv_f4_e4m3(float4 v, float inv) {
            (u32(mma::f2_e4m3x2(__fmul_rn(v.z, inv), __fmul_rn(v.w, inv))) << 16u);
 }
 #endif
-template <u32 M_PAD>
+template <u32 M_PAD, bool ONE_CH>
 union alignas(16) MvSmem {
 #if MV_K512
-    u32 sw[2][16][140];
+    u32 sw[ONE_CH ? 1 : 2][16][140];
 #else
     struct {
         u32 sw[2][16][140];
@@ -358,7 +361,8 @@ TESSERA_FN void mv_run(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
                        float* __restrict__ part, u32* __restrict__ cnt,
                        u32 m, u32 n, u32 k, u32 mode, u32 ks) {
     constexpr u32 M_PAD = NT * 8u;
-    __shared__ MvSmem<M_PAD> sm; __shared__ u32 is_last;
+    constexpr bool ONE_CH = (MV_K512 != 0) && (MV_ONE_CHUNK != 0) && SPLIT;
+    __shared__ MvSmem<M_PAD, ONE_CH> sm; __shared__ u32 is_last;
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
     u32 nb_tiles = (n + MV_BN - 1u) >> 4u, ob = SPLIT ? (blockIdx.x % nb_tiles) : blockIdx.x;
     u32 p = SPLIT ? (blockIdx.x / nb_tiles) : 0u, n0 = ob << 4u, r_base = warp << 2u;
@@ -374,6 +378,21 @@ TESSERA_FN void mv_run(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
     uint4 cur[5]; u8 cur_ph = 0u;
+    if constexpr (ONE_CH) {
+#if MV_K512
+        mv_load_w(w, n0, r_base, n, nblk, row_bytes, w_total, p, nchunks, lane, pol, cur, cur_ph);
+#pragma unroll
+        for (u32 r = 0u; r < 4u; r++) *reinterpret_cast<uint4*>(&sm.sw[0][r_base + r][lane << 2u]) = cur[r];
+        if (lane < 4u) *reinterpret_cast<uint4*>(&sm.sw[0][r_base + lane][128u]) = cur[4];
+        prim::block_sync();
+        const u32 *sw0 = sm.sw[0][g], *sw1 = sm.sw[0][g + 8u];
+        u32 ch_blk = p << 4u;
+        mv_mma_blk<NT, 0u>(sw0, sw1, warp, 0u, 0u, 16u, x, x_row, m, k, ch_blk, g, t, acc);
+        mv_mma_blk<NT, 1u>(sw0, sw1, warp, 0u, 0u, 16u, x, x_row, m, k, ch_blk, g, t, acc);
+        mv_mma_blk<NT, 2u>(sw0, sw1, warp, 0u, 0u, 16u, x, x_row, m, k, ch_blk, g, t, acc);
+        mv_mma_blk<NT, 3u>(sw0, sw1, warp, 0u, 0u, 16u, x, x_row, m, k, ch_blk, g, t, acc);
+#endif
+    } else {
     if (ch0 < ch1) mv_load_w(w, n0, r_base, n, nblk, row_bytes, w_total, ch0, nchunks, lane, pol, cur, cur_ph);
 #pragma unroll 1
     for (u32 ch = ch0; ch < ch1; ch++) {
@@ -421,6 +440,7 @@ TESSERA_FN void mv_run(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
         mv_mma_blk<NT, 2u>(sw0, sw1, warp, ph0, ph1, nb, x, x_row, m, k, ch_blk, g, t, acc);
         mv_mma_blk<NT, 3u>(sw0, sw1, warp, ph0, ph1, nb, x, x_row, m, k, ch_blk, g, t, acc);
 #endif
+    }
     }
     prim::block_sync();
 #pragma unroll
