@@ -17,6 +17,7 @@ use tessera_engine::progress::{Open, Progress, Unit};
 use tessera_engine::turns::{Rules, Turns};
 use tessera_engine::wasm::Module;
 use tessera_engine::{Memory, Recipe};
+use tessera_frontend_comm::mentat::ClusterSession;
 use tessera_tasks::api::{Info, SamplingSource};
 use tessera_tasks::loopguard::Spec as LoopGuard;
 
@@ -509,6 +510,17 @@ fn spawn_all(mut options: Options, default_source: SamplingSource) -> (Models, R
     )
 }
 
+/// Stops the active mentat session when `run` exits.
+struct SessionGuard(Option<Arc<ClusterSession>>);
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        if let Some(session) = &self.0 {
+            session.stop();
+        }
+    }
+}
+
 /// Loads the models, then answers requests until SIGTERM or SIGINT.
 pub fn run(mut options: Options) -> Result<(), String> {
     let (host, port) = (options.host.clone(), options.port);
@@ -518,14 +530,26 @@ pub fn run(mut options: Options) -> Result<(), String> {
         cors: options.cors_origin.clone(),
         ..Default::default()
     };
+    let mentat_env = tessera_frontend_settings::mentat();
+    options.ranks.apply_mentat(&mentat_env)?;
+    for more in &mut options.also {
+        more.ranks.validate_mentat()?;
+    }
     let alone = options.ranks.alone() && options.also.iter().all(|o| o.ranks.alone());
     if !options.also.is_empty() && !alone {
         return Err("--also cannot combine with ranks".into());
     }
     let settings = tessera_frontend_settings::read();
+    let served = options.served();
+    let session = SessionGuard(options.ranks.start_mentat(
+        &served,
+        &settings,
+        &options.progress,
+    )?);
     if options.ranks.follows() {
         let turns = Turns::new(options.seating());
         let followed = load(options, Slot::default(), &turns);
+        drop(session);
         return followed.and(tessera_engine::close_gpu(&settings));
     }
     tessera_http::Drain::catch_stop();
@@ -563,12 +587,25 @@ pub fn run(mut options: Options) -> Result<(), String> {
     if let Some(res) = drain.wait_stop(
         Duration::from_millis(20),
         &failed,
-        || !serving.is_finished(),
+        || {
+            if let Some(s) = &session.0
+                && slots.iter().all(|slot| slot.get().is_some())
+            {
+                s.announce_serving(bound.port());
+            }
+            !serving.is_finished()
+        },
         || slots.iter().all(|s| s.get().is_some()),
-        || tessera_engine::close_gpu(&settings),
+        || {
+            if let Some(s) = &session.0 {
+                s.stop();
+            }
+            tessera_engine::close_gpu(&settings)
+        },
     ) {
         return res;
     }
+    drop(session);
     serving
         .join()
         .map_err(|p| format!("worker serve-http panicked: {}", panic_message(p.as_ref())))

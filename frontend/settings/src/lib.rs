@@ -145,22 +145,21 @@ struct Env {
 
 /// Mentat cluster settings from `TESSERA_MENTAT*` variables.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) struct MentatEnv {
+pub struct MentatEnv {
     /// Daemon host or `host:port`, from `TESSERA_MENTAT`.
-    pub(crate) addr: Option<String>,
+    pub addr: Option<String>,
     /// Cluster group name, from `TESSERA_MENTAT_GROUP`.
-    pub(crate) group: Option<String>,
+    pub group: Option<String>,
     /// Rank-0 IP or DNS hostname, from `TESSERA_MENTAT_HEAD`.
-    pub(crate) head: Option<String>,
+    pub head: Option<String>,
     /// Cluster rank count, from `TESSERA_MENTAT_RANKS`.
-    pub(crate) ranks: Option<u32>,
+    pub ranks: Option<u32>,
     /// Fabric shape (`mesh` or `ring`), from `TESSERA_MENTAT_SHAPE`.
-    pub(crate) shape: Option<String>,
+    pub shape: Option<String>,
     /// Rendezvous TCP peer port, from `TESSERA_MENTAT_PORT`.
-    pub(crate) port: Option<u16>,
+    pub port: Option<u16>,
     /// Join timeout in seconds, from `TESSERA_MENTAT_TIMEOUT`.
-    pub(crate) timeout: Option<u64>,
+    pub timeout: Option<u64>,
 }
 
 /// A variable a request may set for one command.
@@ -279,8 +278,7 @@ pub fn router_model() -> Option<String> {
 }
 
 /// Mentat cluster overrides from `TESSERA_MENTAT*` variables.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn mentat() -> MentatEnv {
+pub fn mentat() -> MentatEnv {
     read();
     MENTAT
         .read()

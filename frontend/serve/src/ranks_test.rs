@@ -143,3 +143,46 @@ fn ranks_reload_together() {
     eng.dismiss().unwrap();
     assert_eq!(follower.join().unwrap().as_deref(), Some(&b"{}"[..]));
 }
+
+#[test]
+fn mentat_flags() {
+    use crate::start::Options;
+    use tessera_frontend_settings::MentatEnv;
+    let mut o = Options::default();
+    assert!(o.flag("--mentat", "localhost:6379".into()).is_some());
+    assert!(o.ranks.alone() && o.ranks.count() == 1);
+    assert!(o.flag("--ranks", "0".into()).is_none() && o.flag("--peer-port", "0".into()).is_none());
+    assert!(
+        o.flag("--mentat-shape", "star".into()).is_none()
+            && o.flag("--mentat-shape", "ring".into()).is_some()
+    );
+    assert!(o.ranks.validate_mentat().is_err());
+    for (k, v) in [
+        ("--group", "g"),
+        ("--ranks", "4"),
+        ("--head", "10.0.0.1"),
+        ("--peer-port", "29501"),
+        ("--join-timeout", "0"),
+    ] {
+        assert!(o.flag(k, v.into()).is_some(), "{k}");
+    }
+    assert!(!o.ranks.alone() && o.ranks.count() == 4 && o.ranks.validate_mentat().is_ok());
+    assert!(o.flag("--rank", "0".into()).is_some() && o.ranks.validate_mentat().is_err());
+
+    let mut env_r = Ranks::default();
+    let bad = MentatEnv {
+        shape: Some("bad".into()),
+        ..Default::default()
+    };
+    assert!(env_r.apply_mentat(&bad).is_err());
+    let good = MentatEnv {
+        addr: Some("127.0.0.1".into()),
+        group: Some("eg".into()),
+        head: Some("10.0.0.1".into()),
+        ranks: Some(2),
+        shape: Some("mesh".into()),
+        port: Some(29502),
+        timeout: Some(30),
+    };
+    assert!(env_r.apply_mentat(&good).is_ok() && !env_r.alone() && env_r.count() == 2);
+}

@@ -20,33 +20,33 @@ use std::time::Duration;
 use tessera_engine::comm::Port;
 
 #[derive(Default)]
-struct FakeState {
+pub(super) struct FakeState {
     http_chunked: bool,
     http_code: u16,
     local_snap: Value,
     group_snap: Value,
-    live_agents: BTreeMap<String, usize>,
+    pub(super) live_agents: BTreeMap<String, usize>,
     overlap_seen: usize,
-    meta_seen: Vec<BTreeMap<String, String>>,
+    pub(super) meta_seen: Vec<BTreeMap<String, String>>,
     notes_seen: Vec<(String, String)>,
-    services_seen: BTreeMap<String, Service>,
+    pub(super) services_seen: BTreeMap<String, Service>,
     pings_seen: usize,
     pongs_seen: usize,
     send_ping: bool,
     drop_once: bool,
-    claim_replies: VecDeque<Msg>,
-    live_claims: usize,
+    pub(super) claim_replies: VecDeque<Msg>,
+    pub(super) live_claims: usize,
 }
 
-struct FakeDaemon {
-    daemon: Daemon,
-    state: Arc<(Mutex<FakeState>, Condvar)>,
+pub(super) struct FakeDaemon {
+    pub(super) daemon: Daemon,
+    pub(super) state: Arc<(Mutex<FakeState>, Condvar)>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl FakeDaemon {
-    fn start(local_snap: Value, group_snap: Value) -> Self {
+    pub(super) fn start(local_snap: Value, group_snap: Value) -> Self {
         let (tcp, http, port) = bind_pair();
         let state = Arc::new((
             Mutex::new(FakeState {
@@ -68,7 +68,7 @@ impl FakeDaemon {
         }
     }
 
-    fn wait_for(&self, pred: impl Fn(&FakeState) -> bool) {
+    pub(super) fn wait_for(&self, pred: impl Fn(&FakeState) -> bool) {
         let (lock, cv) = &*self.state;
         let guard = lock.lock().unwrap();
         let (guard, _) = cv

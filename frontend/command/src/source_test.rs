@@ -1,4 +1,4 @@
-use crate::source::{Origin, Source, router_origin, split};
+use crate::source::{Origin, Source, peers_count, router_origin, split};
 use tessera_engine::progress::Progress;
 
 const GLM53: &str = concat!(
@@ -108,4 +108,7 @@ fn parses_router_origin() {
     ));
     assert!(matches!(router_origin(GLM53), Ok(Origin::Recipe(_))));
     assert!(matches!(router_origin("models/qwen"), Ok(Origin::Model(_))));
+    assert_eq!(peers_count(&words(&["--peers", "a:1,b:2"])), Some(2));
+    assert_eq!(peers_count(&words(&["--ranks", "4"])), Some(4));
+    assert_eq!(peers_count(&words(&["--ranks", "0"])), None);
 }

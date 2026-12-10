@@ -283,12 +283,22 @@ pub(crate) fn unwrap_profile(origin: &Origin) -> (&Origin, Option<&str>) {
     }
 }
 
-/// Counts ranks given by `--peers`.
+/// Counts ranks given by `--peers`, `--ranks`, or mentat env.
 pub(crate) fn peers_count(flags: &[String]) -> Option<u32> {
-    let idx = flags.iter().position(|f| f == "--peers")?;
-    let val = flags.get(idx + 1)?;
-    let n = val.split(',').filter(|s| !s.trim().is_empty()).count();
-    (n > 0).then_some(n as u32)
+    if let Some(idx) = flags.iter().position(|f| f == "--peers")
+        && let Some(val) = flags.get(idx + 1)
+    {
+        let n = val.split(',').filter(|s| !s.trim().is_empty()).count();
+        return (n > 0).then_some(n as u32);
+    }
+    if let Some(idx) = flags.iter().position(|f| f == "--ranks")
+        && let Some(val) = flags.get(idx + 1)
+    {
+        return val.parse::<u32>().ok().filter(|&n| n > 0);
+    }
+    let env = tessera_frontend_settings::mentat();
+    let active = env.addr.is_some() || flags.iter().any(|f| f == "--mentat");
+    active.then(|| env.ranks.filter(|&n| n > 0)).flatten()
 }
 
 /// Opens the raw recipe and explicit `--profile` name.

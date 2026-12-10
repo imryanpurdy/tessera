@@ -60,10 +60,29 @@ impl From<WireError> for PlanError {
 
 /// Selected topology shape for mentat cluster election.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ShapeMode {
+pub enum ShapeMode {
     #[default]
     Mesh,
     Ring,
+}
+
+impl ShapeMode {
+    /// Parses a CLI or env shape name (`mesh` or `ring`).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "mesh" => Some(Self::Mesh),
+            "ring" => Some(Self::Ring),
+            _ => None,
+        }
+    }
+
+    /// Wire and metadata name for this topology shape.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Mesh => "mesh",
+            Self::Ring => "ring",
+        }
+    }
 }
 
 /// Options controlling cluster membership election and ring claims.

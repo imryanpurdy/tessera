@@ -218,6 +218,9 @@ impl<'a> Load<'a> {
                     .ranks
                     .follows()
                     .then(|| self.options.ranks.rank());
+                if follower.is_some() {
+                    self.options.ranks.mark_serving();
+                }
                 let seconds = self.started.elapsed().as_secs_f64();
                 tessera_tasks::api::watch::ready(&self.info.name, seconds);
                 let line = ready_line(&self.info.name, follower, seconds);

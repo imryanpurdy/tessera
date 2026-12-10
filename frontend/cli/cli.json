@@ -304,6 +304,34 @@
         {
           "flag": "--moe",
           "takes": true
+        },
+        {
+          "flag": "--mentat",
+          "takes": true
+        },
+        {
+          "flag": "--group",
+          "takes": true
+        },
+        {
+          "flag": "--ranks",
+          "takes": true
+        },
+        {
+          "flag": "--head",
+          "takes": true
+        },
+        {
+          "flag": "--mentat-shape",
+          "takes": true
+        },
+        {
+          "flag": "--peer-port",
+          "takes": true
+        },
+        {
+          "flag": "--join-timeout",
+          "takes": true
         }
       ],
       "words": false,
@@ -613,6 +641,34 @@
         },
         {
           "flag": "--moe",
+          "takes": true
+        },
+        {
+          "flag": "--mentat",
+          "takes": true
+        },
+        {
+          "flag": "--group",
+          "takes": true
+        },
+        {
+          "flag": "--ranks",
+          "takes": true
+        },
+        {
+          "flag": "--head",
+          "takes": true
+        },
+        {
+          "flag": "--mentat-shape",
+          "takes": true
+        },
+        {
+          "flag": "--peer-port",
+          "takes": true
+        },
+        {
+          "flag": "--join-timeout",
           "takes": true
         }
       ],
@@ -988,6 +1044,34 @@
         {
           "flag": "--moe",
           "takes": true
+        },
+        {
+          "flag": "--mentat",
+          "takes": true
+        },
+        {
+          "flag": "--group",
+          "takes": true
+        },
+        {
+          "flag": "--ranks",
+          "takes": true
+        },
+        {
+          "flag": "--head",
+          "takes": true
+        },
+        {
+          "flag": "--mentat-shape",
+          "takes": true
+        },
+        {
+          "flag": "--peer-port",
+          "takes": true
+        },
+        {
+          "flag": "--join-timeout",
+          "takes": true
         }
       ],
       "words": false,
@@ -1319,6 +1403,34 @@
         },
         {
           "flag": "--moe",
+          "takes": true
+        },
+        {
+          "flag": "--mentat",
+          "takes": true
+        },
+        {
+          "flag": "--group",
+          "takes": true
+        },
+        {
+          "flag": "--ranks",
+          "takes": true
+        },
+        {
+          "flag": "--head",
+          "takes": true
+        },
+        {
+          "flag": "--mentat-shape",
+          "takes": true
+        },
+        {
+          "flag": "--peer-port",
+          "takes": true
+        },
+        {
+          "flag": "--join-timeout",
           "takes": true
         }
       ],
@@ -1665,6 +1777,34 @@
         },
         {
           "flag": "--moe",
+          "takes": true
+        },
+        {
+          "flag": "--mentat",
+          "takes": true
+        },
+        {
+          "flag": "--group",
+          "takes": true
+        },
+        {
+          "flag": "--ranks",
+          "takes": true
+        },
+        {
+          "flag": "--head",
+          "takes": true
+        },
+        {
+          "flag": "--mentat-shape",
+          "takes": true
+        },
+        {
+          "flag": "--peer-port",
+          "takes": true
+        },
+        {
+          "flag": "--join-timeout",
           "takes": true
         }
       ],
