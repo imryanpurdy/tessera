@@ -10,12 +10,11 @@ type Check = fn(&Tree, T) -> Option<Result<Vec<Draft>, String>>;
 
 fn push(g: &mut Graph, op: Op, args: Vec<NodeId>, ty: TensorType) -> NodeId {
     let id = NodeId(g.nodes.len() as u32);
-    let numerics = None;
     g.nodes.push(Node {
         op,
         args,
         ty,
-        numerics,
+        numerics: None,
     });
     id
 }
@@ -263,13 +262,14 @@ fn mla_attend_knobs() {
     }
     let db = draft_out(&ring_tree(&g, &base, 1), check_mla);
     let dt = draft_out(&ring_tree(&g, &tuned, 1), check_mla);
-    let got = (db.len(), dt.len(), dt[0].kernel.sizes().last().copied());
-    assert_eq!(got, (2, 2, Some(2)));
+    assert_eq!((db.len(), dt.len(), dt[0].kernel.sizes()[5]), (2, 2, 2));
     assert_ne!(db[0].kernel.identity(), dt[0].kernel.identity());
     assert!(draft_cuda_text(&dt[0]).contains("#define MLA_MIN_BLOCKS 4"));
     assert_eq!(dt[1].kernel.needs().group_threads, 128);
-    assert_eq!(db[1].kernel.source().entry(), "tessera_mla_reduce");
-    assert_eq!(dt[1].kernel.source().entry(), "t128_tessera_mla_reduce");
+    assert_eq!(
+        (db[1].kernel.source().entry(), dt[1].kernel.source().entry()),
+        ("tessera_mla_reduce", "t128_tessera_mla_reduce")
+    );
 }
 
 #[test]
@@ -563,15 +563,9 @@ fn sm121_mla_wave_splits() {
     g.dims[1] = Dim::bounded(Rows, 256);
     let (mut sm121, mut sm120) = (kept_dev(BF16_FORM), kept_dev(BF16_FORM));
     (sm121.platform.arch, sm120.platform.arch) = ("sm_121".into(), "sm_120".into());
-    let sp = |d, r| {
-        let ds = draft_out(&ring_tree(&g, d, r), check_mla);
-        *ds[0].kernel.sizes().last().unwrap()
-    };
-    let (rs, w1, w0) = (
-        [1, 2, 4, 8, 16, 64, 256],
-        [24, 12, 6, 4, 3, 3, 1],
-        [16, 16, 16, 16, 8, 4, 1],
-    );
+    let sp = |d, r| draft_out(&ring_tree(&g, d, r), check_mla)[0].kernel.sizes()[5];
+    let rs = [1, 2, 4, 8, 16, 64, 256];
+    let (w1, w0) = ([24, 12, 6, 4, 3, 3, 1], [16, 16, 16, 16, 8, 4, 1]);
     for i in 0..rs.len() {
         assert_eq!((sp(&sm121, rs[i]), sp(&sm120, rs[i])), (w1[i], w0[i]));
     }
@@ -589,8 +583,10 @@ fn sm121_mla_wave_splits() {
     slice_latent(&mut g_fp8);
     let mut f121 = with_knob(kept_dev(FP8_FORM), "fast_mla_attend:fp8_q=1");
     f121.platform.arch = "sm_121".into();
-    let df = draft_out(&ring_tree(&g_fp8, &f121, 2048), check_mla);
-    assert!(draft_cuda_text(&df[0]).contains("#define MLA_FP8_DB 1"));
+    let txt = |d: &Device| draft_cuda_text(&draft_out(&ring_tree(&g_fp8, d, 2048), check_mla)[0]);
+    let t121 = txt(&f121);
+    assert!(t121.contains("#define MLA_FP8_DB 1") && t121.contains("#define ATTN_CP_CA 1"));
+    assert!(!txt(&with_knob(f121, "fast_mla_attend:kv_l1=0")).contains("#define ATTN_CP_CA 1"));
 }
 
 #[test]
@@ -795,9 +791,8 @@ fn indexer_slot_group_parity() {
         for &(tag, sl, pos) in &cases {
             let (rows, plan) = (sl.len(), low(sl.len() as u64, &dev));
             let mut it = plan.steps.iter();
-            let st = it.find(|x| x.kernel.name() == "fast_indexer").unwrap();
-            let src = st.kernel.source();
-            assert!(src.entry().contains(want), "{tag}: {}", src.entry());
+            let st = it.find(|x| x.rule == "fast_indexer").unwrap();
+            assert!(st.kernel.source().entry().contains(want), "{tag}");
             run.replan(&plan).unwrap();
             let inp = mk(rows, sl.to_vec(), pos.to_vec(), &mut rng);
             let w = run_kept(&g, &[], &mut store, 0, &inp).unwrap();

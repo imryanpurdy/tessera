@@ -157,13 +157,11 @@ fn attend_source(k: &SplitAttend) -> Source {
         (k.rot_q, "MLA_ROT_Q"),
         (k.rot_out, "MLA_ROT_OUT"),
         (k.fp8_db, "MLA_FP8_DB"),
+        (k.kv_l1, "ATTN_CP_CA"),
     ];
     defs.extend(flags.into_iter().filter(|f| f.0).map(|(_, n)| (n, 1)));
-    attend_entry(
-        k.entry,
-        k.kind.is_wide(),
-        io_defs(defs, k.x_bf16, k.y_bf16, false),
-    )
+    let io = io_defs(defs, k.x_bf16, k.y_bf16, false);
+    attend_entry(k.entry, k.kind.is_wide(), io)
 }
 
 /// Grouped-Q split-K MLA or GQA over KV.
@@ -178,7 +176,7 @@ fn attend_source(k: &SplitAttend) -> Source {
     order = Order::PerConfig,
     source = attend_source(self),
     launches = attend_launches,
-    load = attend_load, load_key = tessera_lower::load_key(((self.kind, self.rows, self.heads, self.kv_heads, self.out_width, self.keys), (self.context, self.kept.name(), self.picks, self.from_list, self.has_sinks), (self.scale.to_bits(), self.window, self.splits, self.min_blocks, self.kv_form.name(), self.entry, self.stage.is_some(), self.q_split), (self.x_bf16, self.y_bf16, self.rot_q, self.rot_out, self.fp8_db))),
+    load = attend_load, load_key = tessera_lower::load_key(((self.kind, self.rows, self.heads, self.kv_heads, self.out_width, self.keys), (self.context, self.kept.name(), self.picks, self.from_list, self.has_sinks), (self.scale.to_bits(), self.window, self.splits, self.min_blocks, self.kv_form.name(), self.entry, self.stage.is_some(), self.q_split), (self.x_bf16, self.y_bf16, self.rot_q, self.rot_out, self.fp8_db, self.kv_l1))),
     unproven,
 )]
 struct SplitAttend {
@@ -202,6 +200,7 @@ struct SplitAttend {
     rot_q: bool,
     rot_out: bool,
     fp8_db: bool,
+    kv_l1: bool,
     kv_form: &'static dyn Stored,
     entry: &'static str,
     stage: Option<(usize, usize)>,
@@ -662,6 +661,7 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
         rot_q,
         rot_out: splits == 1 && rot_out,
         fp8_db: fp8_db && rows <= tune.fp8_db_max_rows(),
+        kv_l1: tune.kv_l1(),
         kv_form,
         entry,
         stage: stage.map(|(s, _)| (s.ids_off, s.kv_off)),

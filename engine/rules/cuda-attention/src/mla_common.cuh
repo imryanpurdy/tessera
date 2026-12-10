@@ -143,7 +143,11 @@ static __device__ __forceinline__ void attn_ldm_x4_t(u32 d[4], const void* s) { 
 static __device__ __forceinline__ void attn_cp_async16(void* dst, const void* src, u32 bytes) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     u32 a = u32(__cvta_generic_to_shared(dst));
+#if defined(ATTN_CP_CA) && ATTN_CP_CA != 0
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n" :: "r"(a), "l"(src), "r"(bytes) : "memory");
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(a), "l"(src), "r"(bytes) : "memory");
+#endif
 #else
     *reinterpret_cast<uint4*>(dst) = (bytes != 0u) ? *reinterpret_cast<const uint4*>(src) : make_uint4(0u, 0u, 0u, 0u);
 #endif

@@ -1,46 +1,47 @@
 use super::{AttendKind, MLA_LATENT, Tree};
 use tessera_lower::plan_target;
 
-tessera_registry::knob_table! {
-    kernel "fast_mla_attend" as MlaTune;
-    splits, knob 1..=32, unset;
-    split_goal, knob 1..=2048, unset;
-    split_cap = 32, knob 1..=32;
+macro_rules! mla_knob_table {
+    ($kernel:literal as $ty:ident; $($rest:tt)*) => {
+        tessera_registry::knob_table! {
+            kernel $kernel as $ty;
+            splits, knob 1..=32, unset;
+            split_goal, knob 1..=2048, unset;
+            split_cap = 32, knob 1..=32;
+            min_blocks, knob 1..=16, unset;
+            reduce_min_blocks, knob 1..=16, unset;
+            reduce_threads = 160, knob 32..=1024;
+            fp8_q = 0, knob 0..=1;
+            host_stage_min_rows = 16, knob 0..=4096;
+            host_stage_mb = 48, knob 1..=512;
+            host_stage_min_blocks, knob 1..=6, unset;
+            $($rest)*
+        }
+    };
+}
+
+mla_knob_table! {
+    "fast_mla_attend" as MlaTune;
     split_wave, knob 1..=512, unset;
     split_min_keys = 0, knob 0..=4096;
-    min_blocks, knob 1..=16, unset;
-    reduce_min_blocks, knob 1..=16, unset;
-    reduce_threads = 160, knob 32..=1024;
-    fp8_q = 0, knob 0..=1;
     fp8_db_max_rows = 32, knob 0..=usize::MAX as u64;
     i4_v512_min_rows = 16, knob 1..=128;
     i4_wide_min_heads = 32, knob 32..=128;
-    host_stage_min_rows = 16, knob 0..=4096;
-    host_stage_mb = 48, knob 1..=512;
-    host_stage_min_blocks, knob 1..=6, unset;
+    kv_l1 = 0, knob 0..=1;
     split_wave = 96, chip "sm_121";
     split_cap = 24, chip "sm_121";
     split_min_keys = 128, chip "sm_121";
     fp8_db_max_rows = usize::MAX, chip "sm_121";
     reduce_threads = 128, chip "sm_121";
     reduce_min_blocks = 8, chip "sm_121";
+    kv_l1 = 1, chip "sm_121";
 }
 
-tessera_registry::knob_table! {
-    kernel "fast_mla_attend_64" as Mla64Tune;
-    splits, knob 1..=32, unset;
-    split_goal, knob 1..=2048, unset;
-    split_cap = 32, knob 1..=32;
-    min_blocks, knob 1..=16, unset;
-    reduce_min_blocks, knob 1..=16, unset;
-    reduce_threads = 160, knob 32..=1024;
-    host_stage_min_rows = 16, knob 0..=4096;
-    host_stage_mb = 48, knob 1..=512;
-    host_stage_min_blocks, knob 1..=6, unset;
+mla_knob_table! {
+    "fast_mla_attend_64" as Mla64Tune;
     multirow_min_rows = 128, knob 1..=4096;
     multirow_min_keys = 0, knob 0..=1_048_576;
     multirow_fp8_row_keys = 0, knob 0..=262_144;
-    fp8_q = 0, knob 0..=1;
     multirow_min_keys = 4096, rows 512..=2048, chip "sm_121";
     multirow_fp8_row_keys = 2560, chip "sm_121";
 }
@@ -88,13 +89,25 @@ pub(super) enum AttendTune<'a> {
     Gqa(GqaTune<'a>),
 }
 
-macro_rules! dispatch {
-    ($self:expr, $method:ident) => {
-        match $self {
-            Self::Mla(t) => t.$method(),
-            Self::Mla64(t) => t.$method(),
-            Self::Gqa(t) => t.$method(),
-        }
+macro_rules! attend_getters {
+    ($($vis:vis fn $name:ident -> $ret:ty;)* @mla $($mvis:vis fn $mname:ident -> $mret:ty = $mdef:expr;)* @both $($bvis:vis fn $bname:ident -> $bret:ty = $bdef:expr;)*) => {
+        $($vis fn $name(self) -> $ret {
+            match self {
+                Self::Mla(t) => t.$name(),
+                Self::Mla64(t) => t.$name(),
+                Self::Gqa(t) => t.$name(),
+            }
+        })*
+        $($mvis fn $mname(self) -> $mret {
+            match self { Self::Mla(t) => t.$mname(), _ => $mdef }
+        })*
+        $($bvis fn $bname(self) -> $bret {
+            match self {
+                Self::Mla(t) => t.$bname(),
+                Self::Mla64(t) => t.$bname(),
+                Self::Gqa(_) => $bdef,
+            }
+        })*
     };
 }
 
@@ -110,88 +123,32 @@ impl<'a> AttendTune<'a> {
         }
     }
 
-    pub(super) fn splits(self) -> Option<usize> {
-        dispatch!(self, splits)
-    }
-    pub(super) fn split_goal(self) -> Option<usize> {
-        dispatch!(self, split_goal)
-    }
-    pub(super) fn split_cap(self) -> usize {
-        dispatch!(self, split_cap)
-    }
-    pub(super) fn split_wave(self) -> Option<usize> {
-        match self {
-            Self::Mla(t) => t.split_wave(),
-            _ => None,
-        }
-    }
-    pub(super) fn split_min_keys(self) -> usize {
-        match self {
-            Self::Mla(t) => t.split_min_keys(),
-            _ => 0,
-        }
-    }
-    pub(super) fn min_blocks(self) -> Option<usize> {
-        dispatch!(self, min_blocks)
-    }
-    pub(super) fn reduce_min_blocks(self) -> Option<usize> {
-        dispatch!(self, reduce_min_blocks)
-    }
-    pub(super) fn reduce_threads(self) -> usize {
-        dispatch!(self, reduce_threads)
+    attend_getters! {
+        pub(super) fn splits -> Option<usize>;
+        pub(super) fn split_goal -> Option<usize>;
+        pub(super) fn split_cap -> usize;
+        pub(super) fn min_blocks -> Option<usize>;
+        pub(super) fn reduce_min_blocks -> Option<usize>;
+        pub(super) fn reduce_threads -> usize;
+        @mla
+        pub(super) fn split_wave -> Option<usize> = None;
+        pub(super) fn split_min_keys -> usize = 0;
+        pub(super) fn fp8_db_max_rows -> usize = 0;
+        pub(super) fn i4_v512_min_rows -> usize = 16;
+        pub(super) fn i4_wide_min_heads -> usize = 32;
+        @both
+        pub(super) fn host_stage_min_rows -> usize = 0;
+        pub(super) fn host_stage_mb -> usize = 48;
+        pub(super) fn host_stage_min_blocks -> Option<usize> = None;
     }
 
     pub(super) fn fp8_q(self) -> bool {
-        match self {
-            Self::Mla(t) => t.fp8_q() != 0,
-            Self::Mla64(t) => t.fp8_q() != 0,
-            _ => false,
-        }
+        matches!(self, Self::Mla(t) if t.fp8_q() != 0)
+            || matches!(self, Self::Mla64(t) if t.fp8_q() != 0)
     }
 
-    pub(super) fn fp8_db_max_rows(self) -> usize {
-        match self {
-            Self::Mla(t) => t.fp8_db_max_rows(),
-            _ => 0,
-        }
-    }
-
-    pub(super) fn i4_v512_min_rows(self) -> usize {
-        match self {
-            Self::Mla(t) => t.i4_v512_min_rows(),
-            _ => 16,
-        }
-    }
-
-    pub(super) fn i4_wide_min_heads(self) -> usize {
-        match self {
-            Self::Mla(t) => t.i4_wide_min_heads(),
-            _ => 32,
-        }
-    }
-
-    pub(super) fn host_stage_min_rows(self) -> usize {
-        match self {
-            Self::Mla(t) => t.host_stage_min_rows(),
-            Self::Mla64(t) => t.host_stage_min_rows(),
-            Self::Gqa(_) => 0,
-        }
-    }
-
-    pub(super) fn host_stage_mb(self) -> usize {
-        match self {
-            Self::Mla(t) => t.host_stage_mb(),
-            Self::Mla64(t) => t.host_stage_mb(),
-            Self::Gqa(_) => 48,
-        }
-    }
-
-    pub(super) fn host_stage_min_blocks(self) -> Option<usize> {
-        match self {
-            Self::Mla(t) => t.host_stage_min_blocks(),
-            Self::Mla64(t) => t.host_stage_min_blocks(),
-            Self::Gqa(_) => None,
-        }
+    pub(super) fn kv_l1(self) -> bool {
+        matches!(self, Self::Mla(t) if t.kv_l1() != 0)
     }
 
     pub(super) fn multirow_min_rows(self) -> usize {
