@@ -1,6 +1,6 @@
 use tessera_bundle::names::rules;
 use tessera_bundle_core::{AUDIO_LOADERS, VISION_LOADERS};
-use tessera_chat::{FORMATS, RENDERERS};
+use tessera_chat::{DIALECTS, FORMATS, RENDERERS};
 
 /// Every family name, grouped by registering crate.
 const DENSE: [&str; 11] = [
@@ -53,4 +53,7 @@ fn families_register() {
         "smollm2",
     ];
     assert_eq!(formats, want);
+    let mut dialects: Vec<_> = DIALECTS.iter().map(|d| d.name).collect();
+    dialects.sort_unstable();
+    assert_eq!(dialects, ["glm53", "hy4", "qwen4"]);
 }

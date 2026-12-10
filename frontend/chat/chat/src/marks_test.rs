@@ -2,6 +2,7 @@ use crate::{EDGE_MARK as E, FunctionCall, Message, MessagePart, PLAIN_MARK as P}
 use crate::{RenderOptions, Template, ToolCall};
 use serde_json::json;
 use std::path::Path;
+use tessera_chat_formats as _;
 
 /// ChatML that trims assistant text, like Qwen4's template.
 const SOURCE: &str = "{% for m in messages %}<|im_start|>{{ m.role }}\n\

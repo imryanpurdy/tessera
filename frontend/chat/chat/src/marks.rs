@@ -10,27 +10,6 @@ pub const PLAIN_MARK: char = '\u{FDD0}';
 /// Edge of message data. Tokenizers split the text there.
 pub const EDGE_MARK: char = '\u{FDD1}';
 
-/// Tokenizer classes whose chat encoders keep message data apart.
-const KEEPS_DATA: &[&str] = &["Qwen4Tokenizer"];
-/// Model types whose chat encoders keep message data apart.
-const TYPES: &[&str] = &[
-    "qwen4",
-    "qwen4_text",
-    "qwen4_moe",
-    "qwen4_moe_text",
-    "qwen4_exp",
-    "qwen4_exp_text",
-];
-/// Model classes whose chat encoders keep message data apart.
-const CLASSES: &[&str] = &[
-    "Qwen4ForConditionalGeneration",
-    "Qwen4ForCausalLM",
-    "Qwen4MoeForConditionalGeneration",
-    "Qwen4MoeForCausalLM",
-    "Qwen4ExpForConditionalGeneration",
-    "Qwen4ExpForCausalLM",
-];
-
 /// Messages and tool schemas with their data marked.
 type Marked = (Vec<Message>, Vec<Value>);
 
@@ -259,7 +238,7 @@ fn probe(control: &str) -> (Vec<Message>, Vec<Value>) {
 impl Template {
     /// Notes whether the tokenizer's encoder keeps message data apart.
     pub(crate) fn marking(mut self, class: Option<&str>) -> Self {
-        self.keeps_data = class.is_some_and(|c| KEEPS_DATA.contains(&c));
+        self.keeps_data = class.is_some_and(crate::dialect::keeps_data);
         self
     }
 
@@ -270,12 +249,8 @@ impl Template {
             return self.keeps_data;
         };
         // The model loader spots the family by these fields.
-        let kind = c["model_type"].as_str().is_some_and(|t| TYPES.contains(&t));
-        let class = [&c["_class_name"], &c["architectures"][0]];
-        let class = class
-            .iter()
-            .any(|v| v.as_str().is_some_and(|n| CLASSES.contains(&n)));
-        self.keeps_data || kind || class
+        let class = [&c["_class_name"], &c["architectures"][0]].map(Value::as_str);
+        self.keeps_data || crate::dialect::model_keeps(c["model_type"].as_str(), class)
     }
 
     /// Whether marks are on.

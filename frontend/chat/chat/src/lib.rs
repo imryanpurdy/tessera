@@ -3,6 +3,7 @@
 mod config;
 #[cfg(test)]
 mod config_test;
+mod dialect;
 mod marks;
 #[cfg(test)]
 mod marks_test;
@@ -12,6 +13,7 @@ mod response;
 mod template;
 
 pub use config::ChatSettings;
+pub use dialect::{DIALECTS, Dialect};
 pub use marks::{EDGE_MARK, Marks, PLAIN_MARK};
 pub use native::{RENDERERS, Renderer, Signs};
 pub use response::{FORMATS, Format, escape_attr, pick as pick_format};
