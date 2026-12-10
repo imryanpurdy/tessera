@@ -1,13 +1,19 @@
 //! GLM-5.3 image preprocessing, span geometry, and patch packing.
 
-use crate::Error;
-use crate::vision::{decode_image, resize_bicubic};
+#[cfg(test)]
+mod glm53_test;
 
-pub(crate) const PATCH: usize = 14;
-pub(crate) const MERGE: usize = 2;
-pub(crate) const TEMPORAL: usize = 2;
-pub(crate) const FACTOR: usize = PATCH * MERGE;
-pub(crate) const PATCH_DIM: usize = 3 * TEMPORAL * PATCH * PATCH;
+use tessera_codec::{
+    EncodedBatch, Error, PatchGrid as Prepared, Tower, VisionCodec, decode_image, resize_bicubic,
+    run_chunks,
+};
+use tessera_mem::Tensor;
+
+const PATCH: usize = 14;
+const MERGE: usize = 2;
+const TEMPORAL: usize = 2;
+const FACTOR: usize = PATCH * MERGE;
+const PATCH_DIM: usize = 3 * TEMPORAL * PATCH * PATCH;
 const MIN_TOKENS: usize = 16;
 const MAX_TOKENS: usize = 8_000;
 const MAX_SPAN: usize = 16_000;
@@ -20,35 +26,20 @@ const STDV: [f64; 3] = [0.268_629_54, 0.261_302_58, 0.275_777_11];
 
 /// Content resize and padded target dimensions for one image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Plan {
-    pub(crate) target_h: usize,
-    pub(crate) target_w: usize,
-    pub(crate) content_h: usize,
-    pub(crate) content_w: usize,
-}
-
-/// Resized and zero-padded RGB image ready for patch packing.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Prepared {
-    pub(crate) vit_h: usize,
-    pub(crate) vit_w: usize,
-    pub(crate) rgb: Vec<u8>,
-}
-
-impl Prepared {
-    /// Merged 2x2 visual tokens before row-break insertion.
-    pub(crate) fn merged(&self) -> usize {
-        (self.vit_h / MERGE) * (self.vit_w / MERGE)
-    }
+struct Plan {
+    pub target_h: usize,
+    pub target_w: usize,
+    pub content_h: usize,
+    pub content_w: usize,
 }
 
 /// Packed vision tower input buffers for a batch of images.
 #[derive(Clone, Debug)]
-pub(crate) struct PackedBatch {
-    pub(crate) total_m: usize,
-    pub(crate) patches: Vec<f32>,
-    pub(crate) rot_coords: Vec<u32>,
-    pub(crate) bounds: Vec<u32>,
+struct PackedBatch {
+    pub total_m: usize,
+    pub patches: Vec<f32>,
+    pub rot_coords: Vec<u32>,
+    pub bounds: Vec<u32>,
 }
 
 fn align(v: usize) -> usize {
@@ -56,7 +47,7 @@ fn align(v: usize) -> usize {
 }
 
 /// Spliced token span `H_p * (W_p + 1)` including row breaks.
-pub(crate) fn span_of(vit_h: usize, vit_w: usize) -> Result<usize, Error> {
+fn span_of(vit_h: usize, vit_w: usize) -> Result<usize, Error> {
     if vit_h == 0 || vit_w == 0 || !vit_h.is_multiple_of(MERGE) || !vit_w.is_multiple_of(MERGE) {
         return Err(format!("invalid GLM-5.3 patch grid {vit_h}x{vit_w}").into());
     }
@@ -75,7 +66,7 @@ pub(crate) fn span_of(vit_h: usize, vit_w: usize) -> Result<usize, Error> {
 }
 
 /// Computes padded `(target_h, target_w)` multiples of 28.
-pub(crate) fn smart_resize(height: usize, width: usize) -> Result<(usize, usize), Error> {
+fn smart_resize(height: usize, width: usize) -> Result<(usize, usize), Error> {
     if height == 0 || width == 0 {
         return Err("empty image".into());
     }
@@ -120,7 +111,7 @@ pub(crate) fn smart_resize(height: usize, width: usize) -> Result<(usize, usize)
 }
 
 /// Plans bicubic content dimensions and right/bottom zero-padded target size.
-pub(crate) fn plan(width: usize, height: usize) -> Result<Plan, Error> {
+fn plan(width: usize, height: usize) -> Result<Plan, Error> {
     let (target_h, target_w) = smart_resize(height, width)?;
     let mut scale = (target_h as f64 / height as f64).min(target_w as f64 / width as f64);
     let raw_budget = (TEMPORAL as u64)
@@ -141,7 +132,7 @@ pub(crate) fn plan(width: usize, height: usize) -> Result<Plan, Error> {
 }
 
 /// Resizes packed RGB with Pillow-exact bicubic and zero-pads right/bottom.
-pub(crate) fn prepare_rgb(rgb: &[u8], width: usize, height: usize) -> Result<Prepared, Error> {
+fn prepare_rgb(rgb: &[u8], width: usize, height: usize) -> Result<Prepared, Error> {
     if rgb.len() != width.saturating_mul(height).saturating_mul(3) {
         return Err("RGB buffer length mismatch".into());
     }
@@ -168,20 +159,20 @@ pub(crate) fn prepare_rgb(rgb: &[u8], width: usize, height: usize) -> Result<Pre
 }
 
 /// Decodes encoded image bytes and runs GLM-5.3 preprocessing.
-pub(crate) fn prepare_bytes(bytes: &[u8]) -> Result<Prepared, Error> {
+fn prepare_bytes(bytes: &[u8]) -> Result<Prepared, Error> {
     let im = decode_image(bytes)?;
     prepare_rgb(&im.pixels, im.width, im.height)
 }
 
 /// Packs prepared images into `[M, 4, 1176]` CLIP-normalized patches.
-pub(crate) fn pack_batch(images: &[Prepared]) -> PackedBatch {
+fn pack_batch(images: &[Prepared]) -> PackedBatch {
     let mut lut = [[0.0f32; 256]; 3];
     for c in 0..3 {
         for (u, cell) in lut[c].iter_mut().enumerate() {
             *cell = ((u as f64 / 255.0 - MEAN[c]) / STDV[c]) as f32;
         }
     }
-    let total_m: usize = images.iter().map(Prepared::merged).sum();
+    let total_m: usize = images.iter().map(|im| im.merged(MERGE)).sum();
     let total_p = total_m * 4;
     let mut patches = vec![0.0f32; total_p * PATCH_DIM];
     let mut rot_coords = Vec::with_capacity(total_p * 3);
@@ -230,43 +221,55 @@ pub(crate) fn pack_batch(images: &[Prepared]) -> PackedBatch {
     }
 }
 
-fn encode_glm53(
-    tower: &super::tower::VisionTower,
-    raw_images: &[Vec<u8>],
-) -> Result<super::tower::EncodedBatch, Error> {
-    let mut prepped = Vec::with_capacity(raw_images.len());
-    for bytes in raw_images {
-        let p = prepare_bytes(bytes)?;
-        let merged = p.merged();
-        if merged > tower.max_merged {
-            return Err(format!(
-                "image needs {merged} merged tokens (max {})",
-                tower.max_merged
-            )
-            .into());
-        }
-        prepped.push(p);
+/// The GLM-5.3 vision codec.
+struct Glm53;
+
+impl VisionCodec for Glm53 {
+    fn kind(&self) -> &'static str {
+        "glm53"
     }
-    tower.run_chunks(
-        &prepped,
-        |p| (p.vit_h / MERGE, p.vit_w / MERGE),
-        |slice| {
-            let b = pack_batch(slice);
-            Box::new(move || {
-                vec![
-                    tessera_engine::Tensor::f32(vec![b.total_m, 4, PATCH_DIM], b.patches),
-                    tessera_engine::Tensor::u32(vec![b.total_m, 4, 3], b.rot_coords),
-                    tessera_engine::Tensor::u32(vec![b.total_m, 4, 2], b.bounds),
-                ]
-            })
-        },
-    )
+
+    fn model_name(&self) -> &'static str {
+        "glm53v"
+    }
+
+    fn image_marks(&self) -> Option<(&'static str, &'static str)> {
+        Some(("<|image|>", "<|begin_of_image|><|image|><|end_of_image|>"))
+    }
+
+    fn prepend_visual(&self) -> bool {
+        false
+    }
+
+    fn encode(&self, tower: &dyn Tower, raw_images: &[Vec<u8>]) -> Result<EncodedBatch, Error> {
+        let max_merged = tower.params().max_merged;
+        let mut prepped = Vec::with_capacity(raw_images.len());
+        for bytes in raw_images {
+            let p = prepare_bytes(bytes)?;
+            let merged = p.merged(MERGE);
+            if merged > max_merged {
+                return Err(
+                    format!("image needs {merged} merged tokens (max {max_merged})").into(),
+                );
+            }
+            prepped.push(p);
+        }
+        run_chunks(
+            tower,
+            &prepped,
+            |p| (p.vit_h / MERGE, p.vit_w / MERGE),
+            |slice| {
+                let b = pack_batch(slice);
+                Box::new(move || {
+                    vec![
+                        Tensor::f32(vec![b.total_m, 4, PATCH_DIM], b.patches),
+                        Tensor::u32(vec![b.total_m, 4, 3], b.rot_coords),
+                        Tensor::u32(vec![b.total_m, 4, 2], b.bounds),
+                    ]
+                })
+            },
+        )
+    }
 }
 
-super::tower::codec!(super::tower::VisionCodec {
-    kind: "glm53",
-    model_name: "glm53v",
-    image_marks: Some(("<|image|>", "<|begin_of_image|><|image|><|end_of_image|>")),
-    prepend_visual: false,
-    encode: encode_glm53,
-});
+tessera_codec::codec!(Glm53);

@@ -53,6 +53,9 @@ max_crate_test_percent = 15
 # measured percent of a crate, rounded up. It may only go down.
 # Each needs a maintainer's approval and a reason.
 crate_test_limits = [
+    { path = "engine/codecs/glm53/", max = 19, reason = "Measured 19 with tests moved from frontend/tasks. Target 15." },
+    { path = "engine/codecs/nemotron-parse/", max = 25, reason = "Measured 25 with tests moved from frontend/tasks. Target 15." },
+    { path = "engine/codecs/qwen35/", max = 17, reason = "Measured 17 with tests moved from frontend/tasks. Target 15." },
     { path = "engine/engine/", max = 39, reason = "Measured 39 after removing dominated tests. Target 15." },
     { path = "engine/gpu/gpukit/", max = 15, reason = "Frozen at measured 15. Target 15." },
     { path = "engine/gpu/platform/", max = 24, reason = "Measured 24. Target 15." },
@@ -247,7 +250,7 @@ timing_exempt = ["tools/calibrate/"]
 # layer or a lower one, dev-dependencies included.
 layers = [
     ["engine/ir/"],
-    ["engine/gpu/", "engine/settings/"],
+    ["engine/codecs/", "engine/gpu/", "engine/settings/"],
     ["engine/plan/sim/", "engine/plan/kernel-macro/"],
     ["engine/plan/codegen/"],
     ["engine/plan/steps/", "engine/plan/registry/"],

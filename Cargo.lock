@@ -2329,6 +2329,56 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-codec"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "scattered-collect",
+ "tessera-mem",
+]
+
+[[package]]
+name = "tessera-codec-glm53"
+version = "0.1.0"
+dependencies = [
+ "tessera-codec",
+ "tessera-mem",
+]
+
+[[package]]
+name = "tessera-codec-hy4"
+version = "0.1.0"
+dependencies = [
+ "tessera-codec",
+ "tessera-mem",
+]
+
+[[package]]
+name = "tessera-codec-inkling2"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "tessera-codec",
+ "tessera-mem",
+]
+
+[[package]]
+name = "tessera-codec-nemotron-parse"
+version = "0.1.0"
+dependencies = [
+ "tessera-codec",
+ "tessera-mem",
+]
+
+[[package]]
+name = "tessera-codec-qwen35"
+version = "0.1.0"
+dependencies = [
+ "tessera-codec",
+ "tessera-mem",
+]
+
+[[package]]
 name = "tessera-codegen"
 version = "0.1.0"
 dependencies = [
@@ -2622,6 +2672,12 @@ name = "tessera-engine"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "tessera-codec",
+ "tessera-codec-glm53",
+ "tessera-codec-hy4",
+ "tessera-codec-inkling2",
+ "tessera-codec-nemotron-parse",
+ "tessera-codec-qwen35",
  "tessera-device",
  "tessera-device-grid",
  "tessera-engine-comm",
@@ -3682,8 +3738,6 @@ dependencies = [
 name = "tessera-tasks"
 version = "0.1.0"
 dependencies = [
- "image",
- "scattered-collect",
  "serde",
  "serde_json",
  "symphonia",

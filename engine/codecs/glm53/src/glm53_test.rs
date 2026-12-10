@@ -1,6 +1,5 @@
-use super::glm53::{PATCH, PATCH_DIM, pack_batch, plan, prepare_rgb, span_of};
-use super::synthetic_rgb;
-use super::tower::{append_chunk_embeds, expand_prompt};
+use super::{PATCH, PATCH_DIM, pack_batch, plan, prepare_rgb, span_of};
+use tessera_codec::synthetic_rgb;
 
 #[test]
 fn span_geometry_checks() {
@@ -62,19 +61,4 @@ fn plan_and_pack_parity() {
         assert!((batch.patches[base] - (im.pixels[c] as f32 - m) / s).abs() < 1e-5);
         assert!((batch.patches[last_base + base + frame - 1] + m / s).abs() < 1e-5);
     }
-
-    // Row-break interleaving and placeholder expansion.
-    let (mut emb, mut spans) = (Vec::new(), Vec::new());
-    let raw = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
-    append_chunk_embeds(&[(2, 2)], &raw, 2, Some(&[9.0, 9.0]), &mut emb, &mut spans);
-    assert_eq!(
-        emb,
-        [1.0, 2.0, 3.0, 4.0, 9.0, 9.0, 5.0, 6.0, 7.0, 8.0, 9.0, 9.0]
-    );
-    let (toks, vp) = expand_prompt(vec![10, 99, 11], 99, spans, emb, 2).unwrap();
-    assert_eq!(toks, [10, 99, 99, 99, 99, 99, 99, 11]);
-    assert_eq!(
-        (vp.spans[0].pos, vp.spans[0].len, vp.spans[0].row_stride),
-        (1, 6, 3)
-    );
 }

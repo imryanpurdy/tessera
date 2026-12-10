@@ -3,40 +3,39 @@
 #[cfg(test)]
 mod inkling2_test;
 
-use crate::Error;
-use crate::vision::resize_bicubic;
-use tessera_engine::Tensor;
+use tessera_codec::{EncodedBatch, Error, Tower, VisionCodec, resize_bicubic, run_chunks};
+use tessera_mem::Tensor;
 
-pub(crate) const PATCH: usize = 20;
-pub(crate) const MERGE: usize = 2;
-pub(crate) const FACTOR: usize = PATCH * MERGE;
-pub(crate) const PATCH_DIM: usize = 3 * PATCH * PATCH;
+const PATCH: usize = 20;
+const MERGE: usize = 2;
+const FACTOR: usize = PATCH * MERGE;
+const PATCH_DIM: usize = 3 * PATCH * PATCH;
 
 /// Normalized `-1.0` pad value on the `0..255` scale.
 const PAD_NORM: f32 = (-1.0f32 / 255.0 - 0.5) * 2.0;
 
 /// RGB image padded to a `40x40` merged block grid.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Prepared {
-    pub(crate) vit_h: usize,
-    pub(crate) vit_w: usize,
-    pub(crate) content_h: usize,
-    pub(crate) content_w: usize,
-    pub(crate) rgb: Vec<u8>,
+struct Prepared {
+    pub vit_h: usize,
+    pub vit_w: usize,
+    pub content_h: usize,
+    pub content_w: usize,
+    pub rgb: Vec<u8>,
 }
 
 impl Prepared {
-    pub(crate) fn merged(&self) -> usize {
+    pub fn merged(&self) -> usize {
         (self.vit_h / MERGE) * (self.vit_w / MERGE)
     }
 
-    pub(crate) fn patches(&self) -> usize {
+    pub fn patches(&self) -> usize {
         self.vit_h * self.vit_w
     }
 }
 
 /// Decodes image bytes into RGB, compositing transparent images onto checkerboard.
-pub(crate) fn decode_rgb_checkerboard(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), Error> {
+fn decode_rgb_checkerboard(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), Error> {
     let dyn_im =
         image::load_from_memory(bytes).map_err(|e| format!("failed to decode image: {e}"))?;
     let (w, h) = (dyn_im.width() as usize, dyn_im.height() as usize);
@@ -94,7 +93,7 @@ fn fit_content(h: usize, w: usize, max_merged: usize) -> Result<(usize, usize), 
 }
 
 /// Resizes only if merged blocks exceed `max_merged`.
-pub(crate) fn prepare_bytes(bytes: &[u8], max_merged: usize) -> Result<Prepared, Error> {
+fn prepare_bytes(bytes: &[u8], max_merged: usize) -> Result<Prepared, Error> {
     let (w, h, mut rgb) = decode_rgb_checkerboard(bytes)?;
     let (content_h, content_w) = fit_content(h, w, max_merged)?;
     if (content_w, content_h) != (w, h) {
@@ -110,7 +109,7 @@ pub(crate) fn prepare_bytes(bytes: &[u8], max_merged: usize) -> Result<Prepared,
 }
 
 /// Bilinear `align_corners=False, padding="border"` taps and weights for one axis.
-pub(crate) fn lerp_border(idx: usize, size: usize, side: usize) -> (usize, usize, f32, f32) {
+fn lerp_border(idx: usize, size: usize, side: usize) -> (usize, usize, f32, f32) {
     let src = (idx as f64 + 0.5) * side as f64 / size as f64 - 0.5;
     let fl = src.floor();
     let i0 = (fl as isize).clamp(0, side as isize - 1) as usize;
@@ -121,7 +120,7 @@ pub(crate) fn lerp_border(idx: usize, size: usize, side: usize) -> (usize, usize
 }
 
 /// Packs Inkling-2 vision tower inputs for `inkling2_vision::vision_program`.
-pub(crate) fn pack_batch(images: &[&Prepared], grid: usize) -> Vec<Tensor> {
+fn pack_batch(images: &[&Prepared], grid: usize) -> Vec<Tensor> {
     let total_m: usize = images.iter().map(|im| im.merged()).sum();
     let total_s: usize = total_m * 4 + images.len();
     let mut norm_lut = [0.0f32; 256];
@@ -210,35 +209,49 @@ pub(crate) fn pack_batch(images: &[&Prepared], grid: usize) -> Vec<Tensor> {
     ]
 }
 
-fn encode(
-    tower: &super::tower::VisionTower,
-    raw_images: &[Vec<u8>],
-) -> Result<super::tower::EncodedBatch, Error> {
-    let mut prepped = Vec::with_capacity(raw_images.len());
-    for bytes in raw_images {
-        prepped.push(prepare_bytes(bytes, tower.max_merged)?);
+/// The Inkling-2 vision codec.
+struct Inkling2;
+
+impl VisionCodec for Inkling2 {
+    fn kind(&self) -> &'static str {
+        "inkling2"
     }
-    let grid = tower.pos_grid;
-    tower.run_chunks(
-        &prepped,
-        |p| (p.vit_h / MERGE, p.vit_w / MERGE),
-        |slice| {
-            let images = slice.to_vec();
-            Box::new(move || {
-                let refs: Vec<&Prepared> = images.iter().collect();
-                pack_batch(&refs, grid)
-            })
-        },
-    )
+
+    fn model_name(&self) -> &'static str {
+        "inkling2"
+    }
+
+    fn image_marks(&self) -> Option<(&'static str, &'static str)> {
+        Some((
+            "<|unused_200054|>",
+            "<|content_image|><|unused_200054|><|end_message|>",
+        ))
+    }
+
+    fn prepend_visual(&self) -> bool {
+        false
+    }
+
+    fn encode(&self, tower: &dyn Tower, raw_images: &[Vec<u8>]) -> Result<EncodedBatch, Error> {
+        let params = tower.params();
+        let mut prepped = Vec::with_capacity(raw_images.len());
+        for bytes in raw_images {
+            prepped.push(prepare_bytes(bytes, params.max_merged)?);
+        }
+        let grid = params.pos_grid;
+        run_chunks(
+            tower,
+            &prepped,
+            |p| (p.vit_h / MERGE, p.vit_w / MERGE),
+            |slice| {
+                let images = slice.to_vec();
+                Box::new(move || {
+                    let refs: Vec<&Prepared> = images.iter().collect();
+                    pack_batch(&refs, grid)
+                })
+            },
+        )
+    }
 }
 
-super::tower::codec!(super::tower::VisionCodec {
-    kind: "inkling2",
-    model_name: "inkling2",
-    image_marks: Some((
-        "<|unused_200054|>",
-        "<|content_image|><|unused_200054|><|end_message|>",
-    )),
-    prepend_visual: false,
-    encode,
-});
+tessera_codec::codec!(Inkling2);

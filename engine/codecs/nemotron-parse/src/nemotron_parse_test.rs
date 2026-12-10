@@ -1,5 +1,5 @@
 use super::{CLIP_MEAN, CLIP_STD, PATCH, PATCH_DIM, interpolate_pos, prepare_rgb};
-use crate::vision::synthetic_rgb;
+use tessera_codec::synthetic_rgb;
 
 #[test]
 fn prepare_and_interpolate_pos() {

@@ -1,6 +1,10 @@
 //! Graphs on runners: decode loops and single launches.
 
-// Linking the crates registers their rules.
+// Linking the crates registers their rules and codecs.
+use tessera_codec_glm53 as _;
+use tessera_codec_hy4 as _;
+use tessera_codec_inkling2 as _;
+use tessera_codec_nemotron_parse as _;
 use tessera_rules as _;
 
 use std::collections::{BTreeMap, HashMap};
@@ -60,6 +64,8 @@ pub use tessera_speculate::{
 };
 
 // The front end reaches the engine crates only through these.
+pub use tessera_codec as codec;
+pub use tessera_codec_qwen35 as qwen35_codec;
 pub use tessera_device_grid::{arx, p2p, sums, whole};
 pub use tessera_engine_comm as comm;
 #[doc(hidden)]

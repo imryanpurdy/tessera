@@ -3,27 +3,30 @@
 #[cfg(test)]
 mod nemotron_parse_test;
 
-use crate::Error;
-use crate::vision::{RgbImage, decode_image, parallel_chunks, resize_bilinear, workers};
+use tessera_codec::{
+    EncodedBatch, Error, RgbImage, Tower, VisionCodec, decode_image, parallel_chunks,
+    resize_bilinear, workers,
+};
+use tessera_mem::Tensor;
 
-pub(crate) const PATCH: usize = 16;
-pub(crate) const MERGE_W: usize = 4;
-pub(crate) const PATCH_DIM: usize = 3 * PATCH * PATCH;
-pub(crate) const CLS_TOKENS: usize = 10;
+const PATCH: usize = 16;
+const MERGE_W: usize = 4;
+const PATCH_DIM: usize = 3 * PATCH * PATCH;
+const CLS_TOKENS: usize = 10;
 
 const CLIP_MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
 const CLIP_STD: [f32; 3] = [0.268_629_54, 0.261_302_6, 0.275_777_1];
 
 /// Preprocessed page ready for C-RADIOv4 vision encoding.
-pub(crate) struct PreparedPage {
-    pub(crate) merged: usize,
-    pub(crate) patches: Vec<f32>,
-    pub(crate) pos_embed: Vec<f32>,
-    pub(crate) hidden: usize,
+struct PreparedPage {
+    pub merged: usize,
+    pub patches: Vec<f32>,
+    pub pos_embed: Vec<f32>,
+    pub hidden: usize,
 }
 
 /// Preprocesses raw image bytes for C-RADIOv4.
-pub(crate) fn prepare_bytes(
+fn prepare_bytes(
     bytes: &[u8],
     max_hw: [usize; 2],
     pos_table: &[f32],
@@ -35,7 +38,7 @@ pub(crate) fn prepare_bytes(
 }
 
 /// Prepares a decoded RGB image for C-RADIOv4 encoding.
-pub(crate) fn prepare_rgb(
+fn prepare_rgb(
     im: &RgbImage,
     max_hw: [usize; 2],
     pos_table: &[f32],
@@ -287,7 +290,7 @@ fn vert_pos(src: &[f32], dst: &mut [f32], row_len: usize, hy: &[(usize, Vec<f32>
 }
 
 /// Content-normalized 2D positional embedding interpolation (`[rows*cols, hidden]`).
-pub(crate) fn interpolate_pos(
+fn interpolate_pos(
     pos_table: &[f32],
     grid: usize,
     hidden: usize,
@@ -322,7 +325,7 @@ pub(crate) fn interpolate_pos(
     out
 }
 
-fn page_tensors(p: PreparedPage) -> Vec<tessera_engine::Tensor> {
+fn page_tensors(p: PreparedPage) -> Vec<Tensor> {
     let total = CLS_TOKENS + p.merged * MERGE_W;
     let cls_ids: Vec<u32> = (0..CLS_TOKENS as u32).collect();
     let mut bounds = Vec::with_capacity(total * 2);
@@ -331,45 +334,64 @@ fn page_tensors(p: PreparedPage) -> Vec<tessera_engine::Tensor> {
         bounds.push(total as u32);
     }
     vec![
-        tessera_engine::Tensor::f32(vec![p.merged, MERGE_W, PATCH_DIM], p.patches),
-        tessera_engine::Tensor::f32(vec![p.merged, MERGE_W, p.hidden], p.pos_embed),
-        tessera_engine::Tensor::u32(vec![CLS_TOKENS], cls_ids),
-        tessera_engine::Tensor::u32(vec![total, 2], bounds),
+        Tensor::f32(vec![p.merged, MERGE_W, PATCH_DIM], p.patches),
+        Tensor::f32(vec![p.merged, MERGE_W, p.hidden], p.pos_embed),
+        Tensor::u32(vec![CLS_TOKENS], cls_ids),
+        Tensor::u32(vec![total, 2], bounds),
     ]
 }
 
-fn encode_nemotron_parse(
-    tower: &super::tower::VisionTower,
-    raw_images: &[Vec<u8>],
-) -> Result<super::tower::EncodedBatch, Error> {
-    let table = tower
-        .pos_embed
-        .as_deref()
-        .ok_or("missing Nemotron-Parse pos_embed table")?;
-    let mut all_embeds = Vec::new();
-    let mut total_tokens = 0usize;
-    let mut hidden = 0usize;
-    for bytes in raw_images {
-        let page = prepare_bytes(bytes, tower.max_hw, table, tower.pos_grid, tower.max_merged)?;
-        let page_tokens = page.merged + 1;
-        let floats = tower.run_batch(Box::new(move || page_tensors(page)))?;
-        hidden = floats.len() / page_tokens.max(1);
-        all_embeds.extend_from_slice(&floats);
-        total_tokens += page_tokens;
+/// The Nemotron-3.5-Parse vision codec.
+struct NemotronParse;
+
+impl VisionCodec for NemotronParse {
+    fn kind(&self) -> &'static str {
+        "nemotron_parse"
     }
-    let raw_spans = if total_tokens > 0 {
-        let n = total_tokens as u32;
-        vec![(n, 0, 1, n, n)]
-    } else {
-        Vec::new()
-    };
-    Ok((all_embeds, hidden, raw_spans))
+
+    fn model_name(&self) -> &'static str {
+        "nemotron_parse"
+    }
+
+    fn image_marks(&self) -> Option<(&'static str, &'static str)> {
+        Some(("<pad>", "<pad>"))
+    }
+
+    fn prepend_visual(&self) -> bool {
+        true
+    }
+
+    fn encode(&self, tower: &dyn Tower, raw_images: &[Vec<u8>]) -> Result<EncodedBatch, Error> {
+        let params = tower.params();
+        let table = params
+            .pos_embed
+            .as_deref()
+            .ok_or("missing Nemotron-Parse pos_embed table")?;
+        let mut all_embeds = Vec::new();
+        let mut total_tokens = 0usize;
+        let mut hidden = 0usize;
+        for bytes in raw_images {
+            let page = prepare_bytes(
+                bytes,
+                params.max_hw,
+                table,
+                params.pos_grid,
+                params.max_merged,
+            )?;
+            let page_tokens = page.merged + 1;
+            let floats = tower.run(Box::new(move || page_tensors(page)))?;
+            hidden = floats.len() / page_tokens.max(1);
+            all_embeds.extend_from_slice(&floats);
+            total_tokens += page_tokens;
+        }
+        let raw_spans = if total_tokens > 0 {
+            let n = total_tokens as u32;
+            vec![(n, 0, 1, n, n)]
+        } else {
+            Vec::new()
+        };
+        Ok((all_embeds, hidden, raw_spans))
+    }
 }
 
-super::tower::codec!(super::tower::VisionCodec {
-    kind: "nemotron_parse",
-    model_name: "nemotron_parse",
-    image_marks: Some(("<pad>", "<pad>")),
-    prepend_visual: true,
-    encode: encode_nemotron_parse,
-});
+tessera_codec::codec!(NemotronParse);
