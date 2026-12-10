@@ -18,25 +18,27 @@ const LANES: &str = include_str!("lanes.cu");
 tessera_registry::knob_table! {
     kernel "fast_stacked_wide" as WideTune;
     tiled64_min_rows = 17, knob 1..=4096;
-    tiled128_min_rows = 128, knob 64..=4096;
+    tiled128_min_rows = 128, knob 64..=usize::MAX as u64;
     i8g64_min_rows, knob 1..=4096, unset;
     wide512_min_groups, knob 1..=1024, unset;
     min_blocks, knob 1..=16, unset;
     w64_min_blocks, knob 1..=16, unset;
     i8g64_min_rows = 12, chip "sm_121";
     wide512_min_groups = 48, chip "sm_121";
+    tiled128_min_rows = usize::MAX, rows 256..=u64::MAX, chip "sm_121";
 }
 
 tessera_registry::knob_table! {
     kernel "fast_stacked_lanes" as LanesTune;
     tiled64_min_rows = 32, knob 1..=4096;
-    tiled128_min_rows = 128, knob 64..=4096;
+    tiled128_min_rows = 128, knob 64..=usize::MAX as u64;
     lanes16_min_rows = 5, knob 1..=64;
     i8g64_min_rows, knob 1..=4096, unset;
     min_blocks, knob 1..=16, unset;
     tc_min_blocks, knob 1..=16, unset;
     l64_min_blocks, knob 1..=16, unset;
     i8g64_min_rows = 5, chip "sm_121";
+    tiled128_min_rows = usize::MAX, rows 2048..=4096, chip "sm_121";
 }
 
 tessera_device::device_module!(pub(crate) stacked_source, stacked_source_with = Cuda("stacked.kernel", STACKED, crate::LOCAL));
