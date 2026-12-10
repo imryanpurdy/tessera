@@ -54,6 +54,22 @@ fn spec_dims(experts: usize, top_k: usize, hidden: usize, ffn: usize, out_dim: u
     }
 }
 
+/// Parses `ks`. Bare knobs go to `picked_trellis_moe_prefill`.
+fn set_knobs<'a>(d: &mut Device, ks: impl IntoIterator<Item = &'a str>) {
+    for k in ks {
+        let full = if k.contains(':') {
+            k.into()
+        } else {
+            format!("picked_trellis_moe_prefill:{k}")
+        };
+        d.knobs.parse(&full).unwrap();
+    }
+}
+
+fn step<'a>(p: &'a Plan, kernel: &str) -> &'a tessera_lower::Step {
+    p.steps.iter().find(|s| s.kernel.name() == kernel).unwrap()
+}
+
 fn has_rule(p: &Plan, rule: &str) -> bool {
     p.steps.iter().any(|s| s.rule == rule)
 }
@@ -117,14 +133,7 @@ fn run_on(
     let mut rng = Noise(seed);
     let g = moe_graph(spec, None);
     let block_su = knobs.iter().any(|k| k.contains("one_slot="));
-    for ks in knobs {
-        let full = if ks.contains(':') {
-            (*ks).into()
-        } else {
-            format!("picked_trellis_moe_prefill:{ks}")
-        };
-        dev.knobs.parse(&full).unwrap();
-    }
+    set_knobs(&mut dev, knobs.iter().copied());
     let plan = low(&g, rows as u64, &dev);
     assert!(
         has_rule(&plan, rule),
@@ -349,13 +358,8 @@ fn pf_knobs_route() {
     let mut d_ord = dev.clone();
     let ks_a =
         "dual_ob=0 prep_min_blocks=4 fc1_min_blocks=1 down_min_blocks=1 bm=32 down_swizzle=2";
-    for (d, ks) in [(&mut dev, ks_a), (&mut d_ord, "ordered=1 down_swizzle=2")] {
-        for k in ks.split_whitespace() {
-            d.knobs
-                .parse(&format!("picked_trellis_moe_prefill:{k}"))
-                .unwrap();
-        }
-    }
+    set_knobs(&mut dev, ks_a.split_whitespace());
+    set_knobs(&mut d_ord, ["ordered=1", "down_swizzle=2"]);
     let chk = |p: &Plan, spec: &str| {
         let es = entries(p, |_| true);
         for kv in spec.split(';') {
@@ -420,9 +424,7 @@ fn pf_knobs_route() {
         let mut it = row.split('|');
         let (f, ks, spec) = (it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
         let mut d = synth_device(f, true, Compute::Bf16).1;
-        for k in ks.split_whitespace() {
-            d.knobs.parse(&format!("{pfx}:{k}")).unwrap();
-        }
+        set_knobs(&mut d, ks.split_whitespace());
         chk(&low(&g, 128, &d), spec);
     }
 }
@@ -533,13 +535,8 @@ fn pf_cuda_exact_chain() {
             go(cdev, "picked_trellis"),
         );
         assert_parity(fname, &fused, &want, 0.998);
-        assert!(
-            fused
-                .iter()
-                .zip(&chain)
-                .all(|(a, b)| a.to_bits() == b.to_bits()),
-            "{fname}: mismatch"
-        );
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&fused), bits(&chain), "{fname}: mismatch");
     }
 }
 
@@ -570,23 +567,19 @@ fn pf_cuda_edges() {
         &["ordered=0", "fused_cast=1"][..],
         &["ordered=0", "fused_cast=1", "dual_ob=1"][..],
     ] {
-        let cases = [
-            (
-                "all_off_rank",
-                vec![99u32; rows * 2],
-                None,
-                0x0FF0_0001,
-                1.0,
-            ),
-            (
-                "mixed_off_rank_neg_zero",
-                picks_mix.clone(),
-                Some(x_sz.clone()),
-                0x0FF0_0002,
-                0.998,
-            ),
-        ];
-        for (tag, p, x, sd, min) in cases {
+        let off = (
+            "all_off_rank",
+            vec![99u32; rows * 2],
+            None,
+            0x0FF0_0001,
+            1.0,
+        );
+        let mix = (
+            "mixed_off_rank_neg_zero",
+            picks_mix.clone(),
+            Some(x_sz.clone()),
+        );
+        for (tag, p, x, sd, min) in [off, (mix.0, mix.1, mix.2, 0x0FF0_0002, 0.998)] {
             let (got, want) =
                 run_case(&ctx, spec, "trellis_k3_pmcgx", knobs, (p, w.clone()), x, sd);
             assert_parity(tag, &got, &want, min);
@@ -653,25 +646,15 @@ fn pf_one_slot() {
     assert!(has(&off, "picked_trellis_prep2") && !has(&off, "picked_trellis_prep"));
     assert!(has(&on, "picked_trellis_prep") && !has(&on, "picked_trellis_prep2"));
     let mk = "picked_trellis_moe_prefill:mx8_f16";
-    for (form, fc1, dn2) in [
-        (
-            "trellis_k4_pmul1x_f16",
-            "pf_fc1_k4_pmul1xf",
-            "pf_dn2_k4_pmul1xf",
-        ),
-        (
-            "trellis_k1p5_pmul1x_f16",
-            "pf_fc1_k1p5_pmul1xf",
-            "pf_dn2_k1p5_pmul1xf",
-        ),
-    ] {
-        let (_, mut d2) = synth_device(form, true, Compute::Bf16);
+    for k in ["k4", "k1p5"] {
+        let (_, mut d2) = synth_device(&format!("trellis_{k}_pmul1x_f16"), true, Compute::Bf16);
         assert_entries("f16_off", &low(&g, rows as u64, &d2), &["pf_fc1_k2"]);
         d2.knobs.parse(&format!("{mk}=1")).unwrap();
+        let [fc1, dn2] = ["fc1", "dn2"].map(|s| format!("pf_{s}_{k}_pmul1xf"));
         assert_entries(
             "f16_on",
             &low(&g, rows as u64, &d2),
-            &["pf_prep2", fc1, dn2],
+            &["pf_prep2", &fc1, &dn2],
         );
     }
     let ok_mx8 = |c: &GpuCtx| c.1.row.as_ref().is_some_and(|r| r.mxfp8_tile.is_some());
@@ -725,10 +708,7 @@ fn pf_fuse_and_swizzle() {
     let g = mk(512, 512, 512);
     let pk = |p: &Platform, gr: &Graph, f: &str, r: u64, ks: &[&str]| {
         let mut d = moe_dev(p, Compute::Bf16, f, true);
-        for k in ks {
-            let s = format!("picked_trellis_moe_prefill:{k}");
-            d.knobs.parse(&s).unwrap();
-        }
+        set_knobs(&mut d, ks.iter().copied());
         low(gr, r, &d)
     };
     let fc1_shape = |p: &Plan| grid(p, "picked_trellis_pf_fc1");
@@ -795,11 +775,7 @@ fn pf_fuse_and_swizzle() {
     }
     let tp4 = moe_graph(spec_dims(256, 8, 6144, 512, 6144), None);
     let dn = |p: &Plan| {
-        let s = p
-            .steps
-            .iter()
-            .find(|s| s.kernel.name() == "picked_trellis_pf_down")
-            .unwrap();
+        let s = step(p, "picked_trellis_pf_down");
         (s.kernel.launches(s).len(), s.write.form.name().to_string())
     };
     let (dn1, pw, ca) = (
@@ -824,12 +800,9 @@ fn pf_fuse_and_swizzle() {
     let p_f32 = low(&tp4, 2048, &moe_dev(&gb10, Compute::Bf16, m1, false));
     assert!(sw_is(&p_f32, "pf_dn1_k4_mul1", 4) && dn(&p_f32) == (1, "f32".into()));
     let w20 = ["single_ob_max_k=0", "swizzle_wide_mb=20"];
-    assert!(sw_is(
-        &pk(&gb10, &tp4, m1, 4096, &w20[..1]),
-        "pf_dn2_k4_mul1",
-        4
-    ));
-    assert!(sw_is(&pk(&gb10, &tp4, m1, 4096, &w20), "pf_dn2_k4_mul1", 1));
+    for (ks, n) in [(&w20[..1], 4), (&w20[..], 1)] {
+        assert!(sw_is(&pk(&gb10, &tp4, m1, 4096, ks), "pf_dn2_k4_mul1", n));
+    }
     // L2-fit wide FFN selects single-OB with swizzle 1 on sm_121.
     let wide = moe_graph(spec_dims(64, 8, 6144, 2048, 6144), None);
     let p_l2 = low(&wide, 512, &moe_dev(&gb10, Compute::Bf16, m1, false));
@@ -846,10 +819,8 @@ fn pf_fuse_and_swizzle() {
         assert!(hp(f, 32, &[]) && !hp(f, 24, &[]) && !hp(f, 32, &["min_rows_per_expert=8"]));
     }
     // Low-M decode handoff and low-rpe bm/fuse selection.
-    assert!(has_rule(
-        &pk(&gb10, &tp4, m1, 24, &[]),
-        "picked_trellis_decode"
-    ));
+    let p24 = pk(&gb10, &tp4, m1, 24, &[]);
+    assert!(has_rule(&p24, "picked_trellis_decode"));
     for (tag, rows, ent, def) in [
         ("tp4_64_b16f1", 64, "pf_fc1f1_k4_mul1", "#define PF_BM 16"),
         ("tp4_192_b32f2", 192, "pf_fc1f2_k4_mul1", "#define PF_BM 32"),
@@ -884,11 +855,7 @@ fn pf_cuda_fcast_sync() {
         for dual in [0u8, 1] {
             let mut dev = moe_dev(&ctx.1, Compute::Bf16, fname, bf16_io);
             let ks = format!("ordered=0 fused_cast=1 bm=16 down_swizzle=2 dual_ob={dual}");
-            for k in ks.split_whitespace() {
-                dev.knobs
-                    .parse(&format!("picked_trellis_moe_prefill:{k}"))
-                    .unwrap();
-            }
+            set_knobs(&mut dev, ks.split_whitespace());
             let plan = low(&g, rows as u64, &dev);
             assert!(has_rule(&plan, "picked_trellis_moe_prefill"));
             let mut runner = open(plan, &ctx.0).unwrap();
@@ -914,8 +881,7 @@ fn pf_batched_bm() {
         let dev = moe_dev(plat, Compute::Bf16, "trellis_k3_pmcgx", true);
         for (s, m, want) in [(64, 128, 16), (64, 256, 16), (64, 384, 32), (1, 4096, 64)] {
             let p = tessera_lower::lower(&g, 0, &[(Rows, m), (Seqs, 64), (Segments, s)], &dev).unwrap();
-            let grp = p.steps.iter().find(|k| k.kernel.name() == "picked_trellis_group").unwrap();
-            assert_eq!(grp.kernel.sizes()[2], want, "{tag} B={s} M={m}");
+            assert_eq!(step(&p, "picked_trellis_group").kernel.sizes()[2], want, "{tag} B={s} M={m}");
             if want < 64 && (m >= 256 || tag == "sm_121") {
                 let d = format!("#define PF_BM {want}");
                 assert!(has_def(&p, "pf_fc1_k3", &d) || has_def(&p, "pf_fc1f1_k3", &d));
@@ -924,12 +890,11 @@ fn pf_batched_bm() {
     }
     let sk = |d: &Device, s, m| {
         let p = tessera_lower::lower(&g, 0, &[(Rows, m), (Seqs, 64), (Segments, s)], d).unwrap();
-        p.steps.iter().find(|k| k.kernel.name() == "picked_trellis_dec_fc1").unwrap().kernel.sizes()[3]
+        step(&p, "picked_trellis_dec_fc1").kernel.sizes()[3]
     };
     let dev = moe_dev(&gb10, Compute::Bf16, "trellis_k3_pmcgx", true);
-    let mut off = moe_dev(&gb10, Compute::Bf16, "trellis_k3_pmcgx", true);
-    for k in ["batch_sk_lo=0", "batch_sk_hi=0"] {
-        off.knobs.parse(&format!("picked_trellis_decode:{k}")).unwrap();
-    }
+    let mut off = dev.clone();
+    let ks = ["picked_trellis_decode:batch_sk_lo=0", "picked_trellis_decode:batch_sk_hi=0"];
+    set_knobs(&mut off, ks);
     assert!(sk(&dev, 1, 1) > 1 && sk(&dev, 16, 16) == 1 && sk(&off, 16, 16) == sk(&dev, 1, 16));
 }

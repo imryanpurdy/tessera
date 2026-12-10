@@ -80,6 +80,14 @@ impl MoeWeights {
     }
 }
 
+fn set_dec(d: &mut Device, ks: &[(&str, u64)]) {
+    for &(k, v) in ks {
+        d.knobs
+            .set(&format!("picked_trellis_decode:{k}"), v)
+            .unwrap();
+    }
+}
+
 fn dec_graph() -> Graph {
     moe_graph(
         moe_spec([512, 10, 2560, 512], [true, true], None, false),
@@ -104,13 +112,8 @@ fn decode_moe_selection() {
     assert!(!explain(&g, 0, &[(Rows, 1)], &dev).unwrap().has_fallbacks());
 
     // Ungrouped for rows=2..3, grouped for rows=4..8.
-    for (m, want) in [
-        (2u64, &k3_u[..]),
-        (3, &k3_u[..]),
-        (4, &k3_g[..]),
-        (5, &k3_g[..]),
-        (8, &k3_g[..]),
-    ] {
+    for m in [2u64, 3, 4, 5, 8] {
+        let want = if m < 4 { &k3_u[..] } else { &k3_g[..] };
         let p = low(&g, m, &dev);
         assert_eq!(
             (plan_entries(&p), p.steps.len()),
@@ -165,15 +168,9 @@ fn decode_moe_selection() {
     for (proj, &mm_idx) in ["up", "gate", "down"].iter().zip(&matmuls) {
         let mut g_sc = g.clone();
         scope_node(&mut g_sc, NodeId(mm_idx as u32));
-        assert_eq!(
-            plan_entries(&low(&g_sc, 1, &dev_sc_bf)),
-            k3_u,
-            "scoped bf16 {proj}"
-        );
-        assert!(
-            plan_entries(&low(&g_sc, 1, &dev_sc_ex)).is_empty(),
-            "scoped exact {proj}"
-        );
+        let sc = |d| plan_entries(&low(&g_sc, 1, d));
+        assert_eq!(sc(&dev_sc_bf), k3_u, "scoped bf16 {proj}");
+        assert!(sc(&dev_sc_ex).is_empty(), "scoped exact {proj}");
     }
 
     let mut s_cl = moe_spec([512, 16, 1024, 1536], [true, true], None, true);
@@ -184,28 +181,14 @@ fn decode_moe_selection() {
         ["dec_fc1_k4_pmcgx_v3", "dec_down_s_k4_pmcgx_v3"]
     );
 
-    // Codebook dispatch variants.
-    for (fname, tag) in [
-        ("trellis_k2", "k2_mcg"),
-        ("trellis_k3", "k3_mcg"),
-        ("trellis_k4", "k4_mcg"),
-        ("trellis_mix", "gen"),
-        ("trellis_k4_pmcgx", "k4_pmcgx"),
-        ("trellis_mix_pmcgx", "pmcgx"),
-        ("trellis_k3_mul1", "k3_mul1"),
-        ("trellis_k4_mul1", "k4_mul1"),
-        ("trellis_mix_mul1", "mul1"),
-        ("trellis_k1p5_pmul1x_f16", "k1p5_pmul1x_f16"),
-        ("trellis_k2_pmul1x_f16", "k2_pmul1x_f16"),
-        ("trellis_k3_pmul1x_f16", "k3_pmul1x_f16"),
-        ("trellis_k4_pmul1x_f16", "k4_pmul1x_f16"),
-        ("trellis_k4p5_pmul1x_f16", "k4p5_pmul1x_f16"),
-        ("trellis_k2p5_pmcgx", "k2_gen"),
-        ("trellis_k2p5_pmul1x_f16", "k2_gen"),
-        ("trellis_k4_pmul1x", "k4_pmul1x"),
-        ("trellis_mix_pmul1x", "pmul1x"),
-    ] {
-        let d = mk_dev(Compute::Bf16, fname, false);
+    // Dispatch variants: `form:tag`, or a form equal to its tag.
+    let variants = "k2:k2_mcg k3:k3_mcg k4:k4_mcg mix:gen k4_pmcgx mix_pmcgx:pmcgx k3_mul1 \
+        k4_mul1 mix_mul1:mul1 k1p5_pmul1x_f16 k2_pmul1x_f16 k3_pmul1x_f16 k4_pmul1x_f16 \
+        k4p5_pmul1x_f16 k2p5_pmcgx:k2_gen k2p5_pmul1x_f16:k2_gen k4_pmul1x mix_pmul1x:pmul1x";
+    for item in variants.split_whitespace() {
+        let (form, tag) = item.split_once(':').unwrap_or((item, item));
+        let fname = format!("trellis_{form}");
+        let d = moe_dev(&cuda, Compute::Bf16, &fname, false);
         assert_eq!(
             plan_entries(&low(&g, 1, &d)),
             [format!("dec_fc1_{tag}_v3"), format!("dec_down_s_{tag}_v3")]
@@ -220,10 +203,8 @@ fn decode_moe_selection() {
                 .then(|| s.kernel.needs().group_bytes)
         })
     };
-    let (e_f, e_d) = (
-        "dec_fc1_k1p5_pmul1x_f16_v3",
-        "dec_down_s_k1p5_pmul1x_f16_v3",
-    );
+    let e_f = "dec_fc1_k1p5_pmul1x_f16_v3";
+    let e_d = "dec_down_s_k1p5_pmul1x_f16_v3";
     let (f_k4, f_k2) = ("dec_fc1_k4p5_gen_v3", "dec_fc1_k2_gen_v3");
     let p_k15 = || moe_pins("trellis_k1p5_pmul1x_f16", false);
     let k4p5 = named("trellis_k4p5_pmul1x_f16").unwrap();
@@ -260,10 +241,8 @@ fn decode_moe_selection() {
         let max_slots = (m as usize * dims[1]).min(dims[0]);
         let wide = (dims[3] / 128) * 2 * max_slots > 800;
         let sk = blk.div_ceil(blk.div_ceil(if wide { 6 } else { 8 }));
-        assert_eq!(
-            grid(&p, "picked_trellis_dec_fc1").1,
-            (dims[3] / 128) * 2 * sk
-        );
+        let want = (dims[3] / 128) * 2 * sk;
+        assert_eq!(grid(&p, "picked_trellis_dec_fc1").1, want);
     }
 }
 
@@ -273,11 +252,7 @@ fn decode_moe_knobs() {
     let g = dec_graph();
     let dev_knobs = |specs: &[(&str, u64)]| {
         let mut dev = moe_dev(&cuda, Compute::Bf16, "trellis_k3_pmcgx", false);
-        for &(k, v) in specs {
-            dev.knobs
-                .set(&format!("picked_trellis_decode:{k}"), v)
-                .unwrap();
-        }
+        set_dec(&mut dev, specs);
         dev
     };
 
@@ -321,9 +296,7 @@ fn decode_moe_knobs() {
     // Specialized k1p5_pmul1x_f16 prunes defines and routes block knobs.
     let mut d15 = dev;
     d15.pins = moe_pins("trellis_k1p5_pmul1x_f16", false);
-    d15.knobs
-        .set("picked_trellis_decode:dual_ob_min_rows", 1)
-        .unwrap();
+    set_dec(&mut d15, &[("dual_ob_min_rows", 1)]);
     let p15 = low(&g, 1, &d15);
     let e15 = [
         "dec_fc1_k1p5_pmul1x_f16_v3",
@@ -552,15 +525,11 @@ fn decode_moe_edges_cuda() {
 
         let run_cuda = |m: usize, dual: u64, cmp: u64, x: &Tensor, ids: &[u32], wts: &[f32]| {
             let mut dev = moe_dev(&platform, Compute::Bf16, fname, false);
-            for (k, v) in [
-                ("dual_ob_min_rows", dual),
-                ("compact_one", cmp),
-                ("fc1_split_k", 1),
-            ] {
-                dev.knobs
-                    .set(&format!("picked_trellis_decode:{k}"), v)
-                    .unwrap();
-            }
+            set_dec(
+                &mut dev,
+                &[("dual_ob_min_rows", dual), ("compact_one", cmp)],
+            );
+            set_dec(&mut dev, &[("fc1_split_k", 1)]);
             let plan = low(&g, m as u64, &dev);
             assert!(!plan_entries(&plan).is_empty(), "{fname} m={m} dual={dual}");
             let mut runner = open(plan, &settings).unwrap();
@@ -685,9 +654,7 @@ fn decode_splitk_cuda() {
             let base = moe_dev(&platform, Compute::Bf16, fname, false);
             for sk in [1u64, 2, 4, 5] {
                 let mut dev = base.clone();
-                dev.knobs
-                    .set("picked_trellis_decode:fc1_split_k", sk)
-                    .unwrap();
+                set_dec(&mut dev, &[("fc1_split_k", sk)]);
                 let plan = low(&g, m as u64, &dev);
                 assert!(!plan_entries(&plan).is_empty(), "{fname} m={m} sk={sk}");
                 let mut runner = open(plan, &settings).unwrap();
@@ -709,7 +676,7 @@ fn decode_splitk_sm_units() {
     let fc1 = |g: &Graph, n: &str, u: usize, bw: f64, f: &str, r: u64, k: u64| {
         let mut d = moe_dev(&sm120(n, u, bw), Compute::Bf16, f, f != "trellis_k3_pmcgx");
         if k > 0 {
-            d.knobs.set("picked_trellis_decode:fc1_split_k", k).unwrap();
+            set_dec(&mut d, &[("fc1_split_k", k)]);
         }
         grid(&low(g, r, &d), "picked_trellis_dec_fc1").1
     };
@@ -757,9 +724,7 @@ fn decode_abi_override_isolation() {
             .clone()
             .pinned(moe_pins(&format!("trellis_{suf}"), false));
         for dual_min in [33u64, 1] {
-            dev.knobs
-                .set("picked_trellis_decode:dual_ob_min_rows", dual_min)
-                .unwrap();
+            set_dec(&mut dev, &[("dual_ob_min_rows", dual_min)]);
             for e in plan_entries(&low(&g, 1, &dev)) {
                 assert!(e.ends_with("_v3") && ov.scan(e, false, String::new).is_none());
                 seen.insert(e);
