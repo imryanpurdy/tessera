@@ -36,7 +36,7 @@ fn draw_f32(len: usize, state: &mut u64) -> Vec<f32> {
 
 /// Noise q, k and v feeds over 32 picks.
 fn noise_feeds(slots: Vec<u32>, pos: Vec<u32>, ctx: usize, seed: &mut u64) -> [Tensor; 6] {
-    let (rows, ids) = (pos.len(), make_ids(&pos, 32, ctx, false));
+    let (rows, ids) = (pos.len(), make_ids(&pos, 32, ctx));
     let mut draw = |shape: Vec<usize>| {
         let n = shape.iter().product();
         Tensor::f32(shape, draw_f32(n, seed))
@@ -262,10 +262,10 @@ fn check_small_and_extreme(settings: &tessera_lower::Settings) {
     let got = run_f32(settings, &dev, &g_sp, &sp_sizes, &ins_sp);
     let got_r1 = &got[0].floats().unwrap()[24 * 256..];
     let exp_r1 = &exp_sp[0].floats().unwrap()[24 * 256..];
-    let (diff, at) = max_abs_diff(got_r1, exp_r1);
+    let diff = max_abs_diff(got_r1, exp_r1);
     assert!(
         diff <= 1.0e-10 && got_r1[0] > 1.0e-7,
-        "small_prob: got={} exp={} diff={diff} at {at}",
+        "small_prob: got={} exp={} diff={diff}",
         got_r1[0],
         exp_r1[0]
     );

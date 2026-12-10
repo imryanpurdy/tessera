@@ -2,49 +2,40 @@
 
 #![allow(dead_code)]
 
-use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Picks, Rows, Seqs};
-use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Role, TensorType};
+use tessera_graph::DimName::{Context, Rows, Seqs};
+use tessera_graph::{DType, Graph, Mask};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::Load;
 use tessera_lower::{Compute, Pins, Plan, Settings, Source, lower};
 use tessera_rule_cases::testing::cuda::{cuda_dev, find_step};
 use tessera_rule_cases::testing::reverse_pages;
 use tessera_run::{Run, open};
-use tessera_testkit::graphs::QsaIndex;
+use tessera_testkit::graphs::{Listed, QsaIndex, Queries, listed};
 
 pub const SKIP: u32 = u32::MAX;
 pub const SCALE: f32 = 1.0 / 16.0;
 /// The host-tier bit of a page table entry.
 pub const HOST_BIT: u32 = 1 << 30;
 
-fn port(role: Role, ty: TensorType) -> Port {
-    Port { role, ty }
-}
-
-fn f32_ty<const N: usize>(dims: [tessera_graph::DimName; N]) -> TensorType {
-    TensorType::new(dims, DType::F32)
-}
-
-pub fn gqa_model(
-    seqs: u64,
-    ctx: u64,
-    rows: Option<u64>,
-    heads: u64,
-    kv_heads: u64,
-    picks: u64,
-) -> tessera_trace::Model {
-    let mut dims = vec![
-        Dim::fixed(HeadDim, 256),
-        Dim::fixed(Heads, heads),
-        Dim::fixed(KvHeads, kv_heads),
-        Dim::fixed(Picks, picks),
-        Dim::bounded(Seqs, seqs),
-        Dim::bounded(Context, ctx),
-    ];
-    if let Some(r) = rows {
-        dims.push(Dim::bounded(Rows, r));
-    }
-    tessera_trace::Model::new(dims)
+/// A listed GQA-256 graph with scale `SCALE`.
+fn gqa256(
+    queries: Queries,
+    mask: Mask,
+    sinks: bool,
+    [seqs, ctx, heads, kv, picks]: [u64; 5],
+) -> Graph {
+    listed(&Listed {
+        queries,
+        seqs,
+        context: ctx,
+        heads,
+        kv_heads: kv,
+        head_dim: 256,
+        picks,
+        sinks,
+        scale: SCALE,
+        mask,
+    })
 }
 
 pub fn ragged_gqa256_graph(
@@ -56,45 +47,8 @@ pub fn ragged_gqa256_graph(
     picks: u64,
     with_sinks: bool,
 ) -> Graph {
-    let m = gqa_model(seqs, ctx, Some(rows), heads, kv_heads, picks);
-    let kept = || m.kept(f32_ty([Seqs, Context, KvHeads, HeadDim]));
-    let (kk, vk) = (kept(), kept());
-    let [q, k, v, ids, slots, pos] = m.entry(
-        EntryKind::Step,
-        [
-            port(Role::Tokens, f32_ty([Rows, Heads, HeadDim])),
-            port(Role::Tokens, f32_ty([Rows, KvHeads, HeadDim])),
-            port(Role::Tokens, f32_ty([Rows, KvHeads, HeadDim])),
-            port(Role::Keys, TensorType::new([Rows, Picks], DType::U32)),
-            port(Role::Slots, TensorType::new([Rows], DType::U32)),
-            port(Role::Positions, TensorType::new([Rows], DType::U32)),
-        ],
-    );
-    let ka = k.append(&kk, [&slots, &pos]);
-    let va = v.append(&vk, [&slots, &pos]);
-    let out = if with_sinks {
-        let sinks = m.weight(
-            &[PathSeg::Field("sinks".into())],
-            TensorType::new([Heads], DType::F32),
-        );
-        m.attend_rows_sinks(
-            Mask::Causal,
-            SCALE,
-            [&q, &ka, &va],
-            [&slots, &pos],
-            Some(&ids),
-            &sinks,
-        )
-    } else {
-        m.attend_rows(
-            Mask::Causal,
-            SCALE,
-            [&q, &ka, &va],
-            [&slots, &pos],
-            Some(&ids),
-        )
-    };
-    m.finish([(Role::Tokens, &out)])
+    let dims = [seqs, ctx, heads, kv_heads, picks];
+    gqa256(Queries::Step(rows), Mask::Causal, with_sinks, dims)
 }
 
 pub fn forward_gqa256_graph(
@@ -106,42 +60,23 @@ pub fn forward_gqa256_graph(
     kv_heads: u64,
     picks: u64,
 ) -> Graph {
-    let q_dim = if queries.is_some() { Rows } else { Context };
-    let m = gqa_model(seqs, keys, queries, heads, kv_heads, picks);
-    let kv = || port(Role::Tokens, f32_ty([Seqs, Context, KvHeads, HeadDim]));
-    let [q, k, v, ids] = m.entry(
-        EntryKind::Forward,
-        [
-            port(Role::Tokens, f32_ty([Seqs, q_dim, Heads, HeadDim])),
-            kv(),
-            kv(),
-            port(
-                Role::Keys,
-                TensorType::new([Seqs, q_dim, Picks], DType::U32),
-            ),
-        ],
-    );
-    let out = m.attend(mask, SCALE, [&q, &k, &v], Some(&ids));
-    m.finish([(Role::Tokens, &out)])
+    let queries = match queries {
+        Some(rows) => Queries::Rows(rows),
+        None => Queries::Whole,
+    };
+    gqa256(queries, mask, false, [seqs, keys, heads, kv_heads, picks])
 }
 
 pub fn whole_gqa256_graph(seqs: u64, ctx: u64, heads: u64, kv_heads: u64, picks: u64) -> Graph {
     forward_gqa256_graph(Mask::Causal, seqs, None, ctx, heads, kv_heads, picks)
 }
 
-pub fn make_ids(positions: &[u32], picks: usize, ctx: usize, scatter: bool) -> Vec<u32> {
+pub fn make_ids(positions: &[u32], picks: usize, ctx: usize) -> Vec<u32> {
     let mut ids = vec![SKIP; positions.len() * picks];
     for (r, &pos) in positions.iter().enumerate() {
-        let row = &mut ids[r * picks..(r + 1) * picks];
-        if scatter && r == positions.len() - 1 {
-            continue;
-        }
         let avail = (pos as usize + 1).min(ctx);
-        let take = if scatter && r % 3 == 1 {
-            avail.min(picks / 2)
-        } else {
-            avail.min(picks)
-        };
+        let take = avail.min(picks);
+        let row = &mut ids[r * picks..(r + 1) * picks];
         for (i, dst) in row.iter_mut().take(take).enumerate() {
             let k = if avail <= take {
                 i
@@ -150,34 +85,25 @@ pub fn make_ids(positions: &[u32], picks: usize, ctx: usize, scatter: bool) -> V
             };
             *dst = k as u32;
         }
-        if scatter && r == 0 && picks >= 4 && pos + 2 < ctx as u32 {
-            row[1] = pos + 2;
-        }
     }
     ids
 }
 
-pub fn max_abs_diff(a: &[f32], b: &[f32]) -> (f32, usize) {
-    assert_eq!(a.len(), b.len());
-    let mut best = 0.0f32;
-    let mut at = 0usize;
-    for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
+/// The testkit `max_abs_diff`. Panics on a non-finite value.
+pub fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    let most = tessera_testkit::max_abs_diff(a, b);
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
         assert!(
             x.is_finite() && y.is_finite(),
             "non-finite at {i}: {x} vs {y}"
         );
-        let d = (x - y).abs();
-        if d > best {
-            best = d;
-            at = i;
-        }
     }
-    (best, at)
+    most
 }
 
 pub fn assert_close(label: &str, got: &[f32], want: &[f32], tol: f32) {
-    let (worst, at) = max_abs_diff(got, want);
-    assert!(worst <= tol, "{label}: max_abs={worst:.5} > {tol} at {at}");
+    let worst = max_abs_diff(got, want);
+    assert!(worst <= tol, "{label}: max_abs={worst:.5} > {tol}");
 }
 
 /// `assert_close` on the first output of `got` and `want`.
