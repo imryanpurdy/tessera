@@ -20,7 +20,7 @@ tessera_registry::knob_table! {
     reduce_min_blocks, knob 1..=16, unset;
     reduce_threads = 160, knob 32..=1024;
     fp8_q = 0, knob 0..=1;
-    fp8_db_max_rows = 32, knob 0..=4096;
+    fp8_db_max_rows = 32, knob 0..=usize::MAX as u64;
     i4_v512_min_rows = 16, knob 1..=128;
     i4_wide_min_heads = 32, knob 32..=128;
     host_stage_min_rows = 16, knob 0..=4096;
@@ -29,7 +29,7 @@ tessera_registry::knob_table! {
     split_wave = 96, chip "sm_121";
     split_cap = 24, chip "sm_121";
     split_min_keys = 128, chip "sm_121";
-    fp8_db_max_rows = 4096, chip "sm_121";
+    fp8_db_max_rows = usize::MAX, chip "sm_121";
     reduce_threads = 128, chip "sm_121";
     reduce_min_blocks = 8, chip "sm_121";
 }
