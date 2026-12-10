@@ -346,7 +346,7 @@ static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u
             const uint4* src = reinterpret_cast<const uint4*>(sm.e.rot);
             for (u32 i = tid; i < n_v4; i += 256u) trellis::store_cs_v4(dst + i, src[i]);
         } else {
-#pragma unroll
+#pragma unroll 1
             for (u32 ti = 0u; ti < E_STEP; ti++) {
                 u32 r = ((h + ti) << 3u) + j;
                 if (r < nr) {
@@ -354,14 +354,9 @@ static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u
                     trellis::load4(&sm.ep[(ti << 3u) + j][lane << 2u], v); trellis::wht128(v, trellis::INV_SQRT128);
                     v[0] *= sc[0]; v[1] *= sc[1]; v[2] *= sc[2]; v[3] *= sc[3];
                     u64 off = u64(r0 + r) * n + base;
-                    if (mode != 0u) matmul::apply_epi4(other, off, bias, v, mode);
-#if defined(Y_BF16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-                    if (cs_out) {
-                        u32 b0 = trellis::f32x2_to_bf16x2(v[0], v[1]), b1 = trellis::f32x2_to_bf16x2(v[2], v[3]);
-                        asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};" :: "l"(out + off), "r"(b0), "r"(b1));
-                    } else
-#endif
-                    trellis::store_y4(out + off, make_float4(v[0], v[1], v[2], v[3]));
+                    if (mode != 0u) dtr_apply_epi4(other, off, bias, v, mode, cs_out);
+                    if (cs_out) dtr_store_y4_cs(out + off, make_float4(v[0], v[1], v[2], v[3]));
+                    else trellis::store_y4(out + off, make_float4(v[0], v[1], v[2], v[3]));
                 }
             }
         }
