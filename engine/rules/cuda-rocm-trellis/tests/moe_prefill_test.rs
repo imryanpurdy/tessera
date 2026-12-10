@@ -800,25 +800,24 @@ fn pf_fuse_and_swizzle() {
             .unwrap();
         (s.kernel.launches(s).len(), s.write.form.name().to_string())
     };
-    assert_entries(
-        "tp4_2304_ord",
-        &pk(&gb10, &tp4, m1, 2304, &[]),
-        &["pf_dn1_k4_mul1"],
-    );
-    for (rows, n) in [(4096u64, 4), (8192, 2)] {
+    for (rows, n) in [(2048u64, 4), (4096, 4), (8192, 2)] {
         let p = pk(&gb10, &tp4, m1, rows, &[]);
-        assert!(sw_is(&p, "pf_dn1_k4_mul1", n), "rows={rows}");
+        assert!(sw_is(&p, "pf_dn1_k4_mul1", n) && dn(&p).0 == 1);
         assert!(!entries(&p, |_| true).contains(&"ptr_cast_bf16"));
-        assert_eq!(dn(&p).0, 1);
     }
+    let sw2 = pk(&gb10, &tp4, m1, 2048, &["single_ob_swizzle=2"]);
+    assert!(sw_is(&sw2, "pf_dn1_k4_mul1", 2));
+    let ord = pk(&gb10, &tp4, m1, 2304, &["ordered_max_mb=11"]);
+    assert_entries("tp4_2304_ord", &ord, &["pf_dn1_k4_mul1"]);
     let p_f32 = low(&tp4, 2048, &moe_dev(&gb10, Compute::Bf16, m1, false));
-    assert!(sw_is(&p_f32, "pf_dn1_k4_mul1", 2));
-    assert_eq!(dn(&p_f32), (1, "f32".into()));
+    assert!(sw_is(&p_f32, "pf_dn1_k4_mul1", 4) && dn(&p_f32) == (1, "f32".into()));
+    let w20 = ["single_ob_max_k=0", "swizzle_wide_mb=20"];
     assert!(sw_is(
-        &pk(&gb10, &tp4, m1, 4096, &["single_ob_max_k=0"]),
+        &pk(&gb10, &tp4, m1, 4096, &w20[..1]),
         "pf_dn2_k4_mul1",
-        1
+        4
     ));
+    assert!(sw_is(&pk(&gb10, &tp4, m1, 4096, &w20), "pf_dn2_k4_mul1", 1));
     // L2-fit wide FFN selects single-OB with swizzle 1 on sm_121.
     let wide = moe_graph(spec_dims(64, 8, 6144, 2048, 6144), None);
     let p_l2 = low(&wide, 512, &moe_dev(&gb10, Compute::Bf16, m1, false));

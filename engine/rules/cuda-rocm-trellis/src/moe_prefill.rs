@@ -67,13 +67,14 @@ tessera_registry::knob_table! {
     single_ob_max_k = 0, knob 0..=4096;
     single_ob_max_mb = 0, knob 0..=64;
     single_ob_pick_mb = 8, knob 1..=64;
+    single_ob_swizzle = 4, knob 1..=16;
     bm16_max_rpe = 0, knob 0..=32;
     bm32_max_rpe = 0, knob 0..=64;
     fuse_wide_max_rpe = 0, knob 0..=32;
     min_rows_per_expert = 8, chip "sm_120";
     min_rows_per_expert = 2, chip "sm_121";
     down_swizzle = 1, chip "sm_121";
-    ordered_max_mb = 11, chip "sm_121";
+    swizzle_wide_mb = 12, chip "sm_121";
     fused_cast = 1, chip "sm_121";
     single_ob_max_k = 512, chip "sm_121";
     single_ob_max_mb = 10, chip "sm_121";
@@ -834,7 +835,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let ob_bytes = m.rows * BLOCK * 4 * (1 + usize::from(dual_ob));
     if !sw_set && down_swizzle == 1 {
         if !dual_ob && single_ob && single_ob_k {
-            let want = if down_pre >= (12 << 20) { 4 } else { 2 };
+            let want = tune.single_ob_swizzle();
             let cap = ((tune.single_ob_pick_mb() << 20) / ob_bytes.max(1)).max(1);
             down_swizzle = want.min(cap) as u32;
         } else if down_pre > (sw_mb << 20) {
