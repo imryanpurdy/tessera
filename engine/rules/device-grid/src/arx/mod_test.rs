@@ -49,7 +49,7 @@ fn arx_kernel_flattens() {
             && text.contains("scatter_round")
             && text.contains("SEND_BYTES = 64ull << 20")
             && text.contains("PIECES = 16")
-            && text.contains("direct_dst")
+            && text.contains("unpack_self_pieces")
             && text.contains("DIRECT_OFF")
             && text.contains("MODE_DIRECT_FULL")
             && text.contains("direct_ack")

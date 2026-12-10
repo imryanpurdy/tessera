@@ -761,21 +761,10 @@ TESSERA_FN void reduce_pack_pair(const typename Local<LOCAL_BF16>::type* src_cro
 
 // Writes one reduced BF16x8 vector to gather or local output.
 template <bool GATHER, bool LOCAL_BF16>
-TESSERA_FN void store_scatter_bf16(u8* send1, typename Local<LOCAL_BF16>::type* dst,
-                                   typename Local<LOCAL_BF16>::type* dst_me, u32 j,
-                                   bool direct_dst, float4 lo4, float4 hi4) {
+TESSERA_FN void store_scatter_bf16(u8* send1, typename Local<LOCAL_BF16>::type* dst, u32 j,
+                                   float4 lo4, float4 hi4) {
     if constexpr (GATHER) {
-        uint4 pk = pack_bf16x8(lo4, hi4);
-        *reinterpret_cast<uint4*>(send1 + u64(j) * 16ull) = pk;
-        if (direct_dst) {
-            if constexpr (LOCAL_BF16) {
-                reinterpret_cast<uint4*>(dst_me)[j] = pk;
-            } else {
-                unpack_bf16x8(pk, lo4, hi4);
-                reinterpret_cast<float4*>(dst_me)[u64(j) * 2ull] = lo4;
-                reinterpret_cast<float4*>(dst_me)[u64(j) * 2ull + 1ull] = hi4;
-            }
-        }
+        *reinterpret_cast<uint4*>(send1 + u64(j) * 16ull) = pack_bf16x8(lo4, hi4);
     } else if constexpr (LOCAL_BF16) {
         reinterpret_cast<uint4*>(dst)[j] = pack_bf16x8(lo4, hi4);
     } else {
@@ -786,18 +775,10 @@ TESSERA_FN void store_scatter_bf16(u8* send1, typename Local<LOCAL_BF16>::type* 
 
 // Writes one reduced F32x4 vector to gather or local output.
 template <bool GATHER, bool LOCAL_BF16>
-TESSERA_FN void store_scatter_f32(u8* send1, typename Local<LOCAL_BF16>::type* dst,
-                                  typename Local<LOCAL_BF16>::type* dst_me, u32 j,
-                                  bool direct_dst, float4 acc) {
+TESSERA_FN void store_scatter_f32(u8* send1, typename Local<LOCAL_BF16>::type* dst, u32 j,
+                                  float4 acc) {
     if constexpr (GATHER) {
         *reinterpret_cast<float4*>(send1 + u64(j) * 16ull) = acc;
-        if (direct_dst) {
-            if constexpr (LOCAL_BF16) {
-                reinterpret_cast<uint2*>(dst_me)[j] = pack_bf16x4(acc);
-            } else {
-                reinterpret_cast<float4*>(dst_me)[j] = acc;
-            }
-        }
     } else if constexpr (LOCAL_BF16) {
         reinterpret_cast<uint2*>(dst)[j] = pack_bf16x4(acc);
     } else {
@@ -810,10 +791,8 @@ template <Wire W, bool GATHER, bool LOCAL_BF16 = false>
 TESSERA_FN void reduce_ring3_store(const u8* own_rs,
                                    const typename Local<LOCAL_BF16>::type* own_ptr,
                                    const u8* recv_pair, const u8* recv_cross, u8* send1,
-                                   typename Local<LOCAL_BF16>::type* dst,
-                                   typename Local<LOCAL_BF16>::type* dst_me, u64 lo, u64 hi,
-                                   u64 p_lo, u64 p_hi, u32 tid, u32 stride, bool direct_self,
-                                   bool direct_dst) {
+                                   typename Local<LOCAL_BF16>::type* dst, u64 lo, u64 hi, u64 p_lo,
+                                   u64 p_hi, u32 tid, u32 stride, bool direct_self) {
     if constexpr (W == Wire::Fp8) {
         u32 b_lo = u32(p_lo << 6), b_hi = u32(p_hi << 6);
         for (u32 j = b_lo + tid; j < b_hi; j += stride) {
@@ -832,12 +811,7 @@ TESSERA_FN void reduce_ring3_store(const u8* own_rs,
             a0 = prim::add4(a0, v0); a1 = prim::add4(a1, v1);
             a2 = prim::add4(a2, v2); a3 = prim::add4(a3, v3);
             if constexpr (GATHER) {
-                prim::Fp8Blk blk = pack_fp8_16(a0, a1, a2, a3);
-                store_fp8_blk(send1, j, blk);
-                if (direct_dst) {
-                    prim::unpack_fp8_blk(blk, a0, a1, a2, a3);
-                    store_local16<LOCAL_BF16>(dst_me, j, true, a0, a1, a2, a3);
-                }
+                store_fp8_blk(send1, j, pack_fp8_16(a0, a1, a2, a3));
             } else {
                 store_local16<LOCAL_BF16>(dst, j, true, a0, a1, a2, a3);
             }
@@ -860,8 +834,7 @@ TESSERA_FN void reduce_ring3_store(const u8* own_rs,
                 add_bf16x8(acc, load_cv4(recv_pair + u64(j) * 16ull));
                 add_bf16x8(acc, load_cv4(recv_cross + u64(j) * 16ull));
                 store_scatter_bf16<GATHER, LOCAL_BF16>(
-                    send1, dst, dst_me, j, direct_dst,
-                    make_float4(acc[0], acc[1], acc[2], acc[3]),
+                    send1, dst, j, make_float4(acc[0], acc[1], acc[2], acc[3]),
                     make_float4(acc[4], acc[5], acc[6], acc[7]));
             } else {
                 float4 acc;
@@ -875,7 +848,7 @@ TESSERA_FN void reduce_ring3_store(const u8* own_rs,
                 const float* rp = reinterpret_cast<const float*>(recv_pair) + u64(j) * 4ull;
                 const float* rc = reinterpret_cast<const float*>(recv_cross) + u64(j) * 4ull;
                 acc = prim::add4(prim::add4(acc, prim::load_fresh4(rp)), prim::load_fresh4(rc));
-                store_scatter_f32<GATHER, LOCAL_BF16>(send1, dst, dst_me, j, direct_dst, acc);
+                store_scatter_f32<GATHER, LOCAL_BF16>(send1, dst, j, acc);
             }
         }
     }
@@ -982,6 +955,39 @@ TESSERA_FN void piece_span(u64 slice, u64 slice_chunks, u32 p, bool single_piece
         lo = 0ull;
         hi = slice;
         if (!single_piece) piece_bounds(slice, p, lo, hi);
+    }
+}
+
+// Unpacks this rank's staged wire slice into dst_me.
+template <Wire W, bool LOCAL_BF16 = false>
+TESSERA_FN void unpack_self_pieces(const u8* send, typename Local<LOCAL_BF16>::type* dst_me,
+                                   u64 slice, u64 slice_chunks, bool single_piece, bool dst_al) {
+    u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
+    u32 stride = gridDim.x * blockDim.x;
+    u32 n_pieces = single_piece ? 1u : PIECES;
+    for (u32 pi = 0u; pi < n_pieces; pi++) {
+        u32 p = single_piece ? (PIECES - 1u) : pi;
+        u64 lo, hi, p_lo, p_hi;
+        piece_span<W>(slice, slice_chunks, p, single_piece, lo, hi, p_lo, p_hi);
+        if constexpr (W == Wire::Fp8) {
+            u32 b_lo = u32(p_lo << 6), b_hi = u32(p_hi << 6);
+            for (u32 j = b_lo + tid; j < b_hi; j += stride) {
+                float4 v0, v1, v2, v3;
+                prim::unpack_fp8_blk(load_fp8_blk(send, j, true), v0, v1, v2, v3);
+                store_local16<LOCAL_BF16>(dst_me, j, dst_al, v0, v1, v2, v3);
+            }
+        } else {
+            u32 v_lo = u32(lo >> 4), v_hi = u32(hi >> 4);
+            for (u32 j = v_lo + tid; j < v_hi; j += stride) {
+                if constexpr (W == Wire::Bf16) {
+                    store_bf16_vec<LOCAL_BF16>(dst_me, j, reinterpret_cast<const uint4*>(send)[j],
+                                               dst_al);
+                } else {
+                    store_f32_vec<LOCAL_BF16>(dst_me, j, reinterpret_cast<const float4*>(send)[j],
+                                              dst_al);
+                }
+            }
+        }
     }
 }
 
