@@ -68,11 +68,14 @@ pub fn dtr_ks(m: usize, n: usize, k: usize, tree: &Tree, rule: &str) -> usize {
     }
     let ob = n / BLOCK;
     let no_split_ob = tune.no_split_min_ob();
-    if no_split_ob > 0 && ob >= no_split_ob && m <= tune.no_split_max_rows() {
+    let mid_rows = tune.mid_rows();
+    if no_split_ob > 0
+        && ob >= no_split_ob
+        && (m <= tune.no_split_max_rows() || (m <= mid_rows && ibs <= tune.no_split_mid_max_ibs()))
+    {
         return 1;
     }
     let small_rows = tune.small_rows();
-    let mid_rows = tune.mid_rows();
     let target = if m <= small_rows {
         tune.target_small()
     } else if m <= mid_rows {
@@ -85,7 +88,12 @@ pub fn dtr_ks(m: usize, n: usize, k: usize, tree: &Tree, rule: &str) -> usize {
     } else {
         tune.split_cap_large()
     };
-    let cap = cap_limit.min(ibs);
+    let min_blk = if m > small_rows && ob * 2 >= no_split_ob {
+        tune.split_min_blk_mid()
+    } else {
+        1
+    };
+    let cap = cap_limit.min((ibs / min_blk).max(1));
     let want = target.div_ceil(ob).clamp(1, cap);
     pick_divisor(ibs, want, cap)
 }

@@ -215,8 +215,12 @@ fn scoped_trellis_knobs() {
                     pf.fuse_wide_max_rpe(),
                     dtr_ks(8, 6144, 4096, &t, "trellis_turned"),
                     dtr_ks(1, 4096, 2048, &t, "trellis_turned"),
+                    dtr_ks(16, 4096, 512, &t, "trellis_turned"),
+                    dtr_ks(16, 3072, 1536, &t, "trellis_turned"),
+                    dtr_ks(16, 6144, 2048, &t, "trellis_turned"),
+                    dtr_ks(16, 128, 512, &t, "trellis_turned"),
                 ),
-                (32, 2, 3, 6, 6, 2, 4)
+                (32, 2, 3, 6, 6, 2, 4, 1, 2, 1, 4)
             );
         }
     }
