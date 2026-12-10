@@ -250,8 +250,8 @@ static __device__ __forceinline__ void dtr_kloop(
 
 #if !defined(PTR_PREFILL)
 template <u32 K2, u32 BOOK, u32 NT, bool TURNED, bool SPLIT, bool ROT_OUT = false, u32 W = 2048u>
-static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u8* w, const float* svh, const trellis::o_t* other, const u8* bias_p, trellis::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks, dtr_pre_smem<NT, W>& sm) {
-    using S = dtr_pre_smem<NT, W>;
+static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u8* w, const float* svh, const trellis::o_t* other, const u8* bias_p, trellis::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks, dtr_pre_smem<NT, W, SPLIT>& sm) {
+    using S = dtr_pre_smem<NT, W, SPLIT>;
     constexpr u32 TB = 16u * K2;
     u32 blk_total = k >> 7u, xslot = (mode >> EPI_SLOT_SHIFT) & 3u;
     const u32* xpre = reinterpret_cast<const u32*>(xpre_f) + u64(xslot) * u64((m + 63u) >> 6u) * blk_total * DTR_STRIDE;
@@ -375,7 +375,7 @@ static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u
 
 template <u32 K, u32 BOOK, u32 NT, bool SPLIT, u32 W>
 static __device__ __forceinline__ void dtr_pre_k(
-    DTR_PRE_P, u32 turned, u32 mode, u32 ks, dtr_pre_smem<NT, W>& sm) {
+    DTR_PRE_P, u32 turned, u32 mode, u32 ks, dtr_pre_smem<NT, W, SPLIT>& sm) {
     if constexpr (SPLIT) dtr_pre_body<K, BOOK, NT, false, true>(DTR_PRE_A, mode, ks, sm);
     else if (turned != 0u) dtr_pre_body<K, BOOK, NT, true, false>(DTR_PRE_A, mode, ks, sm);
     else dtr_pre_body<K, BOOK, NT, false, false>(DTR_PRE_A, mode, ks, sm);
@@ -388,7 +388,7 @@ static __device__ __forceinline__ void dtr_pre_k(
         const u8* bias_p, trellis::y_t* out, u32 m, u32 n, u32 k, u32 bits, u32 book,           \
         u32 turned, u32 mode, u32 ks) {                                                         \
         (void)bits; (void)book; (void)turned;                                                   \
-        __shared__ dtr_pre_smem<NT> sm;                                                         \
+        __shared__ dtr_pre_smem<NT, 2048u, SPLIT> sm;                                           \
         dtr_pre_body<8u, trellis::BOOK_MCG, NT, true, SPLIT, ROT>(                              \
             xpre, w, svh, other, bias_p, out, m, n, k, mode, ks, sm);                           \
     }
@@ -450,7 +450,7 @@ DTR_PRE_DEF(dtr_pre_k4_t16r, 16u, false, true, DTR_T16_BLK)
 #define DTR_PK2_DEF(NAME, K2, BOOK, NT, BLK)                                                    \
     extern "C" __global__ __launch_bounds__(DTR_THREADS, BLK) void DTR_PK2_SFX(NAME)(           \
         DTR_PRE_P, u32 bits, u32 book, u32 turned, u32 mode, u32 ks) {                          \
-        (void)bits; (void)book; (void)turned; __shared__ dtr_pre_smem<NT, DTR_PK2_W> sm;        \
+        (void)bits; (void)book; (void)turned; __shared__ dtr_pre_smem<NT, DTR_PK2_W, DTR_PK2_SPLIT> sm; \
         DTR_PK2_BODY(K2, BOOK, NT);                                                             \
     }
 

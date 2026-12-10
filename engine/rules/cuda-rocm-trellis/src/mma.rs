@@ -514,7 +514,7 @@ dtr_mma_kernel! {
                 (4352 + 2 * 256 * t.bits as usize) * 4
             }
             (128, true) => 34_832,
-            (64, true) => 20_736,
+            (64, true) if t.ks > 1 => 20_736,
             (_, true) => 33_792,
             (_, false) if is_k2_form(t.bits, t.book) && matches!(t.bits, 3 | 4) => {
                 32_768 + 2 * 256 * t.bits as usize * 4

@@ -764,6 +764,36 @@ fn dense_f16_mx8_knob() {
             check_form(&format!("trellis_{k}_{book}"), rows, on, mx8, smem);
         }
     }
+    // Non-split tile=64 stages weights in SMEM.
+    let mut sm121 = sm120("cuda sm_121", 48, 273e9);
+    sm121.arch = "sm_121".into();
+    let check_smem = |plat: &Platform, f: &str, d: [u64; 3], want: &str, bytes| {
+        let g = linear(&[Dim::bounded(Rows, 2048)], d[2], d[1]);
+        let r = Recipe {
+            pins: Pins::default().pin("w", named(f).unwrap()),
+            compute: Compute::Bf16,
+            ..Recipe::default()
+        };
+        let p = low(&g, d[0], &Device::default().on(plat.clone()).with(&r));
+        let pre = p
+            .steps
+            .iter()
+            .find(|s| matches!(s.kernel.source(), Source::Fixed { entry, .. } if entry == want));
+        assert_eq!(pre.unwrap().kernel.needs().group_bytes, bytes, "{f} {d:?}");
+    };
+    let (k3, k4) = ("trellis_k3_mul1", "trellis_k4_mul1");
+    check_smem(&cuda, k3, [512, 512, 512], "dtr_pre_gen8_k6_b1", 33_792);
+    check_smem(&sm121, k3, [2048, 512, 6144], "dtr_pre_gen8_k6_b1", 33_792);
+    check_smem(&sm121, k4, [2048, 512, 6144], "dtr_pre_gen8_k8_b1", 33_792);
+    check_smem(&sm121, k3, [64, 4608, 6144], "dtr_pre_gen8_k6_b1s", 20_736);
+    check_smem(&sm121, k4, [64, 4608, 6144], "dtr_pre_gen8_k8_b1s", 20_736);
+    check_smem(
+        &sm121,
+        k4,
+        [2048, 4608, 6144],
+        "dtr_pre_gen16_k8_b1",
+        34_832,
+    );
     // Fused RmsNorm + paired rotated matmuls also switch to MXFP8 dtr_prep_fused.
     let rms_mm = rms_pair();
     let rot = named("trellis_k1p5_pmul1x_f16_rot").unwrap();
@@ -827,5 +857,36 @@ fn dense_f16_mx8_knob() {
             let got = runner.run(&[x.view()]).unwrap();
             assert_close(load.name(), got[0].floats().unwrap(), &want, (2.0, 0.995));
         }
+    }
+    let nt8 = linear(&[Dim::bounded(Rows, 512)], 512, OUT as u64);
+    let x_data: Vec<f32> = (0..512 * 512).map(|_| rng.draw() * 0.5).collect();
+    let x = Tensor::f32(vec![512, 512], x_data.clone());
+    for (k2, want_e) in [(6u32, "dtr_pre_gen8_k6_b1"), (8, "dtr_pre_gen8_k8_b1")] {
+        let (load, w_f32, w) =
+            make_dense_weight([512, OUT], k2, Codebook::Mul1, INPUT_SIDE, || {
+                rng.word() as u8
+            });
+        let mut shape = Knobs::default();
+        shape.set("trellis_mma:prefill_tile", 64).unwrap();
+        let r = Recipe {
+            pins: Pins::default().pin("w", load),
+            compute: Compute::Bf16,
+            shape,
+            ..Recipe::default()
+        };
+        let plan = low(&nt8, 512, &Device::default().on(platform.clone()).with(&r));
+        assert!(plan.steps.iter().any(|s| {
+            matches!(s.kernel.source(), Source::Fixed { entry, .. } if entry == want_e)
+                && s.kernel.needs().group_bytes == 33_792
+        }));
+        let mut runner = open(plan, &target).unwrap();
+        runner.load_weight(0, &w).unwrap();
+        let got = runner.run(&[x.view()]).unwrap();
+        assert_close(
+            load.name(),
+            got[0].floats().unwrap(),
+            &ref_matmul(&x_data, &w_f32, [512, 512, OUT]),
+            (2.0, 0.995),
+        );
     }
 }
