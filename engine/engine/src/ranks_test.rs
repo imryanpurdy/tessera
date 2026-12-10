@@ -34,6 +34,20 @@ fn zigzag_balances_chunks() {
     assert!(zigzag_order(16, 1, 1, 8).is_none());
 }
 
+#[test]
+fn buckets_under_double() {
+    // A split second half starts with a real row.
+    for ranks in 1..=24 {
+        for n in 1..=4 * tessera_engine_settings::FAST_MAX_ROWS {
+            let filled = crate::ranks::row_bucket_for(n, ranks);
+            assert!(
+                n <= filled && filled < 2 * n,
+                "n={n} ranks={ranks}: {filled}"
+            );
+        }
+    }
+}
+
 fn open_vis(g: tessera_graph::Graph, links: Option<[tessera_engine_comm::Sockets; 2]>) -> Engine {
     let settings = host_settings();
     let stored = float_weights(&g, 13);

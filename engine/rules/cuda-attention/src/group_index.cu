@@ -185,6 +185,8 @@ extern "C" __global__ GI_POOL_BOUNDS void tessera_group_pool(
         if (g >= max_groups) return;
         u32 s = slots[r];
         if (s >= seqs) return;
+        // Only the last of repeated rows writes.
+        if (r + 1u < rows && slots[r + 1u] == s && positions[r + 1u] == p) return;
         __shared__ float s_sum[4];
         __shared__ float s_pool[128];
         __shared__ int s_row_idx[16];
@@ -244,6 +246,7 @@ extern "C" __global__ GI_POOL_BOUNDS void tessera_group_pool(
             u32 left = ratio;
             for (int r = int(rows) - 1; r >= 0 && left > 0u; r--) {
                 if (slots[r] != s) continue;
+                if (u32(r) + 1u < rows && slots[r + 1] == s && positions[r + 1] == positions[r]) continue;
                 u32 sub = positions[r] % ratio;
                 u64 bit = 1ull << sub;
                 if ((seen & bit) != 0ull) continue;
@@ -259,6 +262,7 @@ extern "C" __global__ GI_POOL_BOUNDS void tessera_group_pool(
         } else {
             for (u32 r = 0u; r < rows; r++) {
                 if (slots[r] != s) continue;
+                if (r + 1u < rows && slots[r + 1u] == s && positions[r + 1u] == positions[r]) continue;
                 u32 sub = positions[r] % ratio;
                 u64 rbase = raw_slot + u64(sub) * 2ull * u64(dim);
                 u64 src = u64(r) * u64(dim);
@@ -285,6 +289,7 @@ extern "C" __global__ GI_POOL_BOUNDS void tessera_group_pool(
     __shared__ float s_pool[128];
     for (u32 r = 0u; r < rows; r++) {
         if (slots[r] != s) continue;
+        if (r + 1u < rows && slots[r + 1u] == s && positions[r + 1u] == positions[r]) continue;
         u32 p = positions[r];
         u32 sub = p % ratio;
         u64 rbase = raw_slot + u64(sub) * 2ull * u64(dim);

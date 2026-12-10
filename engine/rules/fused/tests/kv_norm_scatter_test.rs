@@ -301,6 +301,8 @@ fn kv_norm_scatter_matches() {
     let batches = [
         (vec![0; 10], (0..10).collect()),
         (vec![0, 0, 0, 1, 1, 1, 1], vec![10, 11, 12, 0, 1, 2, 3]),
+        // The last of repeated rows keeps the row.
+        (vec![0, 0, 0, 0], vec![13, 14, 14, 14]),
     ];
     let forms: &[(&'static dyn Stored, &'static dyn Stored, f32)] = &[(F32_FORM, F32_FORM, 1e-3)];
     for (window, mode, expect) in [

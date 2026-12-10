@@ -81,6 +81,10 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
     let tok = hr / total_heads;
     let slot_h = hr % total_heads;
     let pos_u = positions[tok as u64];
+    // Only the last of repeated rows writes cache.
+    let dup = tok + 1u32 < head_rows / total_heads
+        && slots[(tok + 1u32) as u64] == slots[tok as u64]
+        && positions[(tok + 1u32) as u64] == pos_u;
     let l = lane();
     let col = l * WIDE;
     let col2 = col + lanes * WIDE;
@@ -126,7 +130,7 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
                     + vh as u64 * head_width as u64;
                 for c in 0u32..CHUNKS {
                     let cc = if c == 0u32 { col } else { col2 };
-                    if cc < head_width {
+                    if cc < head_width && !dup {
                         let vv = v_in.load4(v_in_at + cc as u64);
                         out.store4(v_out_at + cc as u64, vv);
                     }
@@ -236,7 +240,9 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
                     val * wt_i
                 };
             }
-            out[out_at + i as u64] = val;
+            if !dup {
+                out[out_at + i as u64] = val;
+            }
         }
     }
     if CHUNKS > 0 {
@@ -452,7 +458,7 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
                         sc = s_bits.e4m3(0u32);
                     }
                     let inv = if sc == 0.0f32 { 0.0f32 } else { 1.0f32 / sc };
-                    if col_c < head_width {
+                    if col_c < head_width && !dup {
                         let dst_g = row_b + (col_c / g_elems) as u64 * g_bytes as u64;
                         let b0 = (quant_code(a0 * inv, out_quant) & 0xfu32)
                             | ((quant_code(a1 * inv, out_quant) & 0xfu32) << 4u32);
@@ -504,11 +510,15 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
                             if is_q {
                                 q_out.store4(q_out_at + col_c as u64, res);
                             } else {
-                                k_out.store4(out_at + col_c as u64, res);
+                                if !dup {
+                                    k_out.store4(out_at + col_c as u64, res);
+                                }
                             }
                         }
                     } else {
-                        out.store4(out_at + col_c as u64, res);
+                        if !dup {
+                            out.store4(out_at + col_c as u64, res);
+                        }
                     }
                 }
             }
@@ -532,7 +542,9 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
                     o.w *= wt.w;
                 }
             }
-            out.store4(out_at + i as u64, o);
+            if !dup {
+                out.store4(out_at + i as u64, o);
+            }
         }
     }
 }

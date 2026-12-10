@@ -38,6 +38,13 @@ fn scatter(
         } else {
             gid() % quads
         };
+        // Only the last of repeated rows writes.
+        if r + 1u32 < rows
+            && slots[(r + 1u32) as u64] == slots[r as u64]
+            && positions[(r + 1u32) as u64] == positions[r as u64]
+        {
+            return;
+        }
         let dst =
             kept_row(slots[r as u64], positions[r as u64]) as u64 * width as u64 + j4 as u64 * 4u64;
         let v = x.load4(gid() as u64 * 4u64);
@@ -48,6 +55,13 @@ fn scatter(
         }
         let r = gid() / width;
         let j = gid() % width;
+        // Only the last of repeated rows writes.
+        if r + 1u32 < rows
+            && slots[(r + 1u32) as u64] == slots[r as u64]
+            && positions[(r + 1u32) as u64] == positions[r as u64]
+        {
+            return;
+        }
         let at = kept_row(slots[r as u64], positions[r as u64]) as u64 * width as u64 + j as u64;
         out[at] = x[gid() as u64];
     }
@@ -72,6 +86,13 @@ fn scatter_int4(
     }
     let r = gid() / groups;
     let g = gid() % groups;
+    // Only the last of repeated rows writes.
+    if r + 1u32 < rows
+        && slots[(r + 1u32) as u64] == slots[r as u64]
+        && positions[(r + 1u32) as u64] == positions[r as u64]
+    {
+        return;
+    }
     let src_row = r as u64 * (groups as u64 * 32u64 + if rope { 64u64 } else { 0u64 });
     let dst_row = kept_row(slots[r as u64], positions[r as u64]) as u64
         * (groups as u64 * 18u64 + if rope { 128u64 } else { 0u64 });
@@ -148,6 +169,13 @@ fn scatter_nvfp4(
     }
     let r = gid() / groups;
     let g = gid() % groups;
+    // Only the last of repeated rows writes.
+    if r + 1u32 < rows
+        && slots[(r + 1u32) as u64] == slots[r as u64]
+        && positions[(r + 1u32) as u64] == positions[r as u64]
+    {
+        return;
+    }
     let src = (r as u64 * groups as u64 + g as u64) * 16u64;
     let dst = kept_row(slots[r as u64], positions[r as u64]) as u64 * groups as u64 * 9u64
         + g as u64 * 9u64;
