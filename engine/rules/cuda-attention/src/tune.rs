@@ -29,6 +29,9 @@ tessera_registry::knob_table! {
     split_wave = 96, chip "sm_121";
     split_cap = 24, chip "sm_121";
     split_min_keys = 128, chip "sm_121";
+    fp8_db_max_rows = 4096, chip "sm_121";
+    reduce_threads = 128, chip "sm_121";
+    reduce_min_blocks = 8, chip "sm_121";
 }
 
 tessera_registry::knob_table! {

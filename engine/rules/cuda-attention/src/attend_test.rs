@@ -581,6 +581,16 @@ fn sm121_mla_wave_splits() {
         let ctx = if i < 10 { 2048 } else { 8192 };
         assert_eq!(tune::wave_splits(gs[i], ctx, 96, 24, 128), ws[i]);
     }
+    let d1 = draft_out(&ring_tree(&g, &sm121, 1), check_mla);
+    assert_eq!(d1[1].kernel.source().entry(), "t128_tessera_mla_reduce");
+    assert!(draft_cuda_text(&d1[1]).contains("#define MLA_REDUCE_MIN_BLOCKS 8"));
+    let mut g_fp8 = ring_graph(32, 1, MLA_WIDTH as u64, true);
+    g_fp8.dims[1] = Dim::bounded(Rows, 2048);
+    slice_latent(&mut g_fp8);
+    let mut f121 = with_knob(kept_dev(FP8_FORM), "fast_mla_attend:fp8_q=1");
+    f121.platform.arch = "sm_121".into();
+    let df = draft_out(&ring_tree(&g_fp8, &f121, 2048), check_mla);
+    assert!(draft_cuda_text(&df[0]).contains("#define MLA_FP8_DB 1"));
 }
 
 #[test]

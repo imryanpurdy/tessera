@@ -528,15 +528,9 @@ static __device__ __forceinline__ void mla_mx8_body(const mla_args& a, mla_mx8_s
     u32 b_sc_r0 = wg * 16u + g, b_sc_r1 = wg * 16u + 8u + g;
     bool dev_only = (a.kv_host == nullptr);
 #if MLA_FP8_DB
-    auto stage_rope = [&](u32 b, u32 off) {
-        if constexpr (K_DIM > 512u) {
-            if (dev_only) mla_stage_fp8_rope<true>(sm, b, off, tk, tid & 7u);
-            else mla_stage_fp8_rope<false>(sm, b, off, tk, tid & 7u);
-        }
-    };
-    auto stage_nope = [&](u32 b, u32 off) {
-        if (dev_only) mla_stage_fp8_nope<true>(sm, b, off, tk, tid & 7u);
-        else mla_stage_fp8_nope<false>(sm, b, off, tk, tid & 7u);
+    auto stage_kv = [&](u32 b, u32 off) {
+        if (dev_only) mla_stage_fp8_nope<true, (K_DIM > 512u)>(sm, b, off, tk, tid & 7u);
+        else mla_stage_fp8_nope<false, (K_DIM > 512u)>(sm, b, off, tk, tid & 7u);
     };
 #else
     auto stage_rope = [&](u32 off) {
@@ -555,7 +549,7 @@ static __device__ __forceinline__ void mla_mx8_body(const mla_args& a, mla_mx8_s
         mla_load_fp8_ptrs<K_DIM, 8u>(a, st, row, slot, from, to, p_begin, p_end, tid, sm.row_ptrs, sm.valid_masks);
         prim::block_sync();
 #if MLA_FP8_DB
-        stage_rope(0u, 0u); stage_nope(0u, 0u);
+        stage_kv(0u, 0u);
 #else
         stage_rope(0u); stage_nope(0u);
 #endif
@@ -577,7 +571,7 @@ static __device__ __forceinline__ void mla_mx8_body(const mla_args& a, mla_mx8_s
                     prim::block_sync();
                 }
                 u32 nxt = (bi & 1u) ^ 1u;
-                stage_rope(nxt, nbi << 5u); stage_nope(nxt, nbi << 5u);
+                stage_kv(nxt, nbi << 5u);
             }
             if (mask == 0u) { bi = nbi; continue; }
 #else

@@ -532,12 +532,15 @@ static __device__ __forceinline__ void mla_stage_fp8_rope(SM& sm, u32 b, u32 ptr
     }
     attn_cp_commit();
 }
-// Stages 32 FP8 NoPE rows from pre-resolved pointers.
-template <bool DEV_ONLY = false, typename SM>
+// Stages 32 FP8 NoPE and optional RoPE rows.
+template <bool DEV_ONLY = false, bool WITH_ROPE = false, typename SM>
 static __device__ __forceinline__ void mla_stage_fp8_nope(SM& sm, u32 b, u32 ptr_off, u32 r, u32 lane_s) {
     u64 raw = sm.row_ptrs[ptr_off + r];
     const u8* src = reinterpret_cast<const u8*>(raw & ~3ull);
     if (!DEV_ONLY && (raw & 1ull) != 0ull) {
+        if constexpr (WITH_ROPE) if (lane_s < 4u)
+            *reinterpret_cast<uint4*>(&sm.rope[b][r][lane_s << 4u]) =
+                *reinterpret_cast<const uint4*>(src + 512u + (lane_s << 4u));
 #pragma unroll
         for (u32 i = 0u; i < 4u; i++) {
             u32 ch = lane_s + (i << 3u);
@@ -546,6 +549,8 @@ static __device__ __forceinline__ void mla_stage_fp8_nope(SM& sm, u32 b, u32 ptr
         }
     } else {
         u32 bytes = ((raw & 2ull) == 0ull) ? 16u : 0u;
+        if constexpr (WITH_ROPE) if (lane_s < 4u)
+            attn_cp_async16(&sm.rope[b][r][lane_s << 4u], src + 512u + (lane_s << 4u), bytes);
 #pragma unroll
         for (u32 i = 0u; i < 4u; i++) {
             u32 ch = lane_s + (i << 3u);
