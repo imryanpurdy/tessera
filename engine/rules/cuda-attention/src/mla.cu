@@ -613,18 +613,18 @@ static __device__ __forceinline__ void mla_mx8_body(const mla_args& a, mla_mx8_s
         }
         if (mask != 0u) {
             float s0[4] = {}, s1[4] = {};
-            u32 qtid = tid & 127u;
+            u32 qtid = tid & 127u, cur = (BUF == 2u) ? (bi & 1u) : 0u, kb[4], kbn[4];
+            auto ldm_k = [&](u32 d[4], u32 st) {
+                u32 kk = (st < 4u) ? ((wl * 4u + st) << 5u) : (512u + (wl << 5u));
+                const u8* kp = (st < 4u) ? mla_nope_at(sm, cur, krow, kk + kcol) : &sm.rope[cur][krow][kk - 512u + kcol];
+                attn_ldm_x4(d, kp);
+            };
+            ldm_k(kb, 0u);
 #pragma unroll
             for (u32 s = 0u; s < Q_STEPS; s++) {
                 if constexpr (K_DIM > 512u) if (s == 4u && wl >= 2u) continue;
-                u32 k0 = (s < 4u) ? ((wl * 4u + s) << 5u) : (512u + (wl << 5u)), kb[4];
-#if MLA_FP8_DB
-                u32 cur = (BUF == 2u) ? (bi & 1u) : 0u;
-                const u8* kp = (s < 4u) ? mla_nope_at(sm, cur, krow, k0 + kcol) : &sm.rope[cur][krow][k0 - 512u + kcol];
-#else
-                const u8* kp = (s < 4u) ? mla_nope_at(sm, 0u, krow, k0 + kcol) : &sm.rope[0][krow][k0 - 512u + kcol];
-#endif
-                attn_ldm_x4(kb, kp);
+                u32 k0 = (s < 4u) ? ((wl * 4u + s) << 5u) : (512u + (wl << 5u));
+                if (s + 1u < Q_STEPS && !(K_DIM > 512u && s + 1u == 4u && wl >= 2u)) ldm_k(kbn, s + 1u);
                 u32 b0[2] = {kb[0], kb[1]}, b1[2] = {kb[2], kb[3]}, sa = 0u, sb0 = 127u, sb1 = 127u;
                 u16 bid_a = 0u;
                 if constexpr (KV_FMT == 0u) {
@@ -652,6 +652,7 @@ static __device__ __forceinline__ void mla_mx8_body(const mla_args& a, mla_mx8_s
                 } else { qv = qa[s]; }
                 mma::mma_mx8(s0, qv, b0, sa, sb0, bid_a);
                 mma::mma_mx8(s1, qv, b1, sa, sb1, bid_a);
+                if (s + 1u < Q_STEPS) { kb[0] = kbn[0]; kb[1] = kbn[1]; kb[2] = kbn[2]; kb[3] = kbn[3]; }
             }
 #if !MLA_FP8_DB
             if constexpr (KV_FMT == 0u) {
@@ -677,19 +678,17 @@ static __device__ __forceinline__ void mla_mx8_body(const mla_args& a, mla_mx8_s
                          *reinterpret_cast<const u32*>(&sm.p8[hg][g + 8u][8u + (t << 1u)])};
             u32 sa = sm.p_sc[hg][g + ((lane & 1u) << 3u)], vsb0 = 127u, vsb1 = 127u;
             if constexpr (KV_FMT == 3u) { vsb0 = u32(sm.nope_sc[d_base >> 5u]); vsb1 = u32(sm.nope_sc[(d_base >> 5u) + 1u]); }
+            u32 raw[4], raw_n[4];
+            attn_ldm_x4_t(raw, mla_nope_at(sm, cur, vrow, d_base));
 #pragma unroll
             for (u32 nt = 0u; nt < 8u; nt += 2u) {
-                u32 raw[4], even[2], odd[2];
-#if MLA_FP8_DB
-                attn_ldm_x4_t(raw, mla_nope_at(sm, (BUF == 2u) ? (bi & 1u) : 0u, vrow, d_base + nt * 8u));
-#else
-                attn_ldm_x4_t(raw, mla_nope_at(sm, 0u, vrow, d_base + nt * 8u));
-#endif
-                even[0] = mla_prmt(raw[0], raw[1], 0x6420u); even[1] = mla_prmt(raw[2], raw[3], 0x6420u);
-                odd[0] = mla_prmt(raw[0], raw[1], 0x7531u); odd[1] = mla_prmt(raw[2], raw[3], 0x7531u);
+                if (nt + 2u < 8u) attn_ldm_x4_t(raw_n, mla_nope_at(sm, cur, vrow, d_base + (nt + 2u) * 8u));
+                u32 even[2] = {mla_prmt(raw[0], raw[1], 0x6420u), mla_prmt(raw[2], raw[3], 0x6420u)};
+                u32 odd[2] = {mla_prmt(raw[0], raw[1], 0x7531u), mla_prmt(raw[2], raw[3], 0x7531u)};
                 u32 vsb = (nt < 4u) ? vsb0 : vsb1;
                 mma::mma_mx8(o[nt], pa, even, sa, vsb);
                 mma::mma_mx8(o[nt + 1u], pa, odd, sa, vsb);
+                if (nt + 2u < 8u) { raw[0] = raw_n[0]; raw[1] = raw_n[1]; raw[2] = raw_n[2]; raw[3] = raw_n[3]; }
             }
         }
 #if !MLA_FP8_DB
