@@ -876,6 +876,7 @@ pub fn load(
         Some(_) => None,
         None => open_melded(draft_dir)?,
     };
+    let raw_draft_dir = draft_dir;
     let baked = resolve_baked_dir(target_dir, draft_dir);
     let draft_dir = baked.as_ref();
     let mut target_offer = offer_for(target_dir, manifest, overrides)?;
@@ -896,7 +897,8 @@ pub fn load(
     let mut target_overrides = overrides.clone();
     let target_vocab = match &config.target_vocab {
         Some(tv) => {
-            let path = crate::dflash_ple::resolve_target_vocab(target_dir, draft_dir, tv)?;
+            let path =
+                crate::dflash_ple::resolve_target_vocab(target_dir, draft_dir, raw_draft_dir, tv)?;
             target_overrides.set_target_vocab(path.clone());
             target_offer = offer_for(target_dir, manifest, &target_overrides)?;
             Some(path)

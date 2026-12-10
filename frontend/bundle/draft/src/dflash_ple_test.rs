@@ -23,15 +23,18 @@ fn target_vocab_resolution() {
         sha256: sha256.into(),
         base_sha256: base_sha256.into(),
     };
-    assert_eq!(resolve(&tgt, &drf, &mk(f, ho, hb)).unwrap(), over);
+    assert_eq!(resolve(&tgt, &drf, &drf, &mk(f, ho, hb)).unwrap(), over);
     assert_eq!(std::fs::read(&base).unwrap(), b"stock-vocab");
+    let sub = drf.join("drafter");
+    put(sub.join(f), b"drafter-own-vocab");
+    assert_eq!(resolve(&tgt, &sub, &drf, &mk(f, ho, hb)).unwrap(), over);
     let z = "0".repeat(64);
     for (tv, w) in [
         (mk(f, ho, &z), "base"),
         (mk(f, &z, hb), "override"),
         (mk("x", ho, hb), "not found"),
     ] {
-        let msg = resolve(&tgt, &drf, &tv).unwrap_err().to_string();
+        let msg = resolve(&tgt, &drf, &drf, &tv).unwrap_err().to_string();
         assert!(msg.contains(w), "{msg}");
     }
 }
