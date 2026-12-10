@@ -67,6 +67,7 @@ tessera_registry::knob_table! {
     single_ob_max_k = 0, knob 0..=4096;
     single_ob_max_mb = 0, knob 0..=64;
     single_ob_pick_mb = 8, knob 1..=64;
+    single_ob_l2_mb = 0, knob 0..=128;
     single_ob_swizzle = 4, knob 1..=16;
     bm16_max_rpe = 0, knob 0..=32;
     bm32_max_rpe = 0, knob 0..=64;
@@ -79,6 +80,7 @@ tessera_registry::knob_table! {
     fused_cast = 1, chip "sm_121";
     single_ob_max_k = 512, chip "sm_121";
     single_ob_max_mb = 10, chip "sm_121";
+    single_ob_l2_mb = 24, chip "sm_121";
     bm16_max_rpe = 3, chip "sm_121";
     bm32_max_rpe = 6, chip "sm_121";
     fuse_max_rpe = 32, chip "sm_121";
@@ -838,8 +840,14 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if !sw_set && down_swizzle == 1 {
         if !dual_ob && single_ob && single_ob_k {
             let want = tune.single_ob_swizzle();
-            let cap = ((tune.single_ob_pick_mb() << 20) / ob_bytes.max(1)).max(1);
-            down_swizzle = want.min(cap) as u32;
+            let pick_cap = ((tune.single_ob_pick_mb() << 20) / ob_bytes.max(1)).max(1);
+            let l2_bytes = tune.single_ob_l2_mb() << 20;
+            let l2_cap = if l2_bytes > 0 && down_pre < l2_bytes {
+                ((l2_bytes - down_pre) / ob_bytes.max(1)).max(2)
+            } else {
+                want
+            };
+            down_swizzle = want.min(pick_cap).min(l2_cap) as u32;
         } else if down_pre > (sw_mb << 20) {
             down_swizzle = if !mx8 { 7 } else { 4 };
         }
