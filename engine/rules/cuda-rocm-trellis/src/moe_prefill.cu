@@ -75,6 +75,9 @@ constexpr bool pf_wt_db = (PF_MX8 != 0) || (PF_NT <= 4u) || ((2u * PF_STRIDE + 2
 #ifndef PF_DOWN_BLK
 #define PF_DOWN_BLK 2
 #endif
+#ifndef PF_PIPE_W
+#define PF_PIPE_W 0
+#endif
 namespace {
 constexpr u32 PF_X_BF16 = 1u << 0u, PF_HAS_SIGNS_IN = 1u << 1u, PF_SIGNS_IN_BF16 = 1u << 2u, PF_X_ROUND_BF16 = 1u << 3u;
 constexpr u32 PF_UP_SOFTCAP = 1u << 0u, PF_UP_Y_BF16 = 1u << 1u, PF_GATE_SOFTCAP = 1u << 2u, PF_INNER_BF16 = 1u << 3u, PF_UP_CLAMP = 1u << 4u, PF_GATE_CLAMP = 1u << 5u;
@@ -125,9 +128,9 @@ static __device__ __forceinline__ void pf_run_mma(
         #define PF_MM(N) \
             do { \
                 if constexpr ((K2 % 2u) == 0u) { \
-                    trellis::blk_mma_mx8<K2 / 2u, BOOK, N, false>(wtiles, btab, j, lane, wm, acc); \
+                    trellis::blk_mma_mx8<K2 / 2u, BOOK, N, false, false, (PF_PIPE_W != 0)>(wtiles, btab, j, lane, wm, acc); \
                 } else { \
-                    trellis::blk_mma_mx8_k2<K2, BOOK, N, false>(wtiles, btab, j, lane, wm, acc); \
+                    trellis::blk_mma_mx8_k2<K2, BOOK, N, false, (PF_PIPE_W != 0)>(wtiles, btab, j, lane, wm, acc); \
                 } \
             } while (0)
         if constexpr (PF_NT == 2u) { if (active_ti <= 1u) PF_MM(1u); else PF_MM(2u); }

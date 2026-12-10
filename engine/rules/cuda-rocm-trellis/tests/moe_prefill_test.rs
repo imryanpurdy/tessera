@@ -805,7 +805,12 @@ fn pf_fuse_and_swizzle() {
     for (rows, n) in [(2048u64, 4), (4096, 4), (8192, 2)] {
         let p = pk(&gb10, &tp4, m1, rows, &[]);
         assert!(sw_is(&p, "pf_dn1_k4_mul1", n) && dn(&p).0 == 1);
+        assert!(has_def(&p, "pf_dn1_k4_mul1", "#define PF_PIPE_W 1"));
         assert!(!entries(&p, |_| true).contains(&"ptr_cast_bf16"));
+    }
+    for ks in [["down_pipe_w=0"], ["bm=32"]] {
+        let p = pk(&gb10, &tp4, m1, 2048, &ks);
+        assert!(!has_def(&p, "pf_dn1_k4_mul1", "#define PF_PIPE_W 1"));
     }
     let sw2 = pk(&gb10, &tp4, m1, 2048, &["single_ob_swizzle=2"]);
     assert!(sw_is(&sw2, "pf_dn1_k4_mul1", 2));

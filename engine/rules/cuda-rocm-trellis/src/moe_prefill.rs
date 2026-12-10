@@ -76,6 +76,7 @@ tessera_registry::knob_table! {
     batch_bm16_max_rpe = 8, knob 0..=32;
     batch_bm32_max_rpe = 16, knob 0..=64;
     fuse_wide_max_rpe = 0, knob 0..=32;
+    down_pipe_w = 0, knob 0..=1;
     min_rows_per_expert = 8, chip "sm_120";
     bm16_max_rpe = 3, chip "sm_120";
     bm32_max_rpe = 6, chip "sm_120";
@@ -90,6 +91,7 @@ tessera_registry::knob_table! {
     bm32_max_rpe = 6, chip "sm_121";
     fuse_max_rpe = 32, chip "sm_121";
     fuse_wide_max_rpe = 6, chip "sm_121";
+    down_pipe_w = 1, chip "sm_121";
 }
 
 fn pf_mx8_codes(codes: &[(u32, u32)], f16: bool) -> bool {
@@ -105,16 +107,17 @@ struct PfBase {
     first: usize,
     bm: usize,
     mx8: bool,
+    pipe_w: bool,
     flags: u32,
     min_blocks: Option<u32>,
     evict: Option<u8>,
 }
 
 impl PfBase {
-    fn key(self) -> ([usize; 4], bool, u32, Option<u32>, Option<u8>) {
+    fn key(self) -> ([usize; 4], [bool; 2], u32, Option<u32>, Option<u8>) {
         (
             [self.rows, self.count, self.first, self.bm],
-            self.mx8,
+            [self.mx8, self.pipe_w],
             self.flags,
             self.min_blocks,
             self.evict,
@@ -397,6 +400,7 @@ fn pf_source(
     add(extra != 0 && kind == 2, "PF_FUSE_PREP", 1);
     add(extra >= 2 && kind == 2, "PF_FC1_DUAL", 1);
     add(extra != 0 && kind != 2, "PF_DOWN_SWIZZLE", extra as usize);
+    add(b.pipe_w && b.mx8 && kind == 3 && b.bm >= 64, "PF_PIPE_W", 1);
     if kind > 1 && k2_gen {
         let (k2, book) = codes[0];
         add(true, "PF_ONLY_K2_GEN", 1);
@@ -724,12 +728,13 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         && (m.gbook != 3 && m.ubook != 3 || (m.gk2, m.gbook) == (m.uk2, m.ubook));
     let codes = [(m.gk2, m.gbook), (m.uk2, m.ubook), (m.dk2, m.dbook)];
     let mx8 = fp8_cost && pf_mx8_codes(&codes, allow_f16);
-    let rpe_set = tree
-        .knobs
-        .lookup_at("picked_trellis_moe_prefill", "min_rows_per_expert", &tgt)
-        .is_some();
+    let is_set = |k| {
+        tree.knobs
+            .lookup_at("picked_trellis_moe_prefill", k, &tgt)
+            .is_some()
+    };
     let mut rpe = tune.min_rows_per_expert();
-    if !rpe_set && !mx8 && rpe == 8 {
+    if !is_set("min_rows_per_expert") && !mx8 && rpe == 8 {
         rpe = 2;
     }
     let ex = global_experts(tree, m.down_reads[1], m.down.count);
@@ -779,10 +784,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         && x_bytes <= (16 << 20)
         && m.total_rows >= ex.saturating_mul(8)
         && m.total_rows <= hi;
-    let bm16_u =
-        super::tune::any_knob_set(tree, "picked_trellis_moe_prefill", &["bm16_max_rpe"], &tgt);
-    let bm32_u =
-        super::tune::any_knob_set(tree, "picked_trellis_moe_prefill", &["bm32_max_rpe"], &tgt);
+    let (bm16_u, bm32_u) = (is_set("bm16_max_rpe"), is_set("bm32_max_rpe"));
     let bm = pick_pf_bm(
         [m.total_rows, ex, bm_lim],
         [mx8, is_batched(tree), bm16_u, bm32_u, mx8_f2],
@@ -801,6 +803,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         first: m.down.first,
         bm,
         mx8,
+        pipe_w: false,
         flags,
         min_blocks,
         evict,
@@ -824,10 +827,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         down_flags |= PF_HAS_SIGNS_OUT | bit(m.down.o_bf16, PF_SIGNS_OUT_BF16);
         down_step_reads.push(Read::Node(m.down_reads[5]));
     }
-    let sw_set = tree
-        .knobs
-        .lookup_at("picked_trellis_moe_prefill", "down_swizzle", &tgt)
-        .is_some();
+    let sw_set = is_set("down_swizzle");
     let can_fcast = !order && tune.fused_cast() != 0;
     let single_ob_k = m.down.k <= tune.single_ob_max_k();
     let single_ob_l2 = tune.single_ob_max_mb() > 0 && down_pre <= (tune.single_ob_max_mb() << 20);
@@ -854,10 +854,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             down_swizzle = if !mx8 { 7 } else { 4 };
         }
     }
-    let fc_set = tree
-        .knobs
-        .lookup_at("picked_trellis_moe_prefill", "fused_cast", &tgt)
-        .is_some();
+    let fc_set = is_set("fused_cast");
     let fc_active = ob_bytes * (down_swizzle as usize).max(1);
     let fused_cast = can_fcast && (fc_set || (down_swizzle > 0 && fc_active <= (16 << 20)));
     if fused_cast {
@@ -928,7 +925,10 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ),
         Draft::new(
             PfDown {
-                b: base(down_flags, down_min_blocks, evict),
+                b: PfBase {
+                    pipe_w: tune.down_pipe_w() != 0,
+                    ..base(down_flags, down_min_blocks, evict)
+                },
                 down_form: m.down.form,
                 code: (m.dk2, m.dbook),
                 down_swizzle,
