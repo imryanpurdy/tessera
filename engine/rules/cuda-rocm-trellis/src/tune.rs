@@ -154,3 +154,43 @@ impl<'a> DtrTune<'a> {
 pub fn pre_sk_splits(knobs: &Knobs, target: Target<'_>) -> Option<usize> {
     PreSkTune::at(knobs, target).splits()
 }
+
+/// Minimum routed rows before picked prefill activates.
+pub fn prefill_min_rows(tree: &Tree, rows: usize, count: usize) -> usize {
+    let tune = PickedTune::at(&tree.knobs, plan_target(tree, rows));
+    tune.pre_min_rows(|| count.saturating_mul(tune.pre_min_rows_per_expert()))
+}
+
+pub(crate) fn prefill_bm_with(tune: PickedTune<'_>, rows: usize, count: usize, mx8: bool) -> usize {
+    let per = tune.pre_bm_rows_per_expert();
+    match tune.pre_bm() {
+        Some(v) if v >= 128 => 128,
+        Some(_) => 64,
+        None if mx8 && rows >= count.saturating_mul(per) => 128,
+        None => 64,
+    }
+}
+
+pub(crate) fn prefill_bm(tree: &Tree, rows: usize, count: usize, mx8: bool) -> usize {
+    let t = PickedTune::at(&tree.knobs, plan_target(tree, rows));
+    prefill_bm_with(t, rows, count, mx8)
+}
+
+/// Picks grouped decode tile size in `{8, 16, 32}`.
+pub(crate) fn group_bm(tree: &Tree, rows: usize, count: usize) -> usize {
+    let t = PickedTune::at(&tree.knobs, plan_target(tree, rows));
+    if rows >= count.saturating_mul(t.group_bm32_per_expert()) {
+        32
+    } else if rows >= count.saturating_mul(t.group_bm16_per_expert()) {
+        16
+    } else {
+        8
+    }
+}
+
+/// True when any listed knob is user-set at `tgt`.
+pub(crate) fn any_knob_set(tree: &Tree, kernel: &str, names: &[&str], tgt: &Target<'_>) -> bool {
+    names
+        .iter()
+        .any(|k| tree.knobs.lookup_at(kernel, k, tgt).is_some())
+}

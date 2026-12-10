@@ -2,10 +2,12 @@
 
 use super::moe::{BLOCK, THREADS, coded_compute, parse_trellis, prefill_min_rows};
 use super::moe_decode_plain::{DecodeChain, emit_decode_drafts, propose_plain_decode};
+use super::tune::any_knob_set;
 use super::{dtr_needs, elem, is_k2_form, max_tiles, meta_len};
 use crate::{cuda_rule, f32_only};
 use tessera_graph::{Op, Order, Stage};
 use tessera_linear::io::x_accepts;
+use tessera_linear::trellis_form::{batched_sk_cap, global_experts, is_batched};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Coded;
 use tessera_lower::{
@@ -59,12 +61,16 @@ tessera_registry::knob_table! {
     atomic_mix = 0, knob 0..=1;
     compact_one = 1, knob 0..=1;
     evict, knob 0..=1, unset;
+    batch_sk_lo = 768, knob 0..=16384;
+    batch_sk_hi = 1536, knob 0..=32768;
     chunk, knob 1..=4, unset;
     compact_chunk, knob 1..=8, unset;
     k3_min_blocks, knob 1..=16, unset;
     fc1_k3_min_blocks, knob 1..=16, unset;
     pmcgx_min_blocks, knob 1..=16, unset;
     gen_min_blocks, knob 1..=16, unset;
+    batch_sk_lo = 2720, chip "sm_120";
+    batch_sk_hi = 5440, chip "sm_120";
     max_rows = 32, chip "sm_121";
     max_rows_per_expert = 2, chip "sm_121";
     group_min_rows = 2, chip "sm_121";
@@ -904,7 +910,8 @@ pub(crate) fn match_moe_chain(tree: &Tree, at: T) -> Option<MoeChain> {
     if compute != Compute::Bf16 || (down.n, down.rows) != (out_dim, total_rows) {
         return None;
     }
-    let pre_min = prefill_min_rows(tree, rows, down.count);
+    let ex = global_experts(tree, down_reads[1], down.count);
+    let pre_min = prefill_min_rows(tree, rows, ex);
     let (x_in, x_bf16, signs_in) = match match_signs_in(tree, gate_reads[0], gate.k) {
         Some((src, src_bf16, vec, vec_bf16)) => (src, src_bf16, Some((vec, vec_bf16))),
         None => (gate_reads[0], gate.x_bf16, None),
@@ -941,8 +948,9 @@ fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     let tgt = crate::plan_target(tree, m.rows);
     let tune = DecodeMoeTune::at(&tree.knobs, tgt);
+    let ex = global_experts(tree, m.down_reads[1], m.down.count);
     let max_rpe = tune.max_rows_per_expert();
-    let rpe_cap = (m.rows > 8 && max_rpe > 0).then(|| m.down.count.saturating_mul(max_rpe));
+    let rpe_cap = (m.rows > 8 && max_rpe > 0).then(|| ex.saturating_mul(max_rpe));
     if m.rows > tune.max_rows()
         || m.total_rows >= m.pre_min
         || rpe_cap.is_some_and(|cap| m.total_rows >= cap)
@@ -951,7 +959,19 @@ fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let (grouped, max_slots) = decode_slots(&tune, m.rows, m.total_rows, m.down.count);
     let knob_sk = eff_split_k(tree, tgt, &tune, (m.gate.n / BLOCK) * 2 * max_slots);
-    let split_k = pick_split_k(m.gate.k, m.gate.n, max_slots, knob_sk);
+    let u = any_knob_set(
+        tree,
+        "picked_trellis_decode",
+        &["fc1_split_k", "fc1_split_k_wide"],
+        &tgt,
+    );
+    let sk = batched_sk_cap(
+        [m.gate.n, m.total_rows, ex, max_slots, 2],
+        [is_batched(tree), u],
+        knob_sk,
+        [tune.batch_sk_lo(), tune.batch_sk_hi()],
+    );
+    let split_k = sk.map_or(1, |(slots, k)| pick_split_k(m.gate.k, m.gate.n, slots, k));
     let sk_ways: Vec<usize> = if knob_sk > 0 || split_k == 1 {
         vec![split_k]
     } else {

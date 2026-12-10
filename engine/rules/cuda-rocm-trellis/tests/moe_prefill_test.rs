@@ -893,3 +893,33 @@ fn pf_cuda_fcast_sync() {
         }
     }
 }
+
+#[test]
+#[rustfmt::skip]
+fn pf_batched_bm() {
+    use tessera_graph::DimName::{Rows, Segments, Seqs};
+    let g = moe_graph(spec_dims(256, 8, 512, 1536, 512), None);
+    let (gb10, rtx) = (gb10_plat(), sm120("NVIDIA RTX 5090", 170, 1792e9));
+    for (tag, plat) in [("sm_121", &gb10), ("sm_120", &rtx)] {
+        let dev = moe_dev(plat, Compute::Bf16, "trellis_k3_pmcgx", true);
+        for (s, m, want) in [(64, 128, 16), (64, 256, 16), (64, 384, 32), (1, 4096, 64)] {
+            let p = tessera_lower::lower(&g, 0, &[(Rows, m), (Seqs, 64), (Segments, s)], &dev).unwrap();
+            let grp = p.steps.iter().find(|k| k.kernel.name() == "picked_trellis_group").unwrap();
+            assert_eq!(grp.kernel.sizes()[2], want, "{tag} B={s} M={m}");
+            if want < 64 && (m >= 256 || tag == "sm_121") {
+                let d = format!("#define PF_BM {want}");
+                assert!(has_def(&p, "pf_fc1_k3", &d) || has_def(&p, "pf_fc1f1_k3", &d));
+            }
+        }
+    }
+    let sk = |d: &Device, s, m| {
+        let p = tessera_lower::lower(&g, 0, &[(Rows, m), (Seqs, 64), (Segments, s)], d).unwrap();
+        p.steps.iter().find(|k| k.kernel.name() == "picked_trellis_dec_fc1").unwrap().kernel.sizes()[3]
+    };
+    let dev = moe_dev(&gb10, Compute::Bf16, "trellis_k3_pmcgx", true);
+    let mut off = moe_dev(&gb10, Compute::Bf16, "trellis_k3_pmcgx", true);
+    for k in ["batch_sk_lo=0", "batch_sk_hi=0"] {
+        off.knobs.parse(&format!("picked_trellis_decode:{k}")).unwrap();
+    }
+    assert!(sk(&dev, 1, 1) > 1 && sk(&dev, 16, 16) == 1 && sk(&off, 16, 16) == sk(&dev, 1, 16));
+}

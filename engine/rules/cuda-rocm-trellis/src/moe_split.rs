@@ -5,6 +5,7 @@ use super::{arg_bits, elem, is_k2_form, trellis_source_with};
 use crate::{Backend, f32_only, io_defs, needs};
 use tessera_graph::Order;
 use tessera_linear::io::x_accepts;
+use tessera_linear::trellis_form::{allow_split_k, global_experts, is_batched};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::sites::Coded;
@@ -412,6 +413,10 @@ pub(crate) fn propose_split(
         return None;
     }
     let tune = PickedTune::at(&tree.knobs, crate::plan_target(tree, site.rows));
+    let ex = global_experts(tree, reads[1], site.count);
+    if !allow_split_k(site.rows, ex, is_batched(tree), tune.split_k().is_some()) {
+        return None;
+    }
     let max_blks = tune.split_k_max_blocks();
     let base_blks = (site.n / BLOCK) * site.rows;
     if max_blks > 0 && base_blks > max_blks {

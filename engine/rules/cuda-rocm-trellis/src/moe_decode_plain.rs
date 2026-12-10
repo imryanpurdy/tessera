@@ -9,6 +9,7 @@ use super::moe_decode::{
     DEC_UP_SOFTCAP, DEC_UP_Y_BF16, DEC_W_BF16, DEC_X_BF16, DEC_X_ROUND_BF16, DecDown, DecFc1,
     DecKnobs, DecodeMoeTune, MoeChain, btab_chunk_words, decode_slots, match_signs_in,
 };
+use tessera_linear::trellis_form::global_experts;
 use tessera_lower::sites::Coded;
 use tessera_lower::{Compute, Draft, Read, T, Tree};
 
@@ -242,11 +243,12 @@ pub(crate) fn propose_plain_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let total_rows = down.rows;
     let k_top = up.repeat;
     let rows = total_rows / k_top;
-    let pre_min = prefill_min_rows(tree, rows, down.count);
+    let ex = global_experts(tree, down_reads[1], down.count);
+    let pre_min = prefill_min_rows(tree, rows, ex);
     let tgt = crate::plan_target(tree, rows);
     let tune = DecodeMoeTune::at(&tree.knobs, tgt);
     let max_rpe = tune.max_rows_per_expert();
-    let rpe_cap = (rows > 8 && max_rpe > 0).then(|| down.count.saturating_mul(max_rpe));
+    let rpe_cap = (rows > 8 && max_rpe > 0).then(|| ex.saturating_mul(max_rpe));
     if rows == 0
         || rows > tune.max_rows()
         || down.rows >= pre_min

@@ -8,6 +8,7 @@ use super::{
 use crate::{cuda_rule, f32_only};
 use tessera_graph::Order;
 use tessera_linear::io::x_accepts;
+use tessera_linear::trellis_form::{global_experts, is_batched, pick_pf_bm};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree};
 
@@ -72,8 +73,12 @@ tessera_registry::knob_table! {
     bm16_max_rpe = 0, knob 0..=32;
     bm32_max_rpe = 0, knob 0..=64;
     fuse_max_rpe = 24, knob 0..=64;
+    batch_bm16_max_rpe = 8, knob 0..=32;
+    batch_bm32_max_rpe = 16, knob 0..=64;
     fuse_wide_max_rpe = 0, knob 0..=32;
     min_rows_per_expert = 8, chip "sm_120";
+    bm16_max_rpe = 3, chip "sm_120";
+    bm32_max_rpe = 6, chip "sm_120";
     min_rows_per_expert = 2, chip "sm_121";
     down_swizzle = 1, chip "sm_121";
     swizzle_wide_mb = 12, chip "sm_121";
@@ -155,14 +160,6 @@ fn routed_shape(b: PfBase, ep_total: usize) -> (usize, usize, usize) {
         exp_tiles(local, b.count, 8) * 8,
         exp_tiles(local, b.count, b.bm),
     )
-}
-
-fn global_experts(tree: &Tree, w: T, local: usize) -> usize {
-    match tree.share(w) {
-        Some(s) if s.axis == 0 => s.whole.max(local),
-        Some(s) => s.outer_axis.map_or(local, |a| a[2].max(local)),
-        None => local,
-    }
 }
 
 fn pf_needs(mx8: bool, bytes: usize) -> Needs {
@@ -735,9 +732,10 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if !rpe_set && !mx8 && rpe == 8 {
         rpe = 2;
     }
+    let ex = global_experts(tree, m.down_reads[1], m.down.count);
     let mut pre_min = m.pre_min;
-    if rpe > 0 && pre_min == m.down.count * 24 {
-        pre_min = m.down.count * rpe;
+    if rpe > 0 && pre_min == ex * 24 {
+        pre_min = ex * rpe;
     }
     if m.total_rows < pre_min || m.gate.rows <= m.gate.repeat {
         return None;
@@ -768,7 +766,6 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
     // Ordered mode sums picks in route order when L2 fits.
     let (out_len, out_bf16) = (m.rows * m.out_dim, tree.node(at).form.name() == "bf16");
-    let ex = global_experts(tree, m.down_reads[1], m.down.count);
     let has_fast =
         !mx8_codes(&[(m.gk2, m.gbook)]) || PF_FAST.iter().any(|f| f.0 == (m.gbook, m.gk2));
     let can_fuse = has_fast && m.gk2 != 0 && m.gk2 <= 8 && m.gk2 == m.uk2 && m.gbook == m.ubook;
@@ -782,16 +779,21 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         && x_bytes <= (16 << 20)
         && m.total_rows >= ex.saturating_mul(8)
         && m.total_rows <= hi;
-    let bm16_ok = mx8 && m.total_rows <= ex.saturating_mul(tune.bm16_max_rpe());
-    let bm32_ok = mx8 && m.total_rows <= ex.saturating_mul(tune.bm32_max_rpe());
-    let bm = match tune.bm() {
-        Some(v) if v <= 16 => 16,
-        Some(v) if v <= 32 => 32,
-        Some(_) => 64,
-        None if bm16_ok => 16,
-        None if (!mx8 && m.total_rows <= ex.saturating_mul(bm_lim)) || bm32_ok || mx8_f2 => 32,
-        None => PF_BM_DEFAULT,
-    };
+    let bm16_u =
+        super::tune::any_knob_set(tree, "picked_trellis_moe_prefill", &["bm16_max_rpe"], &tgt);
+    let bm32_u =
+        super::tune::any_knob_set(tree, "picked_trellis_moe_prefill", &["bm32_max_rpe"], &tgt);
+    let bm = pick_pf_bm(
+        [m.total_rows, ex, bm_lim],
+        [mx8, is_batched(tree), bm16_u, bm32_u, mx8_f2],
+        tune.bm(),
+        [
+            tune.bm16_max_rpe(),
+            tune.bm32_max_rpe(),
+            tune.batch_bm16_max_rpe(),
+            tune.batch_bm32_max_rpe(),
+        ],
+    );
     let evict = tune.evict().map(|v| v as u8);
     let base = |flags, min_blocks, evict| PfBase {
         rows: m.total_rows,

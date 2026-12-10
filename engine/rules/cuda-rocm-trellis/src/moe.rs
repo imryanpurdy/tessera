@@ -5,6 +5,8 @@ use super::moe_decode::{CodedChain, MixSite, match_mix, walk_chain};
 use super::moe_split::{
     DecodeKnobs, apply_decode_trip, book_k_entry, propose_split, single_book_only,
 };
+pub use super::tune::prefill_min_rows;
+pub(crate) use super::tune::{group_bm, prefill_bm, prefill_bm_with};
 use super::{
     arg_bits, cast_kernel, elem, find_matmul, is_k2_form, k2_l2_ok, max_tiles, meta_len, mx8_codes,
     pre_len, pre_name, pre_needs, pre_smem, prefill_defs, prefill_source_with, prep_entry, sm120,
@@ -13,6 +15,7 @@ use super::{
 use crate::{Backend, cuda_rule, f32_only, io_defs, needs};
 use tessera_graph::Order;
 use tessera_linear::io::x_accepts;
+use tessera_linear::trellis_form::global_experts;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::{Coded, group_launch};
 use tessera_lower::{
@@ -699,37 +702,6 @@ pub fn coded_compute(tree: &Tree, at: T, skip: Option<T>) -> Option<Compute> {
     find_matmul(tree, at, skip, 12).map(|mm| tree.compute_at(mm))
 }
 
-pub fn prefill_min_rows(tree: &Tree, rows: usize, count: usize) -> usize {
-    let tune = PickedTune::at(&tree.knobs, crate::plan_target(tree, rows));
-    tune.pre_min_rows(|| count.saturating_mul(tune.pre_min_rows_per_expert()))
-}
-
-pub(crate) fn prefill_bm_with(tune: PickedTune<'_>, rows: usize, count: usize, mx8: bool) -> usize {
-    let per = tune.pre_bm_rows_per_expert();
-    match tune.pre_bm() {
-        Some(v) if v >= 128 => 128,
-        Some(_) => 64,
-        None if mx8 && rows >= count.saturating_mul(per) => 128,
-        None => 64,
-    }
-}
-
-pub(crate) fn prefill_bm(tree: &Tree, rows: usize, count: usize, mx8: bool) -> usize {
-    let tune = PickedTune::at(&tree.knobs, crate::plan_target(tree, rows));
-    prefill_bm_with(tune, rows, count, mx8)
-}
-
-pub(crate) fn group_bm(tree: &Tree, rows: usize, count: usize) -> usize {
-    let tune = PickedTune::at(&tree.knobs, crate::plan_target(tree, rows));
-    if rows >= count.saturating_mul(tune.group_bm32_per_expert()) {
-        32
-    } else if rows >= count.saturating_mul(tune.group_bm16_per_expert()) {
-        16
-    } else {
-        8
-    }
-}
-
 /// Prep: two scaled slots, or one rotated slot.
 fn prep_draft(prep: PickedPrep, x: T, su: [T; 2], bm: usize, mx8_tile: bool) -> Draft {
     let len = pre_len(prep.rows, prep.count, prep.k, bm, mx8_tile);
@@ -758,8 +730,11 @@ fn try_fuse_moe_prefill(tree: &Tree, down_at: T, mix: Option<&MixSite>) -> Optio
         compute,
     } = walk_chain(tree, down_at)?;
     let fallback_rows = mix.map_or(down.rows, |mx| mx.rows);
-    let tune = PickedTune::at(&tree.knobs, crate::plan_target(tree, fallback_rows));
-    let pre_min = tune.pre_min_rows(|| down.count.saturating_mul(tune.pre_min_rows_per_expert()));
+    let (ex, tune) = (
+        global_experts(tree, down_reads[1], down.count),
+        PickedTune::at(&tree.knobs, crate::plan_target(tree, fallback_rows)),
+    );
+    let pre_min = tune.pre_min_rows(|| ex.saturating_mul(tune.pre_min_rows_per_expert()));
     if down.rows < pre_min || gate.rows <= gate.repeat {
         return None;
     }
@@ -770,7 +745,7 @@ fn try_fuse_moe_prefill(tree: &Tree, down_at: T, mix: Option<&MixSite>) -> Optio
         return None;
     }
     let mx8 = compute == Compute::Bf16 && !k2;
-    let bm = prefill_bm_with(tune, down.rows, down.count, mx8);
+    let bm = prefill_bm_with(tune, down.rows, ex, mx8);
     let prep_blk = tune.prep_min_blocks().map(|v| v as u32);
     let pre_blk = tune.pre_min_blocks().map(|v| v as u32);
 
@@ -900,8 +875,8 @@ fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let (site, reads) = Coded::find_capped(tree, at, BLOCK)?;
     let (bits, book) = parse_trellis(&site)?;
-    let pre_min = prefill_min_rows(tree, site.rows, site.count);
-    if site.rows <= site.repeat || site.rows < pre_min {
+    let ex = global_experts(tree, reads[1], site.count);
+    if site.rows <= site.repeat || site.rows < prefill_min_rows(tree, site.rows, ex) {
         return None;
     }
     let skip = site.has_extra().then(|| reads.get(5).copied()).flatten();
@@ -909,7 +884,7 @@ fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let mx8 = !is_k2_form(bits, book);
-    let bm = prefill_bm(tree, site.rows, site.count, mx8);
+    let bm = prefill_bm(tree, site.rows, ex, mx8);
     let tune = PickedTune::at(&tree.knobs, crate::plan_target(tree, site.rows));
     let prep = PickedPrep {
         rows: site.rows,
@@ -954,16 +929,19 @@ fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (site, reads) = Coded::find_capped(tree, at, BLOCK)?;
     let (bits, book) = parse_trellis(&site)?;
-    if is_k2_form(bits, book) {
-        let skip = site.has_extra().then(|| reads.get(5).copied()).flatten();
-        if coded_compute(tree, at, skip)? == Compute::Exact {
-            return None;
-        }
+    if is_k2_form(bits, book)
+        && coded_compute(
+            tree,
+            at,
+            site.has_extra().then(|| reads.get(5).copied()).flatten(),
+        )? == Compute::Exact
+    {
+        return None;
     }
     let target = crate::plan_target(tree, site.rows);
     let min_rows = PickedTune::at(&tree.knobs, target).group_min_rows();
     let grouped = site.rows > site.repeat && site.rows >= min_rows;
-    let bm = grouped.then(|| group_bm(tree, site.rows, site.count));
+    let bm = grouped.then(|| group_bm(tree, site.rows, global_experts(tree, reads[1], site.count)));
     let dk = DecodeKnobs::read(&tree.knobs, target);
     if let Some(bm) = bm {
         let kernel = PickedTrellis {
