@@ -69,12 +69,10 @@ fn picked_knobs_lower() {
     let g_gen = picked_trellis([128, 8, 2304, 1152], false, true, 0);
     let check = |gr, f, rows, specs| ptr_steps(&plat, gr, f, rows, Compute::Exact, specs);
     let (k3, mx) = ("trellis_k3_pmcgx", "trellis_mix_pmcgx");
-
     // Default, split+clamp, generic split+clamp, and max_blocks cap.
     let ptr0 = check(&g, k3, 1, "");
     assert_eq!((ptr0.len(), entry_of(&ptr0[0])), (1, "ptr_k3_pmcgx_t"));
     assert!(!preamble(&ptr0[0]).contains("PTR_EVICT"));
-
     let sk_spec = "split_k=2,split_k_max_blocks=72,evict=0,min_blocks=8,reduce_min_blocks=4";
     let sk = check(&g, k3, 1, sk_spec);
     assert_eq!(
@@ -86,15 +84,12 @@ fn picked_knobs_lower() {
             && preamble(&sk[0]).contains("#define PTR_K3_MIN_BLOCKS 4")
     );
     assert!(preamble(&sk[1]).contains("#define PTR_RED_MIN_BLOCKS 4"));
-
     let gen_sk = check(&g_gen, k3, 1, "split_k=2,gen_min_blocks=13");
     assert_eq!((gen_sk.len(), entry_of(&gen_sk[0])), (2, "ptr_gen_sk"));
     assert!(preamble(&gen_sk[0]).contains("#define PTR_GEN_MIN_BLOCKS 4"));
-
     let cap = check(&g, k3, 1, "split_k=2,split_k_max_blocks=64,evict=0");
     assert_eq!((cap.len(), entry_of(&cap[0])), (1, "ptr_k3_pmcgx_t"));
     assert!(preamble(&cap[0]).contains("#define PTR_EVICT 0"));
-
     // Grouped path applies 7-arch 0-spill pf_min_blocks caps.
     assert!(
         Knobs::default()
@@ -118,7 +113,6 @@ fn picked_knobs_lower() {
         let def = format!("#define {def}");
         assert!(preamble(pf).contains(&def), "{entry}: missing {def}");
     }
-
     let dev_pre = dev_with(plat.clone(), k3, false, "split_k=2");
     let plan_pre = low(&g, 256, &dev_pre);
     assert!(
@@ -127,7 +121,6 @@ fn picked_knobs_lower() {
             .iter()
             .all(|s| s.rule != "reference" && !s.kernel.name().contains("fallback"))
     );
-
     // Half-width K2 and pmul1x-f16 forms skip split-K and keep ptr_k2_gen.
     for form in ["trellis_k2p5_pmcgx", "trellis_k3_pmul1x_f16"] {
         let ptr = ptr_steps(&plat, &g, form, 1, Compute::Bf16, "split_k=2");
@@ -230,21 +223,18 @@ fn picked_auto_split_lower() {
     let g_up = picked_trellis([256, 8, 8192, 1024], true, true, 0);
     let g_down = picked_trellis([256, 8, 1024, 8192], true, true, 0);
     let run = |p, g, rows, s| ptr_steps(p, g, "trellis_k2_mul1", rows, Compute::Bf16, s);
-
     let up_auto = run(&sm120, &g_up, 1, "");
     assert_eq!(
         (up_auto.len(), entry_of(&up_auto[0]), entry_of(&up_auto[1])),
         (2, "ptr_k2_mul1_sk", "ptr_split_reduce")
     );
     assert_eq!(up_auto[0].kernel.sizes(), vec![8, 1024, 8192, 8]);
-
     let up_c2 = run(&sm120, &g_up, 2, "");
     assert_eq!(
         (up_c2.len(), entry_of(&up_c2[0]), entry_of(&up_c2[1])),
         (2, "ptr_k2_mul1_sk", "ptr_split_reduce")
     );
     assert!(up_c2[0].kernel.sizes()[3] >= 2);
-
     let gb10 = cuda_platform();
     for (p, g, rows, s) in [
         (&gb10, &g_up, 2, ""),
@@ -443,14 +433,16 @@ fn picked_mix_no_rows() {
 
 #[test]
 fn picked_k2_pf_spec() {
-    let plat = cuda_platform();
     let g = picked_trellis([128, 8, 2304, 1152], true, true, 0);
-    for (rows, entry, blk, smem) in [
-        (8u64, "ptr_pf1_k2_gen", "DTR_T1_BLK 4", 14_464usize),
-        (64, "ptr_pf2_k2_gen", "DTR_T2_BLK 3", 14_464),
-        (192, "ptr_pf4_k2_gen", "DTR_T4_BLK 2", 16_512),
+    let (k15, mx) = ("trellis_k1p5_pmcgx", "trellis_mix_pmul1x_f16");
+    let k2 = ["BOOK 2", "BITS 3", "TURNED 1", "SPLIT 0"].map(|d| format!("MMA_K2_{d}"));
+    for (form, rows, entry, blk, smem) in [
+        (k15, 8u64, "ptr_pf1_k2_gen", "DTR_T1_BLK 4", 14_464usize),
+        (k15, 64, "ptr_pf2_k2_gen", "DTR_T2_BLK 3", 14_464),
+        (k15, 192, "ptr_pf4_k2_gen", "DTR_T4_BLK 2", 16_512),
+        (mx, 8, "ptr_pf1_k2_gen", "DTR_GEN_BLK 2", 16_512),
     ] {
-        let dev = dev_with(plat.clone(), "trellis_k1p5_pmcgx", false, "pf_min_blocks=4")
+        let dev = dev_with(cuda_platform(), form, false, "pf_min_blocks=4")
             .with_compute(Compute::Bf16)
             .without("picked_trellis_prefill");
         let plan = low(&g, rows, &dev);
@@ -459,31 +451,14 @@ fn picked_k2_pf_spec() {
             .iter()
             .find(|s| s.rule == "picked_trellis" && s.kernel.name() != "picked_trellis_group")
             .unwrap();
-        assert_eq!(entry_of(pf), entry);
-        assert_eq!(pf.kernel.needs().group_bytes, smem);
+        assert_eq!((entry_of(pf), pf.kernel.needs().group_bytes), (entry, smem));
         let pre = preamble(pf);
-        for d in [
-            "#define MMA_K2_BOOK 2",
-            "#define MMA_K2_BITS 3",
-            "#define MMA_K2_TURNED 1",
-            "#define MMA_K2_SPLIT 0",
-            &format!("#define {blk}"),
-        ] {
-            assert!(pre.contains(d), "{entry}: missing {d}");
+        let has = |d: &str| pre.contains(&format!("#define {d}"));
+        assert!(has(blk), "{form} {entry}: missing {blk}");
+        if form == mx {
+            assert!(!pre.contains("MMA_K2_BOOK"));
+        } else {
+            assert!(k2.iter().all(|d| has(d)), "{entry}: missing K2 defines");
         }
     }
-    let dev = dev_with(plat, "trellis_mix_pmul1x_f16", false, "pf_min_blocks=4")
-        .with_compute(Compute::Bf16)
-        .without("picked_trellis_prefill");
-    let plan = low(&g, 8, &dev);
-    let pf = plan
-        .steps
-        .iter()
-        .find(|s| s.rule == "picked_trellis" && s.kernel.name() != "picked_trellis_group")
-        .unwrap();
-    assert_eq!(entry_of(pf), "ptr_pf1_k2_gen");
-    assert_eq!(pf.kernel.needs().group_bytes, 16_512);
-    let pre = preamble(pf);
-    assert!(!pre.contains("MMA_K2_BOOK"));
-    assert!(pre.contains("#define DTR_GEN_BLK 2"));
 }

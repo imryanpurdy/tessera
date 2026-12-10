@@ -8,21 +8,13 @@ use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Device, Pins, Site, Weight, lower};
 use tessera_mem::trellis;
+use tessera_rule_cases::testing::trellis::push_weight;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::with_bf16_x;
 use tessera_testkit::graphs::{linear, push_node};
 use tessera_testkit::x_pair;
 use tessera_testkit::{Noise, cosine_f32};
-
-fn push_weight(g: &mut Graph, name: &str, ty: TensorType) -> NodeId {
-    let idx = g.weights.len() as u32;
-    g.weights.push(tessera_graph::Weight {
-        path: vec![PathSeg::Field(name.into())],
-        ty: ty.clone(),
-    });
-    push_node(g, Op::Weight(idx), Vec::new(), ty)
-}
 
 fn push_mm(g: &mut Graph, x: NodeId, w: NodeId, out_ty: TensorType) -> NodeId {
     push_node(g, Op::Matmul, vec![x, w], out_ty)
@@ -63,15 +55,18 @@ fn fuse_test_graph(kind: u8, k: u64, h: u64) -> Graph {
         x_ty.clone(),
     );
     let nw = push_weight(&mut g, "nw", vec_k.clone());
-    match kind {
+    let rms =
+        |g: &mut Graph, src| push_row(g, Stage::RmsNorm { eps: 1e-6 }, vec![src, nw], x_ty.clone());
+    // LayerNorm as rms(x - mean(x), nw) + nb.
+    let ln = |g: &mut Graph, nb| {
+        let c = push_row(g, Stage::Center, vec![x], x_ty.clone());
+        let n = rms(g, c);
+        push_row(g, Stage::Add, vec![n, nb], x_ty.clone())
+    };
+    let out = match kind {
         // SwiGLU: x + down(silu(gate(rms(x, nw))) * up(rms(x, nw)))
         0 => {
-            let norm = push_row(
-                &mut g,
-                Stage::RmsNorm { eps: 1e-6 },
-                vec![x, nw],
-                x_ty.clone(),
-            );
+            let norm = rms(&mut g, x);
             let w_up = push_weight(&mut g, "up", w_kh.clone());
             let w_gt = push_weight(&mut g, "gate", w_kh);
             let w_dn = push_weight(&mut g, "down", w_hk);
@@ -80,20 +75,12 @@ fn fuse_test_graph(kind: u8, k: u64, h: u64) -> Graph {
             let act = push_row(&mut g, Stage::Act(Act::Silu), vec![gt], h_ty.clone());
             let inner = push_row(&mut g, Stage::Mul, vec![act, up], h_ty);
             let dn = push_mm(&mut g, inner, w_dn, x_ty.clone());
-            let out = push_row(&mut g, Stage::Add, vec![x, dn], x_ty);
-            g.entries[0].outputs[0].node = out;
+            push_row(&mut g, Stage::Add, vec![x, dn], x_ty.clone())
         }
         // ViT MLP: x + fc2(gelu_tanh(fc1(ln(x, nw, nb)) + b1)) + b2
         1 => {
             let nb = push_weight(&mut g, "nb", vec_k.clone());
-            let c = push_row(&mut g, Stage::Center, vec![x], x_ty.clone());
-            let n = push_row(
-                &mut g,
-                Stage::RmsNorm { eps: 1e-6 },
-                vec![c, nw],
-                x_ty.clone(),
-            );
-            let ln = push_row(&mut g, Stage::Add, vec![n, nb], x_ty.clone());
+            let ln = ln(&mut g, nb);
             let w1 = push_weight(&mut g, "fc1", w_kh);
             let b1 = push_weight(&mut g, "b1", vec_h);
             let w2 = push_weight(&mut g, "fc2", w_hk);
@@ -103,12 +90,11 @@ fn fuse_test_graph(kind: u8, k: u64, h: u64) -> Graph {
             let act = push_row(&mut g, Stage::Act(Act::GeluTanh), vec![y1b], h_ty);
             let y2 = push_mm(&mut g, act, w2, x_ty.clone());
             let y2b = push_row(&mut g, Stage::Add, vec![y2, b2], x_ty.clone());
-            let out = push_row(&mut g, Stage::Add, vec![x, y2b], x_ty);
-            g.entries[0].outputs[0].node = out;
+            push_row(&mut g, Stage::Add, vec![x, y2b], x_ty.clone())
         }
         // QKV: rms(x, nw) -> q, k, v summed for parity check.
         2 => {
-            let norm = push_row(&mut g, Stage::RmsNorm { eps: 1e-6 }, vec![x, nw], x_ty);
+            let norm = rms(&mut g, x);
             let wq = push_weight(&mut g, "q", w_kh.clone());
             let wk = push_weight(&mut g, "k", w_kh.clone());
             let wv = push_weight(&mut g, "v", w_kh);
@@ -116,17 +102,11 @@ fn fuse_test_graph(kind: u8, k: u64, h: u64) -> Graph {
             let k_out = push_mm(&mut g, norm, wk, h_ty.clone());
             let v = push_mm(&mut g, norm, wv, h_ty.clone());
             let qk = push_row(&mut g, Stage::Add, vec![q, k_out], h_ty.clone());
-            let out = push_row(&mut g, Stage::Add, vec![qk, v], h_ty);
-            g.entries[0].outputs[0].node = out;
+            push_row(&mut g, Stage::Add, vec![qk, v], h_ty)
         }
         // Trellis pair with sibling BF16 router reader.
         4 => {
-            let norm = push_row(
-                &mut g,
-                Stage::RmsNorm { eps: 1e-6 },
-                vec![x, nw],
-                x_ty.clone(),
-            );
+            let norm = rms(&mut g, x);
             let w_rt = push_weight(&mut g, "rt", w_kh.clone());
             let w_up = push_weight(&mut g, "up", w_kh.clone());
             let w_gt = push_weight(&mut g, "gate", w_kh);
@@ -134,27 +114,19 @@ fn fuse_test_graph(kind: u8, k: u64, h: u64) -> Graph {
             let up = push_mm(&mut g, norm, w_up, h_ty.clone());
             let gt = push_mm(&mut g, norm, w_gt, h_ty.clone());
             let ug = push_row(&mut g, Stage::Add, vec![up, gt], h_ty.clone());
-            let out = push_row(&mut g, Stage::Add, vec![ug, rt], h_ty);
-            g.entries[0].outputs[0].node = out;
+            push_row(&mut g, Stage::Add, vec![ug, rt], h_ty)
         }
         // ViT QKV: ln(x, nw, nb) -> qkv + b1
         _ => {
             let nb = push_weight(&mut g, "nb", vec_k);
-            let c = push_row(&mut g, Stage::Center, vec![x], x_ty.clone());
-            let n = push_row(
-                &mut g,
-                Stage::RmsNorm { eps: 1e-6 },
-                vec![c, nw],
-                x_ty.clone(),
-            );
-            let ln = push_row(&mut g, Stage::Add, vec![n, nb], x_ty);
+            let ln = ln(&mut g, nb);
             let w1 = push_weight(&mut g, "qkv", w_kh);
             let b1 = push_weight(&mut g, "b1", vec_h);
             let y = push_mm(&mut g, ln, w1, h_ty.clone());
-            let out = push_row(&mut g, Stage::Add, vec![y, b1], h_ty);
-            g.entries[0].outputs[0].node = out;
+            push_row(&mut g, Stage::Add, vec![y, b1], h_ty)
         }
-    }
+    };
+    g.entries[0].outputs[0].node = out;
     g
 }
 
@@ -178,7 +150,6 @@ fn check_prep_fuse(backend: Backend, cases: &[FuseCase], min_cos: f32) {
     let platform = open(probe, &settings).unwrap().platform();
     let tr_form = named("trellis_k4_rot").unwrap();
     let mut rng = Noise(0xF05E_2B8B);
-
     for &(kind, k, h, m, expect_prep, absorbs_norm, x_bf16, y_bf16) in cases {
         let base_g = fuse_test_graph(kind, k as u64, h as u64);
         let g = if x_bf16 {

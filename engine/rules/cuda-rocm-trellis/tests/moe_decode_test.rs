@@ -80,13 +80,17 @@ impl MoeWeights {
     }
 }
 
+fn dec_graph() -> Graph {
+    moe_graph(
+        moe_spec([512, 10, 2560, 512], [true, true], None, false),
+        None,
+    )
+}
+
 #[test]
 fn decode_moe_selection() {
     let cuda = sm120_platform();
-    let g = moe_graph(
-        moe_spec([512, 10, 2560, 512], [true, true], None, false),
-        None,
-    );
+    let g = dec_graph();
     let mk_dev = |c, f, bf| moe_dev(&cuda, c, f, bf);
     let dev = mk_dev(Compute::Bf16, "trellis_k3_pmcgx", false);
     let k3_u = ["dec_fc1_k3_pmcgx_v3", "dec_down_s_k3_pmcgx_v3"];
@@ -258,14 +262,13 @@ fn decode_moe_selection() {
 #[test]
 fn decode_moe_knobs() {
     let cuda = sm120_platform();
-    let g = moe_graph(
-        moe_spec([512, 10, 2560, 512], [true, true], None, false),
-        None,
-    );
+    let g = dec_graph();
     let dev_knobs = |specs: &[(&str, u64)]| {
         let mut dev = moe_dev(&cuda, Compute::Bf16, "trellis_k3_pmcgx", false);
         for &(k, v) in specs {
-            dev.knobs.set(k, v).unwrap();
+            dev.knobs
+                .set(&format!("picked_trellis_decode:{k}"), v)
+                .unwrap();
         }
         dev
     };
@@ -275,35 +278,31 @@ fn decode_moe_knobs() {
     let d_u = &["dec_fc1_k3_pmcgx_v3", "dec_down_d_k3_pmcgx_v3"][..];
     let d_g = &["ptr_group", "dec_fc1_k3_pmcgx_v3", "dec_down_d_k3_pmcgx_v3"][..];
     for (spec, m, want) in [
-        (("picked_trellis_decode:max_rows", 4), 4u64, s_g),
-        (("picked_trellis_decode:max_rows", 4), 5, &[][..]),
-        (("picked_trellis_decode:max_rows", 12), 12, s_g),
-        (("picked_trellis_decode:group_min_rows", 2), 2, s_g),
-        (("picked_trellis_decode:group_min_rows", 9), 8, s_u),
-        (("picked_trellis_decode:dual_ob_min_rows", 1), 1, d_u),
-        (("picked_trellis_decode:dual_ob_min_rows", 2), 2, d_u),
-        (("picked_trellis_decode:dual_ob_min_rows", 2), 4, d_g),
-        (("picked_trellis_decode:compact_one", 0), 4, s_g),
-        (("picked_trellis_decode:compact_one", 1), 4, s_g),
+        (("max_rows", 4), 4u64, s_g),
+        (("max_rows", 4), 5, &[][..]),
+        (("max_rows", 12), 12, s_g),
+        (("group_min_rows", 2), 2, s_g),
+        (("group_min_rows", 9), 8, s_u),
+        (("dual_ob_min_rows", 1), 1, d_u),
+        (("dual_ob_min_rows", 2), 2, d_u),
+        (("dual_ob_min_rows", 2), 4, d_g),
+        (("compact_one", 0), 4, s_g),
+        (("compact_one", 1), 4, s_g),
     ] {
         assert_eq!(plan_entries(&low(&g, m, &dev_knobs(&[spec]))), want);
     }
 
     // Atomic mix adds in the down kernel, no Mean.
-    let atomic = low(
-        &g,
-        1,
-        &dev_knobs(&[("picked_trellis_decode:atomic_mix", 1)]),
-    );
+    let atomic = low(&g, 1, &dev_knobs(&[("atomic_mix", 1)]));
     assert_eq!(plan_entries(&atomic), s_u);
     assert_eq!(atomic.steps.len(), 2);
     assert_eq!(atomic.steps[1].kernel.order(), Order::Any);
 
     let dev = dev_knobs(&[
-        ("picked_trellis_decode:chunk", 2),
-        ("picked_trellis_decode:compact_chunk", 6),
-        ("picked_trellis_decode:fc1_k3_min_blocks", 2),
-        ("picked_trellis_decode:k3_min_blocks", 3),
+        ("chunk", 2),
+        ("compact_chunk", 6),
+        ("fc1_k3_min_blocks", 2),
+        ("k3_min_blocks", 3),
     ]);
     let plan = low(&g, 1, &dev);
     let fc1 = "FC1_K3_BLK 2\n#define DEC_CHUNK 2\n#define DEC_COMPACT_CHUNK 6";
@@ -342,9 +341,9 @@ fn decode_moe_knobs() {
         ("pmul1x", 1, P, K),
     ] {
         let mut dm = dev_knobs(&[
-            ("picked_trellis_decode:k3_min_blocks", 3),
-            ("picked_trellis_decode:pmcgx_min_blocks", 5),
-            ("picked_trellis_decode:dual_ob_min_rows", dual),
+            ("k3_min_blocks", 3),
+            ("pmcgx_min_blocks", 5),
+            ("dual_ob_min_rows", dual),
         ]);
         dm.pins = moe_pins(&format!("trellis_mix_{book}"), false);
         let pm = low(&g, 1, &dm);
@@ -372,18 +371,11 @@ fn decode_moe_knobs() {
     let mut d_ev = dev_knobs(&[]);
     assert!(d_ev.knobs.set("picked_trellis_decode:evict", 2).is_err());
     for ev in [0u64, 1] {
-        let p_ev = low(&g, 1, &dev_knobs(&[("picked_trellis_decode:evict", ev)]));
+        let p_ev = low(&g, 1, &dev_knobs(&[("evict", ev)]));
         let want = format!("#define DEC_EVICT {ev}");
         assert!(s_u.iter().all(|e| prefix(&p_ev, e).contains(&want)));
     }
-    let p_dual = low(
-        &g,
-        1,
-        &dev_knobs(&[
-            ("picked_trellis_decode:evict", 0),
-            ("picked_trellis_decode:dual_ob_min_rows", 1),
-        ]),
-    );
+    let p_dual = low(&g, 1, &dev_knobs(&[("evict", 0), ("dual_ob_min_rows", 1)]));
     assert!(prefix(&p_dual, d_u[1]).contains("#define DEC_EVICT 0"));
     d_ev.knobs
         .parse("picked_trellis_decode:evict=0,rows=4..8")
@@ -747,10 +739,7 @@ fn decode_abi_override_isolation() {
         }
     }
     let ov = Overrides::<()>::new(dir.to_path_buf(), Backend::Cuda);
-    let g = moe_graph(
-        moe_spec([512, 10, 2560, 512], [true, true], None, false),
-        None,
-    );
+    let g = dec_graph();
     let base = Device::default()
         .on(sm120_platform())
         .with_compute(Compute::Bf16);

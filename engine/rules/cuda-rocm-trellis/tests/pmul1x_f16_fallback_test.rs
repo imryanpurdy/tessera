@@ -127,6 +127,30 @@ fn make_dense_weight(
     (load, w_f32, Weight::Packed(load, bytes))
 }
 
+/// RmsNorm feeding two summed Matmuls, for fused dense prep.
+fn rms_pair() -> tessera_graph::Graph {
+    let mut g = linear(&[Dim::bounded(Rows, 64)], 512, 256);
+    let old_mm = g.nodes.pop().unwrap();
+    let [x_id, w_id] = [old_mm.args[0], old_mm.args[1]];
+    let (x_ty, w_ty) = (
+        g.nodes[x_id.0 as usize].ty.clone(),
+        g.nodes[w_id.0 as usize].ty.clone(),
+    );
+    let nw_ty = TensorType::new(vec![x_ty.shape.0[1].clone()], DType::F32);
+    let nw = push_weight(&mut g, "nw", nw_ty);
+    let w2 = push_weight(&mut g, "w2", w_ty);
+    let mut add_n = |op, args, ty| push_node(&mut g, op, args, ty);
+    let normed = add_n(
+        Op::Row(Row(vec![Stage::RmsNorm { eps: 1e-6 }])),
+        vec![x_id, nw],
+        x_ty,
+    );
+    let mm1 = add_n(Op::Matmul, vec![normed, w_id], old_mm.ty.clone());
+    let mm2 = add_n(Op::Matmul, vec![normed, w2], old_mm.ty.clone());
+    g.entries[0].outputs[0].node = add_n(Op::Row(Row(vec![Stage::Add])), vec![mm1, mm2], old_mm.ty);
+    g
+}
+
 #[test]
 fn dense_pmul1x_cuda_select() {
     let g = linear(&[Dim::bounded(Rows, 64)], 1024, 256);
@@ -152,32 +176,6 @@ fn dense_pmul1x_cuda_select() {
     check_cuda_select(&tg, &pm, 4, "trellis_mma", "dtr_k4_pmcgx_t1", false);
     check_cuda_select(&tg, &pm, 16, "trellis_mma", "dtr_k4_pmcgx_t2", false);
     let (cuda, rocm) = (cuda_sm120(), rocm_gfx942());
-    let g128 = linear(&[Dim::bounded(Rows, 128)], 1024, 256);
-    for (fname, on, want_prep, want_smem) in [
-        ("trellis_k2_pmul1x_f16", false, "dtr_prep_f16", 40_960),
-        ("trellis_k2_pmul1x_f16", true, "dtr_prep", 43_008),
-        ("trellis_k1p5_pmul1x_f16", true, "dtr_prep", 40_960),
-        ("trellis_k2p5_pmul1x_f16", true, "dtr_prep_f16", 49_152),
-    ] {
-        let mut dev = pinned(&cuda, Compute::Bf16, fname);
-        if on {
-            dev.knobs.set("trellis_mma:mx8_f16", 1).unwrap();
-        }
-        let p = low(&g128, 128, &dev);
-        let mm = p
-            .steps
-            .iter()
-            .find(|s| s.kernel.source().entry().starts_with("dtr_pre_pm"))
-            .unwrap();
-        assert!(
-            p.steps
-                .iter()
-                .any(|s| s.kernel.source().entry() == want_prep)
-                && mm.kernel.needs().group_bytes == want_smem,
-            "{fname} on={on}: smem={}",
-            mm.kernel.needs().group_bytes
-        );
-    }
     for rows in [4, 32] {
         check_declined(&cuda, &g, &fnames, (rows, &["trellis_mma"], "dtr_"));
     }
@@ -507,7 +505,6 @@ fn picked_prepack_abi_separation() {
     assert!(e_mx8.contains(&"ptr_prep"), "{e_mx8:?}");
     assert!(e_f16.contains(&"ptr_prep_f16"), "{e_f16:?}");
     assert!(!e_f16.contains(&"ptr_prep"), "{e_f16:?}");
-
     let fused = moe_graph(MoeSpec::plain(8, 4), None);
     let pins = |gate| {
         Pins::default()
@@ -544,30 +541,7 @@ fn dense_prepack_abi_separation() {
         named("trellis_k3_pmcgx").unwrap(),
         named("trellis_k2p5_pmul1x_f16").unwrap(),
     );
-    let plain = linear(&[Dim::bounded(Rows, 64)], 256, 256);
-
-    // RmsNorm + paired Matmuls triggers fused dense prep.
-    let mut rms_mm = linear(&[Dim::bounded(Rows, 64)], 512, 256);
-    let old_mm = rms_mm.nodes.pop().unwrap();
-    let [x_id, w_id] = [old_mm.args[0], old_mm.args[1]];
-    let (x_ty, w_ty) = (
-        rms_mm.nodes[x_id.0 as usize].ty.clone(),
-        rms_mm.nodes[w_id.0 as usize].ty.clone(),
-    );
-    let nw_ty = TensorType::new(vec![x_ty.shape.0[1].clone()], DType::F32);
-    let nw = push_weight(&mut rms_mm, "nw", nw_ty);
-    let w2 = push_weight(&mut rms_mm, "w2", w_ty);
-    let mut add_n = |op, args, ty| push_node(&mut rms_mm, op, args, ty);
-    let normed = add_n(
-        Op::Row(Row(vec![Stage::RmsNorm { eps: 1e-6 }])),
-        vec![x_id, nw],
-        x_ty,
-    );
-    let mm1 = add_n(Op::Matmul, vec![normed, w_id], old_mm.ty.clone());
-    let mm2 = add_n(Op::Matmul, vec![normed, w2], old_mm.ty.clone());
-    rms_mm.entries[0].outputs[0].node =
-        add_n(Op::Row(Row(vec![Stage::Add])), vec![mm1, mm2], old_mm.ty);
-
+    let (plain, rms_mm) = (linear(&[Dim::bounded(Rows, 64)], 256, 256), rms_pair());
     let entries = |g: &tessera_graph::Graph, pins: Pins| -> Vec<(&'static str, bool)> {
         let dev = Device::default()
             .on(cuda.clone())
@@ -722,91 +696,76 @@ fn dense_f16_mx8_knob() {
         };
         low(g, rows, &Device::default().on(cuda.clone()).with(&recipe))
     };
-    let check_form = |fname: &str, rows: u64, on: bool, want_mx8: bool, want_smem: usize| {
+    let check_form = |fname: &str, rows: u64, on: bool, mx8: bool, smem: usize| {
         let pins = Pins::default().pin("w", named(fname).unwrap());
         let p = plan_with(&plain, rows, pins, on);
-        let texts = cuda_texts(&p);
-        let prep = if want_mx8 { "dtr_prep" } else { "dtr_prep_f16" };
-        assert!(
-            texts
-                .iter()
-                .any(|(_, e, t)| *e == prep && t.contains(FORCE_FP16) == !want_mx8),
-            "{fname} rows={rows} on={on} missed {prep}"
-        );
-        let pre = p
-            .steps
-            .iter()
-            .find(|s| {
-                s.rule == "trellis_mma"
-                    && matches!(s.kernel.source(), Source::Fixed { entry, .. } if entry.starts_with("dtr_pre_"))
-            })
-            .unwrap_or_else(|| panic!("{fname} rows={rows} on={on} missed dtr_pre_"));
-        if let Source::Fixed { text, .. } = pre.kernel.source() {
-            assert_eq!(
-                text[Backend::Cuda].contains(FORCE_FP16),
-                !want_mx8,
-                "{fname} rows={rows} on={on} FORCE_FP16"
-            );
-        }
-        assert_eq!(
+        let tag = format!("{fname} rows={rows} on={on}");
+        let prep = if mx8 { "dtr_prep" } else { "dtr_prep_f16" };
+        let hit = |(_, e, t): &(_, &str, String)| *e == prep && t.contains(FORCE_FP16) != mx8;
+        assert!(cuda_texts(&p).iter().any(hit), "{tag} missed {prep}");
+        let is_pre = |s: &&tessera_lower::Step| {
+            s.rule == "trellis_mma"
+                && matches!(s.kernel.source(), Source::Fixed { entry, .. } if entry.starts_with("dtr_pre_"))
+        };
+        let pre = p.steps.iter().find(is_pre);
+        let pre = pre.unwrap_or_else(|| panic!("{tag} missed dtr_pre_"));
+        let Source::Fixed { text, .. } = pre.kernel.source() else {
+            unreachable!()
+        };
+        let got = (
+            text[Backend::Cuda].contains(FORCE_FP16),
             pre.kernel.needs().group_bytes,
-            want_smem,
-            "{fname} rows={rows} on={on} smem"
         );
+        assert_eq!(got, (!mx8, smem), "{tag}");
     };
-    // Default (mx8_f16=0): pmul1x_f16 and mul1_f16 stay FP16.
-    check_form("trellis_k1p5_pmul1x_f16", 32, false, false, 24_576);
-    check_form("trellis_k1p5_pmul1x_f16", 64, false, false, 38_912);
-    check_form("trellis_k2_pmul1x_f16", 64, false, false, 40_960);
-    check_form("trellis_k6_mul1_f16", 64, false, false, 28_672);
-    check_form("trellis_k6_mul1_f16", 128, false, false, 45_056);
-    // Opt-in (mx8_f16=1): k1p5..k4 pmul1x_f16 and k2..k6 mul1_f16 use MXFP8.
-    check_form("trellis_k1p5_pmul1x_f16", 32, true, true, 20_736);
-    check_form("trellis_k1p5_pmul1x_f16", 64, true, true, 23_552);
-    check_form("trellis_k1p5_pmul1x_f16", 128, true, true, 40_960);
-    check_form("trellis_k2_pmul1x_f16", 32, true, true, 20_736);
-    check_form("trellis_k2_pmul1x_f16", 64, true, true, 25_600);
-    check_form("trellis_k2_pmul1x_f16", 128, true, true, 43_008);
-    check_form("trellis_k3_pmul1x_f16", 64, true, true, 20_736);
-    check_form("trellis_k4_pmul1x_f16", 64, true, true, 20_736);
-    check_form("trellis_k4_pmul1x_f16", 128, true, true, 34_832);
-    check_form("trellis_k2p5_pmul1x_f16", 64, true, false, 49_152);
-    check_form("trellis_k4p5_pmul1x_f16", 64, true, false, 28_672);
-    check_form("trellis_k2_mul1_f16", 64, true, true, 25_600);
-    check_form("trellis_k3_mul1_f16", 64, true, true, 20_736);
-    check_form("trellis_k4_mul1_f16", 64, true, true, 20_736);
-    check_form("trellis_k4_mul1_f16", 128, true, true, 34_832);
-    check_form("trellis_k5_mul1_f16", 32, true, true, 33_280);
-    check_form("trellis_k5_mul1_f16", 64, true, true, 20_736);
-    check_form("trellis_k5_mul1_f16", 128, true, true, 34_832);
-    check_form("trellis_k6_mul1_f16", 32, true, true, 33_280);
-    check_form("trellis_k6_mul1_f16", 64, true, true, 20_736);
-    check_form("trellis_k6_mul1_f16", 128, true, true, 34_832);
-
+    // Opt-in mx8_f16=1 moves k1p5..k4 pmul1x_f16 and mul1_f16 to MXFP8.
+    let (p, m) = ("pmul1x_f16", "mul1_f16");
+    for (k, book, on, mx8, smems) in [
+        ("k1p5", p, false, false, &[(32, 24_576), (64, 38_912)][..]),
+        ("k2", p, false, false, &[(64, 40_960), (128, 40_960)]),
+        ("k6", m, false, false, &[(64, 28_672), (128, 45_056)]),
+        (
+            "k1p5",
+            p,
+            true,
+            true,
+            &[(32, 20_736), (64, 23_552), (128, 40_960)],
+        ),
+        (
+            "k2",
+            p,
+            true,
+            true,
+            &[(32, 20_736), (64, 25_600), (128, 43_008)],
+        ),
+        ("k3", p, true, true, &[(64, 20_736)]),
+        ("k4", p, true, true, &[(64, 20_736), (128, 34_832)]),
+        ("k2p5", p, true, false, &[(64, 49_152), (128, 49_152)]),
+        ("k4p5", p, true, false, &[(64, 28_672)]),
+        ("k2", m, true, true, &[(64, 25_600)]),
+        ("k3", m, true, true, &[(64, 20_736)]),
+        ("k4", m, true, true, &[(64, 20_736), (128, 34_832)]),
+        (
+            "k5",
+            m,
+            true,
+            true,
+            &[(32, 33_280), (64, 20_736), (128, 34_832)],
+        ),
+        (
+            "k6",
+            m,
+            true,
+            true,
+            &[(32, 33_280), (64, 20_736), (128, 34_832)],
+        ),
+    ] {
+        for &(rows, smem) in smems {
+            check_form(&format!("trellis_{k}_{book}"), rows, on, mx8, smem);
+        }
+    }
     // Fused RmsNorm + paired rotated matmuls also switch to MXFP8 dtr_prep_fused.
-    let mut rms_mm = linear(&[Dim::bounded(Rows, 64)], 512, 256);
-    let old_mm = rms_mm.nodes.pop().unwrap();
-    let [x_id, w_id] = [old_mm.args[0], old_mm.args[1]];
-    let (x_ty, w_ty) = (
-        rms_mm.nodes[x_id.0 as usize].ty.clone(),
-        rms_mm.nodes[w_id.0 as usize].ty.clone(),
-    );
-    let nw = push_weight(
-        &mut rms_mm,
-        "nw",
-        TensorType::new(vec![x_ty.shape.0[1].clone()], DType::F32),
-    );
-    let w2 = push_weight(&mut rms_mm, "w2", w_ty);
-    let mut add_n = |op, args, ty| push_node(&mut rms_mm, op, args, ty);
-    let normed = add_n(
-        Op::Row(Row(vec![Stage::RmsNorm { eps: 1e-6 }])),
-        vec![x_id, nw],
-        x_ty,
-    );
-    let mm1 = add_n(Op::Matmul, vec![normed, w_id], old_mm.ty.clone());
-    let mm2 = add_n(Op::Matmul, vec![normed, w2], old_mm.ty.clone());
-    rms_mm.entries[0].outputs[0].node =
-        add_n(Op::Row(Row(vec![Stage::Add])), vec![mm1, mm2], old_mm.ty);
+    let rms_mm = rms_pair();
     let rot = named("trellis_k1p5_pmul1x_f16_rot").unwrap();
     let fused_pins = Pins::default().pin("w", rot).pin("w2", rot);
     let fused_off = cuda_texts(&plan_with(&rms_mm, 48, fused_pins.clone(), false));
@@ -821,7 +780,6 @@ fn dense_f16_mx8_knob() {
             .iter()
             .any(|(_, e, t)| *e == "dtr_prep_fused" && !t.contains(FORCE_FP16))
     );
-
     let Some((target, platform)) = live_cuda() else {
         return;
     };

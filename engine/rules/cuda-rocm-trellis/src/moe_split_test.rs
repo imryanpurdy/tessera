@@ -43,7 +43,6 @@ fn split_reduce_load_stages() {
     let split = |site| split_load(&PickedTrellisSplit { site, ..sk_u }, 0).unwrap();
     let lu = split(sk_u.site);
     assert_eq!((lu.reads.len(), lu.written), (3, (4 * 8 * 1024 * 2) as f64));
-
     let turned_post0 = sample_site(true, 0, true, false, false);
     let turned_post2 = sample_site(true, 2, true, true, true);
     let (lt0, lt2) = (split(turned_post0), split(turned_post2));
@@ -52,7 +51,6 @@ fn split_reduce_load_stages() {
         (lt0.reads.len(), &lt0.reads, lt0.written),
         (4, &lt2.reads, lt2.written)
     );
-
     // Reduce reads partials, IDs, SV, and post extra.
     let base = PickedTrellisReduce {
         site: sk_u.site,

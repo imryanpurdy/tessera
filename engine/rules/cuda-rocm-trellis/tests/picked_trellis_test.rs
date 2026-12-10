@@ -77,9 +77,7 @@ fn cuda_picked_trellis_selection() {
     ];
     for (fname, turned, repeat, post, want_entry) in cases {
         let g = picked_trellis([128, 8, 2304, 1152], turned, repeat, post);
-        let dev = Device::default()
-            .on(cuda.clone())
-            .pinned(Pins::default().pin("w", named(fname).unwrap()));
+        let dev = pinned(&cuda, Compute::Exact, fname);
         let plan = low(&g, 1, &dev);
         let step = plan.steps.iter().find(|s| s.rule == "picked_trellis");
         assert_eq!(
@@ -247,7 +245,6 @@ fn cuda_prefill_mix_axis0() {
     let last_rule = plan.steps.last().unwrap().rule;
     assert_ne!(last_rule, "picked_trellis_prefill");
     assert_ne!(last_rule, "picked_trellis_moe_prefill");
-
     let dev_pf = dev.favoring("picked_trellis_prefill");
     // Positive Mix(1) fuses down+Mix and reports Order::Any.
     let plan1 = low(&moe_mix_graph(8, 4, 1, false, false), 512, &dev_pf);
@@ -264,7 +261,6 @@ fn cuda_prefill_mix_axis0() {
         .map(|s| s.kernel.order())
         .collect();
     assert_eq!(orders, vec![PerConfig, PerConfig, Any]);
-
     let dev_bf = moe_dev(&cuda, Compute::Bf16, "trellis_mix_pmcgx", true);
     let dev_bf = dev_bf.favoring("picked_trellis_prefill");
     for bf_w in [false, true] {
@@ -278,7 +274,6 @@ fn cuda_prefill_mix_axis0() {
         );
         assert!(entries(&p, |_| true).iter().any(|e| e.ends_with("_mwb")));
     }
-
     // GPU 512-term F32 accum and parent-override isolation check.
     let Some((mut settings, platform)) = live_cuda() else {
         return;
@@ -292,12 +287,9 @@ fn cuda_prefill_mix_axis0() {
         .chain(["pre8_t", "pre16_t", "pre8_pmcgx_t", "pre16_pmcgx_t"])
         .chain(["pre8_k4_t", "pre16_k4_t", "pre8_gen", "pre16_gen"])
     {
-        std::fs::write(dir.join(format!("ptr_{p}.cu")), "INVALID;").unwrap();
-        std::fs::write(
-            dir.join(format!("ptr_{p}.launch.toml")),
-            "threads = 999999\n",
-        )
-        .unwrap();
+        for (ext, body) in [("cu", "INVALID;"), ("launch.toml", "threads = 999999\n")] {
+            std::fs::write(dir.join(format!("ptr_{p}.{ext}")), body).unwrap();
+        }
     }
     settings.kernels = Some(dir.to_path_buf());
     let (experts, m, form_k3) = (4usize, 2usize, named("trellis_k3_pmcgx").unwrap());
@@ -468,7 +460,6 @@ fn cuda_picked_trellis_parity() {
             "softcap post={post} cap={cap} m={m} compute={compute:?}: cos={cos} max_abs={diff}"
         );
     }
-
     // Cover bm=8 (ptr_pf1_*): count=16, m=8 -> rows=32.
     let pf1_dims = [16, DIMS[1], DIMS[2], DIMS[3]];
     let mix16 = [2u32, 3, 4, 3, 2, 4, 3, 4, 3, 2, 4, 2, 3, 4, 2, 3];

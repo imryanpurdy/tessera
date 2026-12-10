@@ -11,14 +11,11 @@ fn base_graph() -> Graph {
 
 /// A tree with `kernel` knobs set from `name=val` pairs.
 fn tree_with<'a>(g: &'a Graph, kernel: &str, pairs: &str) -> Tree<'a> {
-    let mut knobs = Knobs::default();
-    for kv in pairs.split_whitespace() {
-        let full = format!("{kernel}:{kv}");
-        knobs.parse(&full).unwrap_or_else(|e| panic!("{full}: {e}"));
-    }
-    let mut tree = Tree::new(g, 0, &[(Rows, 64)], &Pins::default(), &Dense).unwrap();
-    tree.knobs = knobs;
-    tree
+    let specs: Vec<_> = pairs
+        .split_whitespace()
+        .map(|kv| format!("{kernel}:{kv}"))
+        .collect();
+    scoped_tree(g, 64, "", &specs)
 }
 
 #[test]
@@ -44,7 +41,6 @@ fn t7_tile_knobs() {
     assert_eq!(tile(&forced, 24, 1024), Ok(64));
     let bad = tree_with(&g, "trellis_turned", "prefill_tile=96");
     assert!(tile(&bad, 24, 1024).is_err());
-
     let custom = "prefill_tile32_max_rows=64 prefill_wide_rows=128 prefill_wide_cols=4096";
     let custom = tree_with(&g, "trellis_turned", custom);
     for (m, n, want) in [(48, 2048, 32), (96, 2048, 64), (129, 4096, 128)] {
@@ -62,7 +58,6 @@ fn decode_schedule_knobs() {
     }
     let only_large = tree_with(&g, "trellis_turned", "target_large=16");
     assert_eq!((ks(&only_large, 4), ks(&only_large, 20)), (16, 2));
-
     let tuned = "small_rows=4 mid_rows=8 target_mid=32 split_cap_mid=4 split_cap_large=2";
     let tuned = tree_with(&g, "trellis_turned", tuned);
     for (m, want) in [(4, 4), (6, 4), (12, 2)] {
@@ -86,7 +81,6 @@ fn prefill_moe_knobs() {
     let hi = tree_with(&g, "trellis_pre_sk", "min_ibs=64");
     let lo = tree_with(&g, "trellis_pre_sk", "max_base=8");
     assert_eq!((pks(&hi, 64, 1024, 64), pks(&lo, 64, 1024, 64)), (1, 1));
-
     let capped = tree_with(
         &g,
         "trellis_pre_sk",
@@ -98,7 +92,6 @@ fn prefill_moe_knobs() {
     );
     let shifted = tree_with(&g, "trellis_pre_sk", "mid_base=4 cap=4");
     assert_eq!(pks(&shifted, 64, 1024, 64), 4);
-
     assert_eq!(moe::prefill_min_rows(&base, 64, 8), 192);
     assert_eq!(
         (
@@ -119,7 +112,6 @@ fn prefill_moe_knobs() {
         (moe::group_bm(&ratios, 16, 8), moe::group_bm(&ratios, 64, 8)),
         (16, 32)
     );
-
     let overrides = "pre_min_rows_per_expert=16 pre_min_rows=512 \
         pre_bm_rows_per_expert=32 pre_bm=64";
     let overrides = tree_with(&g, "picked_trellis", overrides);
@@ -177,7 +169,6 @@ fn scoped_trellis_knobs() {
     assert_eq!(eval(&hit), (2, 16, Ok(64), 2, 512, 128, 32));
     assert_eq!(eval(&miss_rows), miss_want);
     assert_eq!(eval(&miss_chip), miss_want);
-
     let gm = |t: &Tree| PickedTune::at(&t.knobs, plan_target(t, 512)).group_min_rows();
     for (chip, sm, md, qa, o, rpe, sw, dks, fsk, gmr) in [
         ("sm_120", 128, 128, 6, 2, 8, 0, (8, 16), 0, 32),

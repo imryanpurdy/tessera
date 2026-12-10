@@ -183,22 +183,14 @@ fn plain_decode_scoped() {
         .with_compute(Compute::Bf16)
         .pinned(pins);
     // Plan Rows=1 drives scoping (not total_rows=4).
-    for (spec, want_dual) in [
-        (
-            "picked_trellis_decode:dual_ob_min_rows=1,rows=1..1,chip=sm_120",
-            true,
-        ),
-        (
-            "picked_trellis_decode:dual_ob_min_rows=1,rows=4..4,chip=sm_120",
-            false,
-        ),
-        (
-            "picked_trellis_decode:dual_ob_min_rows=1,rows=1..1,chip=sm_121",
-            false,
-        ),
+    for (scope, want_dual) in [
+        ("rows=1..1,chip=sm_120", true),
+        ("rows=4..4,chip=sm_120", false),
+        ("rows=1..1,chip=sm_121", false),
     ] {
+        let spec = format!("picked_trellis_decode:dual_ob_min_rows=1,{scope}");
         let mut dev = base.clone();
-        dev.knobs.parse(spec).unwrap();
+        dev.knobs.parse(&spec).unwrap();
         let plan = low(&g, 1, &dev);
         let down = plan
             .steps
