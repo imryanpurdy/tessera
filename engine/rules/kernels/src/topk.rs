@@ -34,14 +34,16 @@ tessera_lower::knob_table! {
     row_max_width = 0, knob 0..=1_048_576;
     mid_row_max_width = 0, knob 0..=1_048_576;
     row_wide_min_width = 0, knob 0..=1_048_576;
+    row_wide_max_rows = 0, knob 0..=1024;
     small_target_ctas = 64, chip "sm_121";
     target_splits = 16, chip "sm_121";
     min_width = 2048, chip "sm_121";
     min_row_width = 2048, chip "sm_121";
     min_row_rows = 1, chip "sm_121";
-    row_max_width = 6144, chip "sm_121";
-    mid_row_max_width = 8192, chip "sm_121";
+    row_max_width = 12_288, chip "sm_121";
+    mid_row_max_width = 16_384, chip "sm_121";
     row_wide_min_width = 16_384, chip "sm_121";
+    row_wide_max_rows = 96, chip "sm_121";
 }
 
 tessera_lower::kernel_base! {
@@ -362,7 +364,8 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
             return None;
         }
         let wide_min = plan.row_wide_min_width();
-        let kind = if wide_min > 0 && width >= wide_min {
+        let wide_rows = plan.row_wide_max_rows();
+        let kind = if (wide_min > 0 && width >= wide_min) || (wide_rows > 0 && rows <= wide_rows) {
             ROW_WIDE
         } else {
             ROW
