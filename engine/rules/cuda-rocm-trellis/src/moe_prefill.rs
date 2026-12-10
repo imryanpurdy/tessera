@@ -77,6 +77,7 @@ tessera_registry::knob_table! {
     batch_bm32_max_rpe = 16, knob 0..=64;
     fuse_wide_max_rpe = 0, knob 0..=32;
     down_pipe_w = 0, knob 0..=1;
+    down_btab_l1 = 0, knob 0..=1;
     min_rows_per_expert = 8, chip "sm_120";
     bm16_max_rpe = 3, chip "sm_120";
     bm32_max_rpe = 6, chip "sm_120";
@@ -92,6 +93,7 @@ tessera_registry::knob_table! {
     fuse_max_rpe = 32, chip "sm_121";
     fuse_wide_max_rpe = 6, chip "sm_121";
     down_pipe_w = 1, chip "sm_121";
+    down_btab_l1 = 1, chip "sm_121";
 }
 
 fn pf_mx8_codes(codes: &[(u32, u32)], f16: bool) -> bool {
@@ -107,17 +109,17 @@ struct PfBase {
     first: usize,
     bm: usize,
     mx8: bool,
-    pipe_w: bool,
+    down_opts: u8,
     flags: u32,
     min_blocks: Option<u32>,
     evict: Option<u8>,
 }
 
 impl PfBase {
-    fn key(self) -> ([usize; 4], [bool; 2], u32, Option<u32>, Option<u8>) {
+    fn key(self) -> ([usize; 4], u8, u32, Option<u32>, Option<u8>) {
         (
             [self.rows, self.count, self.first, self.bm],
-            [self.mx8, self.pipe_w],
+            u8::from(self.mx8) | (self.down_opts << 1),
             self.flags,
             self.min_blocks,
             self.evict,
@@ -326,16 +328,11 @@ fn pf_pick(slot: usize, codes: &[(u32, u32)], mx8: bool, bm: usize) -> (&'static
     }
     let pm = if codes.iter().all(|&(_, b)| b == 2) {
         1
-    } else if codes.iter().all(|&(_, b)| b == 1) {
-        2
     } else {
-        0
+        2 * usize::from(codes.iter().all(|&(_, b)| b == 1))
     };
-    (
-        pick(PF_FALLBACK[pm][slot]),
-        false,
-        pf_smem(slot, mx8, bm, 2048),
-    )
+    let e = pick(PF_FALLBACK[pm][slot]);
+    (e, false, pf_smem(slot, mx8, bm, 2048))
 }
 
 fn push_pf_prune(defs: &mut Vec<(&'static str, usize)>, entry: &str) {
@@ -400,21 +397,17 @@ fn pf_source(
     add(extra != 0 && kind == 2, "PF_FUSE_PREP", 1);
     add(extra >= 2 && kind == 2, "PF_FC1_DUAL", 1);
     add(extra != 0 && kind != 2, "PF_DOWN_SWIZZLE", extra as usize);
-    add(b.pipe_w && b.mx8 && kind == 3 && b.bm >= 64, "PF_PIPE_W", 1);
+    let (o, m) = (b.down_opts, b.mx8);
+    add(o & 1 != 0 && m && kind == 3 && b.bm >= 64, "PF_PIPE_W", 1);
+    add(o & 2 != 0 && m && kind >= 3, "PF_BTAB_CA", 1);
     if kind > 1 && k2_gen {
         let (k2, book) = codes[0];
+        let same_b = codes.iter().all(|&(_, b)| b == book);
+        let same_k = k2 != 0 && codes.iter().all(|&(k, _)| k == k2);
         add(true, "PF_ONLY_K2_GEN", 1);
         add(codes.contains(&(9, 3)), "TRELLIS_K4P5", 1);
-        add(
-            codes.iter().all(|&(_, b)| b == book),
-            "PF_K2_BOOK",
-            book as usize,
-        );
-        add(
-            k2 != 0 && codes.iter().all(|&(k, _)| k == k2),
-            "PF_K2_BITS",
-            k2 as usize,
-        );
+        add(same_b, "PF_K2_BOOK", book as usize);
+        add(same_k, "PF_K2_BITS", k2 as usize);
     } else if kind > 1 {
         push_pf_prune(&mut defs, entry);
     }
@@ -425,11 +418,8 @@ fn pf_source(
         let name = ["PF_PREP_BLK", "PF_FC1_BLK", "PF_DOWN_BLK"][kind.min(3) - 1];
         defs.push((name, blk as usize));
     }
-    let fast_dn1 = kind == 3
-        && defs
-            .iter()
-            .any(|&(k, _)| matches!(k, "PF_ONLY_K2" | "PF_K2_BITS"));
-    if let Some(blk) = dn1_blk.filter(|_| fast_dn1) {
+    let is_fast = |&(k, _): &(&str, usize)| matches!(k, "PF_ONLY_K2" | "PF_K2_BITS");
+    if let Some(blk) = dn1_blk.filter(|_| kind == 3 && defs.iter().any(is_fast)) {
         defs.push(("PF_DN1_BLK", blk as usize));
     }
     moe_prefill_source_with(entry, defs)
@@ -803,7 +793,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         first: m.down.first,
         bm,
         mx8,
-        pipe_w: false,
+        down_opts: 0,
         flags,
         min_blocks,
         evict,
@@ -926,7 +916,8 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         Draft::new(
             PfDown {
                 b: PfBase {
-                    pipe_w: tune.down_pipe_w() != 0,
+                    down_opts: u8::from(tune.down_pipe_w() != 0)
+                        | (u8::from(tune.down_btab_l1() != 0) << 1),
                     ..base(down_flags, down_min_blocks, evict)
                 },
                 down_form: m.down.form,

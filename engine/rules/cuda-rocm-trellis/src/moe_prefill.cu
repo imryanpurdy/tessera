@@ -99,18 +99,26 @@ static __device__ __forceinline__ const u8* pf_mat(const u8* w, u32 n, u32 k, u3
     return w + ((trellis::word(w, 8u) & trellis::PAGED) ? *reinterpret_cast<const u64*>(w + trellis::TABLE + u64(e) * 8u)
         : trellis::HEAD + u64(e) * u64(k >> 4u) * u64(n >> 4u) * u64(16u * k2));
 }
+static __device__ __forceinline__ void pf_cp16(void* dst, const void* src, bool pred) {
+#if defined(PF_BTAB_CA) && PF_BTAB_CA != 0 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    u32 a = static_cast<u32>(__cvta_generic_to_shared(dst));
+    if (pred) asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(a), "l"(src));
+#else
+    matmul::cp16(dst, src, pred);
+#endif
+}
 template <bool SPLIT_TI = true> static __device__ __forceinline__ void pf_cp_btab(u32* dst, const u32* src, u32 tid, u32 active_ti) {
     u32 n_v4 = active_ti * (PF_TILE >> 2u);
 #if PF_MX8
     if (active_ti == PF_NT) {
         constexpr u32 FULL_V4 = PF_NT * (PF_TILE >> 2u);
 #pragma unroll
-        for (u32 i = tid; i < FULL_V4; i += 256u) matmul::cp16(dst + (i << 2u), src + (i << 2u), true);
+        for (u32 i = tid; i < FULL_V4; i += 256u) pf_cp16(dst + (i << 2u), src + (i << 2u), true);
         matmul::cp_commit();
         return;
     }
     u32 tot_ti = (PF_NT <= 4u) ? active_ti : ((active_ti + 1u) & ~1u);
-    for (u32 i = tid; i < tot_ti * (PF_TILE >> 2u); i += 256u) matmul::cp16(dst + (i << 2u), src + (i << 2u), i < n_v4);
+    for (u32 i = tid; i < tot_ti * (PF_TILE >> 2u); i += 256u) pf_cp16(dst + (i << 2u), src + (i << 2u), i < n_v4);
     matmul::cp_commit();
 #else
     for (u32 i = tid; i < n_v4; i += 256u) matmul::cp16(dst + (i << 2u), src + (i << 2u), true);

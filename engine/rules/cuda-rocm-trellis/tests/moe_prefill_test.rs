@@ -802,15 +802,20 @@ fn pf_fuse_and_swizzle() {
             .unwrap();
         (s.kernel.launches(s).len(), s.write.form.name().to_string())
     };
+    let (dn1, pw, ca) = (
+        "pf_dn1_k4_mul1",
+        "#define PF_PIPE_W 1",
+        "#define PF_BTAB_CA 1",
+    );
     for (rows, n) in [(2048u64, 4), (4096, 4), (8192, 2)] {
         let p = pk(&gb10, &tp4, m1, rows, &[]);
-        assert!(sw_is(&p, "pf_dn1_k4_mul1", n) && dn(&p).0 == 1);
-        assert!(has_def(&p, "pf_dn1_k4_mul1", "#define PF_PIPE_W 1"));
+        assert!(sw_is(&p, dn1, n) && dn(&p).0 == 1);
+        assert!(has_def(&p, dn1, pw) && has_def(&p, dn1, ca));
+        assert!(!has_def(&p, "pf_fc1_k4_mul1", ca));
         assert!(!entries(&p, |_| true).contains(&"ptr_cast_bf16"));
     }
-    for ks in [["down_pipe_w=0"], ["bm=32"]] {
-        let p = pk(&gb10, &tp4, m1, 2048, &ks);
-        assert!(!has_def(&p, "pf_dn1_k4_mul1", "#define PF_PIPE_W 1"));
+    for (k, d) in [("down_pipe_w=0", pw), ("bm=32", pw), ("down_btab_l1=0", ca)] {
+        assert!(!has_def(&pk(&gb10, &tp4, m1, 2048, &[k]), dn1, d));
     }
     let sw2 = pk(&gb10, &tp4, m1, 2048, &["single_ob_swizzle=2"]);
     assert!(sw_is(&sw2, "pf_dn1_k4_mul1", 2));
