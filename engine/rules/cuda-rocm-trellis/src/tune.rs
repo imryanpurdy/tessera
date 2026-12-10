@@ -76,6 +76,7 @@ dtr_knobs! {
     t8_min_blocks, knob 1..=16, unset;
     t16_min_blocks, knob 1..=16, unset;
     prep_min_blocks, knob 1..=16, unset;
+    prep_stream_mb = 0, knob 0..=256;
     reduce_min_blocks, knob 1..=16, unset;
     mx8_f16 = 0, knob 0..=1;
     @chip
@@ -87,6 +88,7 @@ dtr_knobs! {
     target_mid = 96, chip "sm_121";
     no_split_min_ob = 48, chip "sm_121";
     prefill_swizzle = 8, chip "sm_121";
+    prep_stream_mb = 20, chip "sm_121";
 }
 
 tessera_registry::knob_table! {

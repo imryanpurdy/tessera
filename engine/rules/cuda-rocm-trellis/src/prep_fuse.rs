@@ -35,19 +35,23 @@ fn prep_fuse_source(p: &TrellisPrepFused) -> Source {
             "dtr_prep_fused",
         );
     }
+    let mut defs = prefill_defs(
+        false,
+        p.mx8,
+        false,
+        p.min_blocks.map(|v| ("DTR_PREP_BLK", v)),
+        [p.x_bf16, false, false],
+    );
+    if p.stream_out {
+        defs.push(("DTR_PREP_STREAM", 1));
+    }
     prep_fuse_source_with(
         if p.mx8 {
             "dtr_prep_fused"
         } else {
             "dtr_prep_fused_f16"
         },
-        prefill_defs(
-            false,
-            p.mx8,
-            false,
-            p.min_blocks.map(|v| ("DTR_PREP_BLK", v)),
-            [p.x_bf16, false, false],
-        ),
+        defs,
     )
 }
 
@@ -80,13 +84,14 @@ fn prep_fused_name(p: &TrellisPrepFused) -> &'static str {
     work = self.m * self.k * self.count,
     accepts = prep_fused_accepts,
     emits = f32_only,
-    needs = if self.rocm { rocm_needs(4096, THREADS, true) } else { dtr_needs(4096) },
+    needs = if self.rocm { rocm_needs(8192, THREADS, true) } else { dtr_needs(if self.mx8 { 4352 } else { 8192 }) },
     order = Order::PerConfig,
     source = prep_fuse_source(self),
     launches = prep_fused_launches,
     load = prep_fused_load,
     load_key = tessera_lower::load_key((
-        self.m, self.k, self.count, self.flags, self.min_blocks, self.mx8, self.x_bf16, self.rocm,
+        self.m, self.k, self.count, self.flags, self.min_blocks, self.mx8, self.x_bf16,
+        self.stream_out, self.rocm,
     )),
     shared,
     unproven,
@@ -100,6 +105,7 @@ struct TrellisPrepFused {
     min_blocks: Option<u32>,
     mx8: bool,
     x_bf16: bool,
+    stream_out: bool,
     rocm: bool,
 }
 
@@ -352,6 +358,17 @@ fn build_fused_prep(
     for &s in suhs {
         reads.push(Read::Node(s));
     }
+    let mx8 = !cfg.rocm.is_some() && cfg.mx8;
+    let stream_mb =
+        DtrTune::at(&tree.knobs, plan_target(tree, m), "trellis_turned").prep_stream_mb();
+    let x_bytes = m * k * elem(x_bf16);
+    let out_bytes = suhs.len() * m * k * if mx8 { 1 } else { 2 };
+    let stream_bytes = if norm.is_some() {
+        x_bytes.saturating_add(out_bytes)
+    } else {
+        out_bytes
+    };
+    let stream_out = !cfg.rocm.is_some() && stream_mb > 0 && stream_bytes >= (stream_mb << 20);
     let kernel = TrellisPrepFused {
         m,
         k,
@@ -359,8 +376,9 @@ fn build_fused_prep(
         eps,
         flags,
         min_blocks: cfg.prep_blk,
-        mx8: !cfg.rocm.is_some() && cfg.mx8,
+        mx8,
         x_bf16,
+        stream_out,
         rocm: cfg.rocm.is_some(),
     };
     Draft::new(kernel, reads, suhs.len() * pre_len(m, k))
