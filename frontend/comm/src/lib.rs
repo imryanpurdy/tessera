@@ -1,5 +1,7 @@
 //! Opens the ranks' connections and hands them to the engine.
 
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod mentat;
 mod probe;
 mod roce;
 

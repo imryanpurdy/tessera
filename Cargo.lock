@@ -2679,6 +2679,8 @@ dependencies = [
 name = "tessera-frontend-comm"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "tessera-engine",
  "tessera-frontend-settings",
  "tessera-graph",
