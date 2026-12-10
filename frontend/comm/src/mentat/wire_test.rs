@@ -89,7 +89,7 @@ impl Drop for FakeDaemon {
     }
 }
 
-fn bind_pair() -> (TcpListener, TcpListener, u16) {
+pub(super) fn bind_pair() -> (TcpListener, TcpListener, u16) {
     for _ in 0..64 {
         let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = tcp.local_addr().unwrap().port();
