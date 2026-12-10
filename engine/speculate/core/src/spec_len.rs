@@ -233,6 +233,7 @@ pub struct SpecLen {
     seed_cost: CostModel,
     timing: StepTiming,
     verify_tbl: [f64; MAX_K + 2],
+    verify_curve: (f64, f64, f64),
     pub seed: [f64; MAX_K + 1],
     pn: [f64; MAX_K + 1],
     pk: [f64; MAX_K + 1],
@@ -266,6 +267,7 @@ impl SpecLen {
             seed_cost: cost,
             timing,
             verify_tbl: timing.verify_table(cost),
+            verify_curve: timing.fit_curve(cost),
             seed: DEFAULT_SEEDS,
             pn: [0.0; MAX_K + 1],
             pk: [0.0; MAX_K + 1],
@@ -398,7 +400,7 @@ impl SpecLen {
         if b <= MAX_K + 1 {
             return self.verify_tbl[b];
         }
-        let (base, slope, gamma) = self.timing.fit_curve(self.seed_cost);
+        let (base, slope, gamma) = self.verify_curve;
         let tail = base + slope * ((b - 1) as f64).powf(gamma);
         tail.max(self.verify_tbl[MAX_K + 1])
     }
@@ -410,6 +412,7 @@ impl SpecLen {
             self.seed_cost
         };
         self.verify_tbl = self.timing.verify_table(self.seed_cost);
+        self.verify_curve = self.timing.fit_curve(self.seed_cost);
     }
 
     /// Effective drafting latency for `drafted` tokens.
@@ -688,6 +691,7 @@ impl SpecLen {
         s.allow_zero = (flags & 2) != 0;
         s.block_draft = (flags & 4) != 0;
         s.verify_tbl = s.timing.verify_table(s.seed_cost);
+        s.verify_curve = s.timing.fit_curve(s.seed_cost);
         Some(s)
     }
 }

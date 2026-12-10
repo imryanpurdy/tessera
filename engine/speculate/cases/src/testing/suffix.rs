@@ -1,5 +1,7 @@
 //! End-to-end DFlash suffix bypass, tail-stitching, and TP lockstep harness.
 
+mod dirac;
+
 use crate::testing::{open_dflash, spec_events, target_spec};
 use tessera_engine::comm::Transport;
 use tessera_engine::testing::{
@@ -172,4 +174,5 @@ pub fn run_suffix_checks() {
     };
     run_tp(true);
     run_tp(false);
+    dirac::run_dirac_checks();
 }
