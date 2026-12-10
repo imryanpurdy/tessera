@@ -69,6 +69,7 @@ tessera_registry::knob_table! {
     fc1_k3_min_blocks, knob 1..=16, unset;
     pmcgx_min_blocks, knob 1..=16, unset;
     gen_min_blocks, knob 1..=16, unset;
+    wide_min_blocks, knob 1..=16, unset;
     batch_sk_lo = 2720, chip "sm_120";
     batch_sk_hi = 5440, chip "sm_120";
     max_rows = 32, chip "sm_121";
@@ -76,6 +77,7 @@ tessera_registry::knob_table! {
     group_min_rows = 2, chip "sm_121";
     fc1_split_k = 8, chip "sm_121";
     fc1_split_k_wide = 6, chip "sm_121";
+    wide_min_blocks = 2, chip "sm_121";
 }
 
 /// Decode kernel defines that knobs set.
@@ -87,6 +89,7 @@ pub(crate) struct DecKnobs {
     fc1_k3_blk: Option<usize>,
     pmcgx_blk: Option<usize>,
     gen_blk: Option<usize>,
+    wide_blk: Option<usize>,
 }
 
 impl DecKnobs {
@@ -98,6 +101,7 @@ impl DecKnobs {
             fc1_k3_blk: tune.fc1_k3_min_blocks(),
             pmcgx_blk: tune.pmcgx_min_blocks(),
             gen_blk: tune.gen_min_blocks(),
+            wide_blk: tune.wide_min_blocks(),
         }
     }
 
@@ -108,6 +112,8 @@ impl DecKnobs {
             .trim_start_matches("dec_down_s_")
             .trim_start_matches("dec_down_d_");
         let fc1 = entry.starts_with("dec_fc1_");
+        let wide = kind.starts_with("k3_") || kind.starts_with("k4_");
+        let wide_or = |v: Option<usize>| v.or(self.wide_blk.filter(|_| wide));
         match (fc1, kind) {
             (true, "k4p5_pmul1x_f16_v3") => ("DEC_GEN_BLK", self.gen_blk),
             (_, k) if k.contains("gen") => ("DEC_GEN_BLK", self.gen_blk),
@@ -116,13 +122,13 @@ impl DecKnobs {
                 "k1p5_pmul1x_f16_v3" | "k2_pmul1x_f16_v3" | "k3_pmul1x_f16_v3" | "k4_pmul1x_f16_v3"
                 | "k2_mcg_v3" | "k3_mcg_v3" | "k2_mul1_v3" | "k3_mul1_v3" | "k3_pmcgx_v3"
                 | "k2_pmul1x_v3" | "k3_pmul1x_v3",
-            ) => ("DEC_FC1_K3_BLK", self.fc1_k3_blk),
+            ) => ("DEC_FC1_K3_BLK", wide_or(self.fc1_k3_blk)),
             (_, "mul1_v3") => ("DEC_PMUL1X_BLK", self.pmcgx_blk),
             (_, "pmul1x_v3") if !entry.starts_with("dec_down_s_") => {
                 ("DEC_PMUL1X_BLK", self.pmcgx_blk)
             }
             (true, _) | (false, "pmcgx_v3") => ("DEC_PMCGX_BLK", self.pmcgx_blk),
-            (false, _) => ("DEC_K3_BLK", self.k3_blk),
+            (false, _) => ("DEC_K3_BLK", wide_or(self.k3_blk)),
         }
     }
 
@@ -784,27 +790,9 @@ pub(crate) fn walk_chain(tree: &Tree, down_at: T) -> Option<CodedChain> {
         .then(|| Coded::find_capped(tree, up_t, BLOCK))
         .flatten()?;
     let (uk2, ubook) = parse_trellis(&up)?;
-    let up_ok = up.turned
-        && matches!(up.post, 0 | 3 | 6)
-        && (
-            up.rows,
-            up.n,
-            up.k,
-            up.count,
-            up.first,
-            up.repeat,
-            up_reads[0],
-            up_reads[2],
-        ) == (
-            gate.rows,
-            gate.n,
-            gate.k,
-            gate.count,
-            gate.first,
-            gate.repeat,
-            gate_reads[0],
-            gate_reads[2],
-        );
+    let key = |c: &Coded, r: &[T]| (c.rows, c.n, c.k, c.count, c.first, c.repeat, r[0], r[2]);
+    let up_ok =
+        up.turned && matches!(up.post, 0 | 3 | 6) && key(&up, &up_reads) == key(&gate, &gate_reads);
     if !up_ok {
         return None;
     }

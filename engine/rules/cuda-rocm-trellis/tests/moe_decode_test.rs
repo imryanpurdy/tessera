@@ -123,8 +123,16 @@ fn decode_moe_selection() {
     let mut d121 = dev.clone();
     d121.platform.arch = "sm_121".into();
     for (m, want) in [(1u64, &k3_u[..]), (2, &k3_g[..]), (3, &k3_g[..])] {
-        assert_eq!(plan_entries(&low(&g, m, &d121)), want);
+        let p = low(&g, m, &d121);
+        assert_eq!(plan_entries(&p), want);
+        assert!(has_def(&p, k3_u[0], "#define DEC_FC1_K3_BLK 2"));
+        assert!(has_def(&p, k3_u[1], "#define DEC_K3_BLK 2"));
     }
+    let mut d121_k = mk_dev(Compute::Bf16, "trellis_k1p5_pmul1x_f16", false);
+    d121_k.platform.arch = "sm_121".into();
+    let pk = low(&g, 1, &d121_k);
+    assert!(!has_def(&pk, "dec_fc1_k1p5_pmul1x_f16_v3", "K3_BLK 2"));
+    assert!(!has_def(&pk, "dec_down_s_k1p5_pmul1x_f16_v3", "K3_BLK 2"));
 
     // BF16 outputs come from fused down+mix with BF16 scratch.
     let dev_bf = mk_dev(Compute::Bf16, "trellis_k3_pmcgx", true);
