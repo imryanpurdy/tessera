@@ -10,11 +10,12 @@ use tessera_lower::{Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step
 
 tessera_registry::knob_table! {
     kernel "fast_gemv_bf16" as Bf16Tune;
-    narrow_max_n = 64, knob 1..=1024;
+    narrow_max_n = 64, knob 1..=u32::MAX as u64;
     narrow_min_k = 1024, knob 256..=131072;
     warps, knob 1..=32, unset;
     min_blocks, knob 1..=16, unset;
     evict, knob 0..=1, unset;
+    narrow_max_n = u32::MAX as usize, chip "sm_121";
 }
 
 tessera_registry::knob_table! {
@@ -470,9 +471,10 @@ fn cuda_kind(tree: &Tree, mat: T, n: usize, k: usize) -> Option<Result<GemvPick,
     let bf16_tune = Bf16Tune::at(&tree.knobs, crate::plan_target(tree, 1));
     let narrow_max_n = bf16_tune.narrow_max_n();
     let narrow_min_k = bf16_tune.narrow_min_k();
+    let rms_max_n = narrow_max_n.min(64);
     let can_rms = match tree.node(w).form.name() {
-        "f32" => k.is_multiple_of(4) && n <= narrow_max_n && k >= 256,
-        "bf16" => k.is_multiple_of(8) && n <= narrow_max_n && k >= narrow_min_k,
+        "f32" => k.is_multiple_of(4) && n <= rms_max_n && k >= 256,
+        "bf16" => k.is_multiple_of(8) && n <= rms_max_n && k >= narrow_min_k,
         _ => false,
     };
     let (x, rms_eps) = if can_rms {
@@ -512,7 +514,7 @@ fn cuda_kind(tree: &Tree, mat: T, n: usize, k: usize) -> Option<Result<GemvPick,
             return Some(Err(format!("k={k} is not a multiple of 256 for int4_g32")));
         }
         "int4_g32" => return Some(Err(format!("n={n} is not even for int4_g32"))),
-        "f32" if k.is_multiple_of(4) && n <= narrow_max_n && k >= 256 => GemvKind::F32Narrow,
+        "f32" if k.is_multiple_of(4) && n <= rms_max_n && k >= 256 => GemvKind::F32Narrow,
         "f32" if n <= 128 => return None,
         other => {
             return Some(Err(format!(

@@ -87,9 +87,10 @@ fn gemv_scope() {
         let sp = &format!("fast_gemv_bf16:narrow_max_n={max_n},rows=1..1,chip=sm_120");
         let got = (ent(1, "sm_120", bw, ""), ent(1, "sm_120", bw, sp));
         assert_eq!(got, (b.into(), t.into()));
-        let off = (ent(1, "sm_121", bw, sp), ent(8, "sm_120", bw, sp));
+        let off = (ent(1, "sm_90", bw, sp), ent(8, "sm_120", bw, sp));
         assert_eq!(off, (b.into(), b.into()));
     }
+    assert_eq!(ent(1, "sm_121", 273e9, ""), nar);
 }
 #[test]
 fn mm_multi_mx8_scope() {
