@@ -85,15 +85,22 @@ static __device__ __forceinline__ u32 pf_ld_acq(const u32* p) {
     return atomicAdd(const_cast<u32*>(p), 0u);
 #endif
 }
+static __device__ __forceinline__ u32 pf_add_rel(u32* p, u32 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    u32 prev;
+    asm volatile("atom.release.gpu.global.add.u32 %0, [%1], %2;" : "=r"(prev) : "l"(p), "r"(v) : "memory");
+    return prev;
+#else
+    __threadfence();
+    return atomicAdd(p, v);
+#endif
+}
 // First CTA per output block zeroes its L2 scratch slice.
-static __device__ __forceinline__ void pf_cast_init(const pf_order& o, u32 ob, u32 n) {
+static __device__ __forceinline__ void pf_cast_init(const pf_order& o, u32 ob, u32 n, bool& mine) {
     u32* flag = o.done + (n >> 7u) + ob;
-    __shared__ bool mine;
     if (threadIdx.x == 0u) mine = (pf_ld_acq(flag) != 2u) && (atomicCAS(flag, 0u, 1u) == 0u);
     prim::block_sync();
-    bool is_mine = mine;
-    prim::block_sync();
-    if (!is_mine) return;
+    if (!mine) return;
     u32 tokens = o.rows / o.k_top, n_v4 = tokens * 32u;
     float* base = o.pick + u64(ob) * tokens * 128u;
     for (u32 i = threadIdx.x; i < n_v4; i += PF_THREADS)
@@ -130,17 +137,19 @@ static __device__ __forceinline__ void pf_cast_empty(float* out, u32 n, u32 rows
 }
 // Flushes finished f32 scratch slice and discards L2.
 static __device__ __forceinline__ void pf_cast_finish(
-    const pf_order& o, u32 ob, u32 num_t, float* out, u32 n, bool out_bf16) {
-    __shared__ bool last;
+    const pf_order& o, u32 ob, u32 num_t, float* out, u32 n, bool out_bf16, bool& last) {
     u32 tid = threadIdx.x;
+    prim::block_sync();
+    if (tid == 0u) last = (pf_add_rel(o.done + ob, 1u) == num_t - 1u);
+    prim::block_sync();
+    if (!last) return;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("fence.acquire.gpu;" ::: "memory");
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("fence.acq_rel.gpu;" ::: "memory");
+#else
     __threadfence();
-    prim::block_sync();
-    if (tid == 0u) last = (atomicAdd(o.done + ob, 1u) == num_t - 1u);
-    prim::block_sync();
-    bool is_last = last;
-    prim::block_sync();
-    if (!is_last) return;
-    __threadfence();
+#endif
     u32 tokens = o.rows / o.k_top, j = tid >> 5u, lane = tid & 31u, c = lane << 2u;
     const float* base = o.pick + u64(ob) * tokens * 128u;
     for (u32 m = j; m < tokens; m += 8u) {

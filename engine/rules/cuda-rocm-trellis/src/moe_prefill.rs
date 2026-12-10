@@ -70,6 +70,7 @@ tessera_registry::knob_table! {
     single_ob_swizzle = 4, knob 1..=16;
     bm16_max_rpe = 0, knob 0..=32;
     bm32_max_rpe = 0, knob 0..=64;
+    fuse_max_rpe = 24, knob 0..=64;
     fuse_wide_max_rpe = 0, knob 0..=32;
     min_rows_per_expert = 8, chip "sm_120";
     min_rows_per_expert = 2, chip "sm_121";
@@ -80,6 +81,7 @@ tessera_registry::knob_table! {
     single_ob_max_mb = 10, chip "sm_121";
     bm16_max_rpe = 3, chip "sm_121";
     bm32_max_rpe = 6, chip "sm_121";
+    fuse_max_rpe = 32, chip "sm_121";
     fuse_wide_max_rpe = 6, chip "sm_121";
 }
 
@@ -452,7 +454,7 @@ fn fc1_key(k: &PfFc1) -> u64 {
     launches = fc1_launches,
     load = fc1_load,
     load_key = fc1_key(self),
-    needs = pf_needs(self.b.mx8, fc1_entry(self).2 + if self.fuse_prep != 0 { self.b.bm * 4 } else { 0 }),
+    needs = pf_needs(self.b.mx8, fc1_entry(self).2 + if self.fuse_prep != 0 { self.b.bm * 4 + 1024 } else { 0 }),
     accepts = fc1_accepts,
     emits = f32_only,
     sizes = [self.b.rows, self.ffn, self.hidden],
@@ -567,7 +569,7 @@ fn fc1_load(k: &PfFc1, _: usize) -> Option<Load> {
         (bpe * packed_rows * k.ffn) as f64,
         across * tiles * THREADS,
         k.hidden / BLOCK,
-        fc1_entry(k).2 + if fused { k.b.bm * 4 } else { 0 },
+        fc1_entry(k).2 + if fused { k.b.bm * 4 + 1024 } else { 0 },
         if k.fuse_prep >= 2 { 8 } else { 4 } * k.b.bm * BLOCK * BLOCK / THREADS,
         k.fp8_cost,
     )
@@ -771,7 +773,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let ffn_ok = (256..=512).contains(&m.gate.n);
     let x_bytes = (m.total_rows / m.gate.repeat) * m.gate.k * elem(m.x_bf16);
     let bm_lim = 32 + 16 * usize::from(can_fuse && ffn_ok);
-    let hi = ex.saturating_mul(24);
+    let hi = ex.saturating_mul(tune.fuse_max_rpe());
     let mx8_f2 = mx8
         && can_fuse
         && ffn_ok
