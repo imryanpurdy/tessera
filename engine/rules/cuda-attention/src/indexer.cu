@@ -101,6 +101,32 @@ static __device__ __forceinline__ void idx_relu_accum(float acc[2], const float 
     acc[0] += fmaxf(s[0], 0.f) * w0 + fmaxf(s[2], 0.f) * w1;
     acc[1] += fmaxf(s[1], 0.f) * w0 + fmaxf(s[3], 0.f) * w1;
 }
+static __device__ __forceinline__ void idx_store_y2(mma::y_t* p, float a, float b) {
+#if defined(IDX_STORE_CS) && IDX_STORE_CS != 0 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+#if defined(Y_BF16)
+    u32 v = mma::f32x2_to_bf16x2(a, b);
+    asm volatile("st.global.cs.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+#else
+    asm volatile("st.global.cs.v2.f32 [%0], {%1,%2};" :: "l"(p), "f"(a), "f"(b) : "memory");
+#endif
+#else
+    mma::store_y2(p, a, b);
+#endif
+}
+
+static __device__ __forceinline__ void idx_store_y4(mma::y_t* p, float4 v) {
+#if defined(IDX_STORE_CS) && IDX_STORE_CS != 0 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+#if defined(Y_BF16)
+    u32 b0 = mma::f32x2_to_bf16x2(v.x, v.y), b1 = mma::f32x2_to_bf16x2(v.z, v.w);
+    asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(p), "r"(b0), "r"(b1) : "memory");
+#else
+    asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};" :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
+#endif
+#else
+    mma::store_y4(p, v);
+#endif
+}
+
 static __device__ __forceinline__ void idx_fill_neg_inf(
     mma::y_t* out, u64 out_off, u32 j_begin, u32 j_end, u32 lane, u32 step) {
     float neg = attn_neg_inf();
@@ -109,7 +135,7 @@ static __device__ __forceinline__ void idx_fill_neg_inf(
         u32 j4_end = j_begin + ((j_end - j_begin) & ~3u);
         float4 nv = make_float4(neg, neg, neg, neg);
         for (u32 p = j_begin + (lane << 2u); p < j4_end; p += step << 2u) {
-            mma::store_y4(out + out_off + p, nv);
+            idx_store_y4(out + out_off + p, nv);
         }
         j = j4_end;
     }
@@ -123,8 +149,8 @@ static __device__ __forceinline__ void idx_qt_store_pair(
     u32 k0 = j0 + (c << 3u) + (t << 1u);
     float neg = attn_neg_inf();
     if (k0 + 1u < j_end && ((out_off + k0) & 1ull) == 0ull) {
-        mma::store_y2(out + out_off + k0, (k0 < my_to) ? q0 : neg,
-                          (k0 + 1u < my_to) ? q1 : neg);
+        idx_store_y2(out + out_off + k0, (k0 < my_to) ? q0 : neg,
+                     (k0 + 1u < my_to) ? q1 : neg);
     } else {
         if (k0 < j_end) mma::store_y(out, out_off + k0, (k0 < my_to) ? q0 : neg);
         if (k0 + 1u < j_end) mma::store_y(out, out_off + k0 + 1u, (k0 + 1u < my_to) ? q1 : neg);
@@ -467,97 +493,91 @@ static __device__ __forceinline__ void idx_qt_fp8_score_pipe(
     const u8 tile[32][128], const u32 qa[2][4][4], const u32 q_sa[2], const float w_reg[2][2],
     u32 krow0, u32 krow1, u32 l_ch, u32 l_row7, float acc[8],
     mma::y_t* out, u64 out_off, u32 prev_j0, u32 j_end, u32 my_to, u32 g, u32 t) {
-    float s0[4][4] = {}, s1[4][4] = {};
-    u32 kb0[4], kb1[4], sw0 = (l_ch ^ l_row7) << 4u;
-    attn_ldm_x4(kb0, &tile[krow0][sw0]);
-    attn_ldm_x4(kb1, &tile[krow1][sw0]);
+    u32 kb[4];
     float p0, p1, p2, p3, q0, q1;
-    // ds = 0: interleave previous tile's first shuffle stage.
+    // Keys 0..15: overlap previous tile's reduction and store with MMAs.
     {
-        u32 sa0 = q_sa[0], sa1 = q_sa[1], sw_n = ((2u | l_ch) ^ l_row7) << 4u;
-        mma::mma_mx8(s0[0], qa[0][0], kb0, sa0, 0x7F7F7F7Fu);
-        mma::mma_mx8(s1[0], qa[1][0], kb0, sa1, 0x7F7F7F7Fu);
-        if constexpr (FLUSH_PREV) {
-            bool hi1 = (g & 1u) != 0u;
-            p0 = (hi1 ? acc[4] : acc[0]) + __shfl_xor_sync(0xFFFFFFFFu, hi1 ? acc[0] : acc[4], 4u);
-            p1 = (hi1 ? acc[5] : acc[1]) + __shfl_xor_sync(0xFFFFFFFFu, hi1 ? acc[1] : acc[5], 4u);
+        float s0[2][4] = {}, s1[2][4] = {};
+        attn_ldm_x4(kb, &tile[krow0][(l_ch ^ l_row7) << 4u]);
+        {
+            u32 sa0 = q_sa[0], sa1 = q_sa[1];
+            mma::mma_mx8(s0[0], qa[0][0], kb, sa0, 0x7F7F7F7Fu);
+            mma::mma_mx8(s1[0], qa[1][0], kb, sa1, 0x7F7F7F7Fu);
+            if constexpr (FLUSH_PREV) {
+                bool hi1 = (g & 1u) != 0u;
+                p0 = (hi1 ? acc[4] : acc[0]) + __shfl_xor_sync(0xFFFFFFFFu, hi1 ? acc[0] : acc[4], 4u);
+                p1 = (hi1 ? acc[5] : acc[1]) + __shfl_xor_sync(0xFFFFFFFFu, hi1 ? acc[1] : acc[5], 4u);
+            }
+            mma::mma_mx8(s0[1], qa[0][0], kb + 2u, sa0, 0x7F7F7F7Fu);
+            mma::mma_mx8(s1[1], qa[1][0], kb + 2u, sa1, 0x7F7F7F7Fu);
+            attn_ldm_x4(kb, &tile[krow0][((2u | l_ch) ^ l_row7) << 4u]);
+            if constexpr (FLUSH_PREV) {
+                bool hi1 = (g & 1u) != 0u;
+                p2 = (hi1 ? acc[6] : acc[2]) + __shfl_xor_sync(0xFFFFFFFFu, hi1 ? acc[2] : acc[6], 4u);
+                p3 = (hi1 ? acc[7] : acc[3]) + __shfl_xor_sync(0xFFFFFFFFu, hi1 ? acc[3] : acc[7], 4u);
+            }
         }
-        mma::mma_mx8(s0[1], qa[0][0], kb0 + 2u, sa0, 0x7F7F7F7Fu);
-        mma::mma_mx8(s1[1], qa[1][0], kb0 + 2u, sa1, 0x7F7F7F7Fu);
-        attn_ldm_x4(kb0, &tile[krow0][sw_n]);
-        if constexpr (FLUSH_PREV) {
-            bool hi1 = (g & 1u) != 0u;
-            p2 = (hi1 ? acc[6] : acc[2]) + __shfl_xor_sync(0xFFFFFFFFu, hi1 ? acc[2] : acc[6], 4u);
-            p3 = (hi1 ? acc[7] : acc[3]) + __shfl_xor_sync(0xFFFFFFFFu, hi1 ? acc[3] : acc[7], 4u);
+        {
+            u32 sa0 = q_sa[0] >> 8u, sa1 = q_sa[1] >> 8u;
+            mma::mma_mx8(s0[0], qa[0][1], kb, sa0, 0x7F7F7F7Fu);
+            mma::mma_mx8(s1[0], qa[1][1], kb, sa1, 0x7F7F7F7Fu);
+            if constexpr (FLUSH_PREV) {
+                bool hi2 = (g & 2u) != 0u;
+                q0 = (hi2 ? p2 : p0) + __shfl_xor_sync(0xFFFFFFFFu, hi2 ? p0 : p2, 8u);
+                q1 = (hi2 ? p3 : p1) + __shfl_xor_sync(0xFFFFFFFFu, hi2 ? p1 : p3, 8u);
+            }
+            mma::mma_mx8(s0[1], qa[0][1], kb + 2u, sa0, 0x7F7F7F7Fu);
+            mma::mma_mx8(s1[1], qa[1][1], kb + 2u, sa1, 0x7F7F7F7Fu);
+            attn_ldm_x4(kb, &tile[krow0][((4u | l_ch) ^ l_row7) << 4u]);
+            if constexpr (FLUSH_PREV) {
+                q0 += __shfl_xor_sync(0xFFFFFFFFu, q0, 16u);
+                q1 += __shfl_xor_sync(0xFFFFFFFFu, q1, 16u);
+            }
         }
-        mma::mma_mx8(s0[2], qa[0][0], kb1, sa0, 0x7F7F7F7Fu);
-        mma::mma_mx8(s1[2], qa[1][0], kb1, sa1, 0x7F7F7F7Fu);
-        mma::mma_mx8(s0[3], qa[0][0], kb1 + 2u, sa0, 0x7F7F7F7Fu);
-        mma::mma_mx8(s1[3], qa[1][0], kb1 + 2u, sa1, 0x7F7F7F7Fu);
-        attn_ldm_x4(kb1, &tile[krow1][sw_n]);
+        {
+            u32 sa0 = q_sa[0] >> 16u, sa1 = q_sa[1] >> 16u;
+            mma::mma_mx8(s0[0], qa[0][2], kb, sa0, 0x7F7F7F7Fu);
+            mma::mma_mx8(s1[0], qa[1][2], kb, sa1, 0x7F7F7F7Fu);
+            if constexpr (FLUSH_PREV) idx_qt_store_pair(out, out_off, prev_j0, j_end, my_to, g, t, q0, q1);
+            mma::mma_mx8(s0[1], qa[0][2], kb + 2u, sa0, 0x7F7F7F7Fu);
+            mma::mma_mx8(s1[1], qa[1][2], kb + 2u, sa1, 0x7F7F7F7Fu);
+            attn_ldm_x4(kb, &tile[krow0][((6u | l_ch) ^ l_row7) << 4u]);
+        }
+        {
+            u32 sa0 = q_sa[0] >> 24u, sa1 = q_sa[1] >> 24u;
+            float w00 = w_reg[0][0], w01 = w_reg[0][1], w10 = w_reg[1][0], w11 = w_reg[1][1];
+            mma::mma_mx8(s0[0], qa[0][3], kb, sa0, 0x7F7F7F7Fu);
+            mma::mma_mx8(s1[0], qa[1][3], kb, sa1, 0x7F7F7F7Fu);
+            mma::mma_mx8(s0[1], qa[0][3], kb + 2u, sa0, 0x7F7F7F7Fu);
+            acc[0] = fmaxf(s0[0][0], 0.f) * w00 + fmaxf(s0[0][2], 0.f) * w01;
+            acc[1] = fmaxf(s0[0][1], 0.f) * w00 + fmaxf(s0[0][3], 0.f) * w01;
+            mma::mma_mx8(s1[1], qa[1][3], kb + 2u, sa1, 0x7F7F7F7Fu);
+            attn_ldm_x4(kb, &tile[krow1][(l_ch ^ l_row7) << 4u]);
+            idx_relu_accum(acc + 0u, s1[0], w10, w11);
+            acc[2] = fmaxf(s0[1][0], 0.f) * w00 + fmaxf(s0[1][2], 0.f) * w01;
+            acc[3] = fmaxf(s0[1][1], 0.f) * w00 + fmaxf(s0[1][3], 0.f) * w01;
+            idx_relu_accum(acc + 2u, s1[1], w10, w11);
+        }
     }
-    // ds = 1: interleave remaining warp reduction shuffles.
+    // Keys 16..31: reuse accumulator registers.
     {
-        u32 sa0 = q_sa[0] >> 8u, sa1 = q_sa[1] >> 8u, sw_n = ((4u | l_ch) ^ l_row7) << 4u;
-        mma::mma_mx8(s0[0], qa[0][1], kb0, sa0, 0x7F7F7F7Fu);
-        mma::mma_mx8(s1[0], qa[1][1], kb0, sa1, 0x7F7F7F7Fu);
-        if constexpr (FLUSH_PREV) {
-            bool hi2 = (g & 2u) != 0u;
-            q0 = (hi2 ? p2 : p0) + __shfl_xor_sync(0xFFFFFFFFu, hi2 ? p0 : p2, 8u);
-            q1 = (hi2 ? p3 : p1) + __shfl_xor_sync(0xFFFFFFFFu, hi2 ? p1 : p3, 8u);
+        float s0[2][4] = {}, s1[2][4] = {};
+#pragma unroll
+        for (u32 ds = 0u; ds < 4u; ds++) {
+            u32 sa0 = q_sa[0] >> (ds << 3u), sa1 = q_sa[1] >> (ds << 3u);
+            mma::mma_mx8(s0[0], qa[0][ds], kb, sa0, 0x7F7F7F7Fu);
+            mma::mma_mx8(s1[0], qa[1][ds], kb, sa1, 0x7F7F7F7Fu);
+            mma::mma_mx8(s0[1], qa[0][ds], kb + 2u, sa0, 0x7F7F7F7Fu);
+            mma::mma_mx8(s1[1], qa[1][ds], kb + 2u, sa1, 0x7F7F7F7Fu);
+            if (ds < 3u) attn_ldm_x4(kb, &tile[krow1][((((ds + 1u) << 1u) | l_ch) ^ l_row7) << 4u]);
         }
-        mma::mma_mx8(s0[1], qa[0][1], kb0 + 2u, sa0, 0x7F7F7F7Fu);
-        mma::mma_mx8(s1[1], qa[1][1], kb0 + 2u, sa1, 0x7F7F7F7Fu);
-        attn_ldm_x4(kb0, &tile[krow0][sw_n]);
-        if constexpr (FLUSH_PREV) {
-            q0 += __shfl_xor_sync(0xFFFFFFFFu, q0, 16u);
-            q1 += __shfl_xor_sync(0xFFFFFFFFu, q1, 16u);
-        }
-        mma::mma_mx8(s0[2], qa[0][1], kb1, sa0, 0x7F7F7F7Fu);
-        mma::mma_mx8(s1[2], qa[1][1], kb1, sa1, 0x7F7F7F7Fu);
-        mma::mma_mx8(s0[3], qa[0][1], kb1 + 2u, sa0, 0x7F7F7F7Fu);
-        mma::mma_mx8(s1[3], qa[1][1], kb1 + 2u, sa1, 0x7F7F7F7Fu);
-        attn_ldm_x4(kb1, &tile[krow1][sw_n]);
-    }
-    // ds = 2: overlap previous tile's output store with MMAs.
-    {
-        u32 sa0 = q_sa[0] >> 16u, sa1 = q_sa[1] >> 16u, sw_n = ((6u | l_ch) ^ l_row7) << 4u;
-        mma::mma_mx8(s0[0], qa[0][2], kb0, sa0, 0x7F7F7F7Fu);
-        mma::mma_mx8(s1[0], qa[1][2], kb0, sa1, 0x7F7F7F7Fu);
-        if constexpr (FLUSH_PREV) idx_qt_store_pair(out, out_off, prev_j0, j_end, my_to, g, t, q0, q1);
-        mma::mma_mx8(s0[1], qa[0][2], kb0 + 2u, sa0, 0x7F7F7F7Fu);
-        mma::mma_mx8(s1[1], qa[1][2], kb0 + 2u, sa1, 0x7F7F7F7Fu);
-        attn_ldm_x4(kb0, &tile[krow0][sw_n]);
-        mma::mma_mx8(s0[2], qa[0][2], kb1, sa0, 0x7F7F7F7Fu);
-        mma::mma_mx8(s1[2], qa[1][2], kb1, sa1, 0x7F7F7F7Fu);
-        mma::mma_mx8(s0[3], qa[0][2], kb1 + 2u, sa0, 0x7F7F7F7Fu);
-        mma::mma_mx8(s1[3], qa[1][2], kb1 + 2u, sa1, 0x7F7F7F7Fu);
-        attn_ldm_x4(kb1, &tile[krow1][sw_n]);
-    }
-    // ds = 3: overwrite acc in place with peeled ReLU.
-    {
-        u32 sa0 = q_sa[0] >> 24u, sa1 = q_sa[1] >> 24u;
         float w00 = w_reg[0][0], w01 = w_reg[0][1], w10 = w_reg[1][0], w11 = w_reg[1][1];
-        mma::mma_mx8(s0[0], qa[0][3], kb0, sa0, 0x7F7F7F7Fu);
-        mma::mma_mx8(s1[0], qa[1][3], kb0, sa1, 0x7F7F7F7Fu);
-        mma::mma_mx8(s0[1], qa[0][3], kb0 + 2u, sa0, 0x7F7F7F7Fu);
-        acc[0] = fmaxf(s0[0][0], 0.f) * w00 + fmaxf(s0[0][2], 0.f) * w01;
-        acc[1] = fmaxf(s0[0][1], 0.f) * w00 + fmaxf(s0[0][3], 0.f) * w01;
-        mma::mma_mx8(s1[1], qa[1][3], kb0 + 2u, sa1, 0x7F7F7F7Fu);
-        idx_relu_accum(acc + 0u, s1[0], w10, w11);
-        mma::mma_mx8(s0[2], qa[0][3], kb1, sa0, 0x7F7F7F7Fu);
-        acc[2] = fmaxf(s0[1][0], 0.f) * w00 + fmaxf(s0[1][2], 0.f) * w01;
-        acc[3] = fmaxf(s0[1][1], 0.f) * w00 + fmaxf(s0[1][3], 0.f) * w01;
-        mma::mma_mx8(s1[2], qa[1][3], kb1, sa1, 0x7F7F7F7Fu);
-        idx_relu_accum(acc + 2u, s1[1], w10, w11);
-        mma::mma_mx8(s0[3], qa[0][3], kb1 + 2u, sa0, 0x7F7F7F7Fu);
-        acc[4] = fmaxf(s0[2][0], 0.f) * w00 + fmaxf(s0[2][2], 0.f) * w01;
-        acc[5] = fmaxf(s0[2][1], 0.f) * w00 + fmaxf(s0[2][3], 0.f) * w01;
-        mma::mma_mx8(s1[3], qa[1][3], kb1 + 2u, sa1, 0x7F7F7F7Fu);
-        idx_relu_accum(acc + 4u, s1[2], w10, w11);
-        acc[6] = fmaxf(s0[3][0], 0.f) * w00 + fmaxf(s0[3][2], 0.f) * w01;
-        acc[7] = fmaxf(s0[3][1], 0.f) * w00 + fmaxf(s0[3][3], 0.f) * w01;
-        idx_relu_accum(acc + 6u, s1[3], w10, w11);
+        acc[4] = fmaxf(s0[0][0], 0.f) * w00 + fmaxf(s0[0][2], 0.f) * w01;
+        acc[5] = fmaxf(s0[0][1], 0.f) * w00 + fmaxf(s0[0][3], 0.f) * w01;
+        idx_relu_accum(acc + 4u, s1[0], w10, w11);
+        acc[6] = fmaxf(s0[1][0], 0.f) * w00 + fmaxf(s0[1][2], 0.f) * w01;
+        acc[7] = fmaxf(s0[1][1], 0.f) * w00 + fmaxf(s0[1][3], 0.f) * w01;
+        idx_relu_accum(acc + 6u, s1[1], w10, w11);
     }
 }
 static __device__ __forceinline__ void idx_qtile_fp8_subtile(

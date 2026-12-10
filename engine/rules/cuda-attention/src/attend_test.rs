@@ -368,7 +368,7 @@ fn indexer_graph() -> Graph {
 fn indexer_knobs() {
     let (g, base) = (indexer_graph(), kept_dev(FP8_FORM));
     let mut opt = base.clone();
-    for s in ["fp8_q=0", "min_blocks=2", "qt_min_blocks=3"] {
+    for s in ["fp8_q=0", "min_blocks=2", "qt_min_blocks=3", "store_cs=1"] {
         opt = with_knob(opt, &format!("fast_indexer:{s}"));
     }
     for (r, qt, mac) in [
@@ -380,7 +380,9 @@ fn indexer_knobs() {
         assert_eq!(e0, format!("tessera_indexer_{qt}mx8"));
         let fp8 = d[0].kernel.source().entry().to_owned();
         assert_eq!(fp8, format!("tessera_indexer_{qt}fp8"));
-        assert!(draft_cuda_text(&d[0]).contains(&format!("#define {mac}")));
+        let text = draft_cuda_text(&d[0]);
+        assert!(text.contains(&format!("#define {mac}")));
+        assert!(text.contains("#define IDX_STORE_CS 1"));
     }
 }
 

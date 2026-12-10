@@ -746,21 +746,17 @@ fn idx_kv_entry(kv: &str, qt: bool, fp8_q: bool, heads: usize, dim: usize) -> Op
     emits = idx_emits,
     needs = idx_needs(self),
     order = Order::PerConfig,
-    source = attend_entry(
-        self.entry,
-        false,
-        io_defs(
-            match self.qt {
-                true => self.qt_min_blocks.map(|v| ("IDX_QT_MIN_BLOCKS", v as usize)),
-                false => self.min_blocks.map(|v| ("IDX_MIN_BLOCKS", v as usize)),
-            },
-            self.x_bf16,
-            self.y_bf16,
-            self.o_bf16,
-        ),
-    ),
+    source = {
+        let mb = if self.qt {
+            self.qt_min_blocks.map(|v| ("IDX_QT_MIN_BLOCKS", v as usize))
+        } else {
+            self.min_blocks.map(|v| ("IDX_MIN_BLOCKS", v as usize))
+        };
+        let defs = mb.into_iter().chain(self.store_cs.then_some(("IDX_STORE_CS", 1)));
+        attend_entry(self.entry, false, io_defs(defs, self.x_bf16, self.y_bf16, self.o_bf16))
+    },
     launches = idx_launches,
-    load = idx_load, load_key = tessera_lower::load_key(((self.rows, self.out_keys, self.keys, self.context, self.kept.name(), self.heads), (self.dim, self.masked, self.qt, self.tile_keys, self.min_blocks, self.qt_min_blocks), (self.k_form.name(), self.entry, self.x_bf16, self.y_bf16))),
+    load = idx_load, load_key = tessera_lower::load_key(((self.rows, self.out_keys, self.keys, self.context, self.kept.name(), self.heads), (self.dim, self.masked, self.qt, self.tile_keys, self.min_blocks, self.qt_min_blocks), (self.k_form.name(), self.entry, self.x_bf16, self.y_bf16, self.store_cs))),
     unproven,
 )]
 struct FastIndexer {
@@ -779,6 +775,7 @@ struct FastIndexer {
     x_bf16: bool,
     y_bf16: bool,
     o_bf16: bool,
+    store_cs: bool,
     k_form: &'static dyn Stored,
     entry: &'static str,
 }
@@ -987,6 +984,7 @@ fn check_indexer(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         x_bf16,
         y_bf16,
         o_bf16,
+        store_cs: tune.store_cs() != 0,
         k_form: k_node.form,
         entry,
     };

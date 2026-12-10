@@ -75,11 +75,13 @@ tessera_registry::knob_table! {
     large_tile_keys = 256, knob 16..=4096;
     qt_tile_keys, knob 32..=4096, dynamic;
     fp8_q = 1, knob 0..=1;
+    store_cs = 0, knob 0..=1;
     qt_bf16_min_rows = 1, chip "sm_121";
     qt_wave = 96, chip "sm_121";
     qt_wave = 48, rows 9..=32, chip "sm_121";
     qt_mid_tile = 4096, rows 1024..=65536, chip "sm_121";
     qt_long_tile = 4096, rows 1024..=65536, chip "sm_121";
+    store_cs = 1, rows 128..=65536, chip "sm_121";
 }
 
 #[derive(Clone, Copy)]
