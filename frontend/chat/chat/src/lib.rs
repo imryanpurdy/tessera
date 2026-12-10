@@ -3,20 +3,23 @@
 mod config;
 #[cfg(test)]
 mod config_test;
-mod kimi;
-#[cfg(test)]
-mod kimi_test;
 mod marks;
 #[cfg(test)]
 mod marks_test;
+mod native;
 mod pyfloat;
 mod response;
 mod template;
 
 pub use config::ChatSettings;
-pub use marks::{EDGE_MARK, PLAIN_MARK};
+pub use marks::{EDGE_MARK, Marks, PLAIN_MARK};
+pub use native::{RENDERERS, Renderer, Signs};
+pub use response::{FORMATS, Format, escape_attr, pick as pick_format};
 pub use response::{Markers, ResponseEvent, ResponseParser, ResponseStream, repair_tool_args};
+#[doc(hidden)]
+pub use scattered_collect::declarative::scatter;
 pub use template::{FunctionCall, Message, MessagePart, RenderOptions, Template, ToolCall};
+pub use template::{compact, sort_json, spaced};
 
 use std::error::Error;
 use std::path::Path;
@@ -96,7 +99,7 @@ pub(crate) fn zero(effort: &str) -> bool {
 
 /// How a template interprets `reasoning_effort` and `enable_thinking`.
 #[derive(Clone, Copy, Default)]
-pub(crate) enum EffortStyle {
+pub enum EffortStyle {
     #[default]
     Plain,
     None,
@@ -137,7 +140,7 @@ impl EffortStyle {
         }
     }
 
-    pub(crate) fn resolve(
+    pub fn resolve(
         self,
         think: Option<bool>,
         effort: Option<&str>,

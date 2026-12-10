@@ -3,7 +3,7 @@
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use tessera_chat::Message;
+use tessera_chat::{Markers, Message};
 
 fn default_true() -> bool {
     true
@@ -180,19 +180,10 @@ pub struct ParserCase {
     pub error: bool,
     pub none: bool,
     pub supports_tools: Option<bool>,
-    pub markers: Option<WantMarkers>,
+    pub markers: Option<Markers<Vec<String>>>,
     pub starts_thinking: Vec<(String, bool)>,
     pub call_prefix: Vec<PrefixCheck>,
     pub thinking_off: Vec<ThinkingOffCheck>,
-}
-
-#[derive(Default, Debug, Deserialize, PartialEq)]
-#[serde(default, deny_unknown_fields)]
-pub struct WantMarkers {
-    pub think_open: Vec<String>,
-    pub think_close: Vec<String>,
-    pub call_open: Vec<String>,
-    pub call_close: Vec<String>,
 }
 
 #[derive(Default, Deserialize)]

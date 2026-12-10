@@ -3,8 +3,6 @@
 mod call;
 mod closer;
 mod formats;
-#[cfg(test)]
-mod formats_test;
 mod json;
 mod pattern;
 #[cfg(test)]
@@ -22,7 +20,7 @@ use spec::{BlockSpec, Body, ConfigFile, Opener, StringArgs};
 use std::error::Error;
 use std::sync::Arc;
 
-pub use formats::Markers;
+pub use formats::{FORMATS, Format, Markers, escape_attr, pick};
 pub use json::repair_tool_args;
 pub use reply::ResponseStream;
 

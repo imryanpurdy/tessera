@@ -2183,6 +2183,9 @@ dependencies = [
  "tessera-bundle-dense",
  "tessera-bundle-draft",
  "tessera-bundle-moe",
+ "tessera-chat",
+ "tessera-chat-formats",
+ "tessera-chat-kimi",
  "tessera-checkpoint",
  "tessera-engine",
  "tessera-overlay",
@@ -2213,6 +2216,7 @@ dependencies = [
  "serde_json",
  "tessera-bundle-core",
  "tessera-chat",
+ "tessera-chat-formats",
  "tessera-checkpoint",
  "tessera-engine",
  "tessera-testkit",
@@ -2273,14 +2277,32 @@ name = "tessera-chat"
 version = "0.1.0"
 dependencies = [
  "fancy-regex",
- "include_dir",
  "jiff",
  "minijinja",
  "minijinja-contrib",
+ "scattered-collect",
  "serde",
  "serde_json",
  "sha2",
+ "tessera-chat-formats",
+ "tessera-chat-kimi",
  "tessera-testkit",
+]
+
+[[package]]
+name = "tessera-chat-formats"
+version = "0.1.0"
+dependencies = [
+ "tessera-chat",
+]
+
+[[package]]
+name = "tessera-chat-kimi"
+version = "0.1.0"
+dependencies = [
+ "minijinja",
+ "serde_json",
+ "tessera-chat",
 ]
 
 [[package]]

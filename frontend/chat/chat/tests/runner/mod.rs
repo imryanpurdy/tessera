@@ -6,7 +6,7 @@ pub mod spec;
 use serde_json::{Value, json};
 use spec::{
     Case, CaseFile, CheckEffortCase, ChooseEffortCase, ParseCase, ParseWant, ParserCase,
-    ParserSpec, PrefixCheck, RenderCase, SplitMode, WantCall, WantMarkers,
+    ParserSpec, PrefixCheck, RenderCase, SplitMode, WantCall,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
@@ -232,7 +232,7 @@ fn build_parser(
             set,
             inherit,
         } => {
-            let dir = ctx.root.join("../../fixtures/hf").join(name);
+            let dir = ctx.root.join("../../../fixtures/hf").join(name);
             let mut text = std::fs::read_to_string(dir.join("tokenizer_config.json"))
                 .map_err(|e| format!("{name}: {e}"))?;
             if let Some([from, to]) = replace {
@@ -524,7 +524,7 @@ fn run_parser(ctx: &mut FileCtx<'_>, case: &ParserCase) -> Result<(), String> {
     if let Some(want) = &case.markers {
         let m = parser.markers();
         let owned = |v: Vec<&str>| v.into_iter().map(str::to_string).collect();
-        let got = WantMarkers {
+        let got = tessera_chat::Markers {
             think_open: owned(m.think_open),
             think_close: owned(m.think_close),
             call_open: owned(m.call_open),
@@ -614,7 +614,7 @@ fn run_check_effort(ctx: &mut FileCtx<'_>, case: &CheckEffortCase) -> Result<(),
 }
 
 fn load_hf_chat(root: &Path, name: &str) -> Result<Chat, String> {
-    let dir = root.join("../../fixtures/hf").join(name);
+    let dir = root.join("../../../fixtures/hf").join(name);
     let text = std::fs::read_to_string(dir.join("tokenizer_config.json"))
         .map_err(|e| format!("{name}: {e}"))?;
     Chat::from_config(&dir, &text).map_err(|e| e.to_string())
@@ -626,7 +626,7 @@ fn read_file(root: &Path, dir: &str, name: &str) -> Result<String, String> {
 }
 
 fn read_format(root: &Path, name: &str) -> Result<Value, String> {
-    let text = read_file(root, "formats", &format!("{name}.json"))?;
+    let text = read_file(root, "../formats", &format!("{name}.json"))?;
     serde_json::from_str(&text).map_err(|e| format!("{name}.json: {e}"))
 }
 

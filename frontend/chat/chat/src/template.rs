@@ -260,12 +260,12 @@ impl Formatter for JsonFmt<'_> {
 }
 
 /// `value` as JSON text with Python's spacing.
-pub(crate) fn spaced(value: &serde_json::Value) -> String {
+pub fn spaced(value: &serde_json::Value) -> String {
     format_json(value, b", ", b": ")
 }
 
 /// `value` as compact JSON text with Python's float spelling.
-pub(crate) fn compact(value: &serde_json::Value) -> String {
+pub fn compact(value: &serde_json::Value) -> String {
     format_json(value, b",", b":")
 }
 
@@ -278,7 +278,7 @@ fn format_json(value: &serde_json::Value, item: &[u8], key: &[u8]) -> String {
 }
 
 /// Sorts all JSON object keys lexicographically.
-pub(crate) fn sort_json(value: &mut serde_json::Value) {
+pub fn sort_json(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Array(items) => {
             for item in items {
@@ -537,7 +537,7 @@ pub(crate) struct Flags {
 
 pub(crate) enum Kind {
     Jinja(Box<Environment<'static>>),
-    KimiK3,
+    Native(&'static dyn crate::Renderer),
 }
 
 pub struct Template {
@@ -643,15 +643,16 @@ impl Template {
                     .with_tokens(c.bos_token, c.eos_token)
                     .marking(c.class.as_deref()),
             ),
-            None if c.kimi_k3 => Some(Self::kimi_k3().with_tokens(c.bos_token, c.eos_token)),
-            None => None,
+            None => c
+                .native
+                .map(|r| Self::native(r).with_tokens(c.bos_token, c.eos_token)),
         })
     }
 
     /// Whether the template source contains `text`.
     pub fn mentions(&self, text: &str) -> bool {
         match &self.kind {
-            Kind::KimiK3 => crate::kimi::MARKERS.contains(text),
+            Kind::Native(r) => r.mentions(text),
             Kind::Jinja(env) => env.get_template("chat").is_ok_and(|t| {
                 let src = t.source();
                 src.contains(text)
@@ -688,9 +689,9 @@ impl Template {
         messages: &[Message],
         options: &RenderOptions<'_>,
     ) -> Result<String, minijinja::Error> {
-        if matches!(self.kind, Kind::KimiK3) {
+        if let Kind::Native(r) = self.kind {
             let messages = self.prepared(messages, options.tools)?;
-            return crate::kimi::render(&messages, options, self.flags.effort, self.marks.as_ref());
+            return r.render(&messages, options, self.marks.as_ref());
         }
         let marked = self.apply_marks(messages, options)?;
         let messages = marked.as_ref().map_or(messages, |m| m.0.as_slice());
@@ -739,7 +740,7 @@ impl Template {
             };
             if marks == n {
                 let order = match self.kind {
-                    Kind::KimiK3 => crate::kimi::image_order(messages),
+                    Kind::Native(r) => r.image_order(messages),
                     Kind::Jinja(_) => (0..n).collect(),
                 };
                 return Ok((rendered, order));
@@ -769,8 +770,9 @@ impl Template {
         messages: &[Message],
         options: &RenderOptions<'_>,
     ) -> Result<String, minijinja::Error> {
-        let Kind::Jinja(env) = &self.kind else {
-            return crate::kimi::render(messages, options, self.flags.effort, self.marks.as_ref());
+        let env = match &self.kind {
+            Kind::Jinja(env) => env,
+            Kind::Native(r) => return r.render(messages, options, self.marks.as_ref()),
         };
         let template = env.get_template("chat")?;
         let shown: Vec<Shown<'_>> = messages

@@ -232,7 +232,10 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="frontend/bundle/dense">dense/</a></td><td>tessera-bundle-dense</td><td>Dense decoder families, GGUF files and step taps</td></tr>
 <tr><td>&emsp;&emsp;<a href="frontend/bundle/draft">draft/</a></td><td>tessera-bundle-draft</td><td>Draft models that speculate for a target model</td></tr>
 <tr><td>&emsp;&emsp;<a href="frontend/bundle/moe">moe/</a></td><td>tessera-bundle-moe</td><td>Latent-attention and routed-expert families</td></tr>
-<tr><td>&emsp;<a href="frontend/chat">chat/</a></td><td>tessera-chat</td><td>Chat templates and the replies a model writes back</td></tr>
+<tr><td colspan="3">&emsp;<a href="frontend/chat"><b>chat/</b></a></td></tr>
+<tr><td>&emsp;&emsp;<a href="frontend/chat/chat">chat/</a></td><td>tessera-chat</td><td>Chat templates and the replies a model writes back</td></tr>
+<tr><td>&emsp;&emsp;<a href="frontend/chat/formats">formats/</a></td><td>tessera-chat-formats</td><td>Built-in reply formats for model families</td></tr>
+<tr><td>&emsp;&emsp;<a href="frontend/chat/kimi">kimi/</a></td><td>tessera-chat-kimi</td><td>Kimi K3 chat renderer and reply format</td></tr>
 <tr><td>&emsp;<a href="frontend/checkpoint">checkpoint/</a></td><td>tessera-checkpoint</td><td>Reads weights from safetensors files</td></tr>
 <tr><td>&emsp;<a href="frontend/cli">cli/</a></td><td>tessera-cli</td><td>Installs the tesserax command from the tessera-command release it names</td></tr>
 <tr><td>&emsp;<a href="frontend/comm">comm/</a></td><td>tessera-frontend-comm</td><td>Joins ranks over TCP or a shared file for the engine</td></tr>

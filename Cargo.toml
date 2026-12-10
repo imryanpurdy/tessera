@@ -21,6 +21,9 @@ members = [
     "frontend/bundle/dense",
     "frontend/bundle/draft",
     "frontend/bundle/moe",
+    "frontend/chat/chat",
+    "frontend/chat/formats",
+    "frontend/chat/kimi",
     "tools/calibrate",
     "tools/hessians",
     "tools/inspect",
@@ -30,8 +33,8 @@ members = [
     "tools/ranks",
     "tools/references",
 ]
-# This directory holds crates and is not one.
-exclude = ["frontend/bundle"]
+# These directories hold crates and are not crates.
+exclude = ["frontend/bundle", "frontend/chat"]
 
 [workspace.package]
 edition = "2024"
@@ -42,7 +45,9 @@ repository = "https://github.com/kindlingai/tessera"
 # Every crate here, so members name each other without paths.
 [workspace.dependencies]
 tessera-calibrate = { path = "tools/calibrate" }
-tessera-chat = { path = "frontend/chat" }
+tessera-chat = { path = "frontend/chat/chat" }
+tessera-chat-formats = { path = "frontend/chat/formats" }
+tessera-chat-kimi = { path = "frontend/chat/kimi" }
 tessera-command = { path = "frontend/command" }
 tessera-checkpoint = { path = "frontend/checkpoint" }
 tessera-codegen = { path = "engine/plan/codegen" }

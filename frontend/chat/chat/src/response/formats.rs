@@ -3,7 +3,7 @@
 use super::call::json_wrapper_keys;
 use super::{BlockSpec, Body, Opener, ResponseParser};
 use crate::template::Template;
-use include_dir::{Dir, include_dir};
+use scattered_collect::declarative::gather;
 use serde::Deserialize;
 use std::error::Error;
 
@@ -14,26 +14,55 @@ struct Needs {
     requires: Vec<String>,
 }
 
-/// One JSON file per built-in format, keyed by file stem.
-static FORMATS: Dir = include_dir!("$CARGO_MANIFEST_DIR/formats");
+/// A built-in reply format: its name and its JSON text.
+pub struct Format {
+    pub name: &'static str,
+    pub json: &'static str,
+}
+
+gather! {
+    /// Every registered built-in reply format.
+    #[gather]
+    pub static FORMATS: scattered_collect::ScatteredSlice<Format>;
+}
+
+/// Registers a built-in reply format: name, then JSON text.
+#[macro_export]
+macro_rules! reply_format {
+    ($name:literal, $json:expr) => {
+        const _: () = {
+            $crate::scatter! {
+                #[scatter($crate::FORMATS)]
+                static FORMAT: $crate::Format = $crate::Format {
+                    name: $name,
+                    json: $json,
+                };
+            }
+        };
+    };
+}
+
+/// Escapes `&` and `"` for XTML attribute values.
+pub fn escape_attr(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
 
 /// The first format `chat` writes. Longer `requires` lists go first.
-pub(super) fn pick(
+pub fn pick(
     chat: &Template,
 ) -> Result<Option<(&'static str, ResponseParser)>, Box<dyn Error + Send + Sync>> {
     let mut formats = Vec::new();
-    for file in FORMATS.files() {
-        let Some(name) = file.path().file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if file.path().extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let json = file
-            .contents_utf8()
-            .ok_or_else(|| format!("formats/{}: not utf-8", file.path().display()))?;
-        let needs: Needs = serde_json::from_str(json)?;
-        formats.push((needs.requires, name, json));
+    for format in FORMATS.iter() {
+        let needs: Needs = serde_json::from_str(format.json)?;
+        formats.push((needs.requires, format.name, format.json));
     }
     formats.sort_by_key(|(requires, name, _)| (std::cmp::Reverse(requires.len()), *name));
     for (requires, name, json) in formats {
@@ -51,7 +80,8 @@ pub(super) fn pick(
 }
 
 /// Something for each marker that opens or closes a block.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Markers<T> {
     pub think_open: T,
     pub think_close: T,
@@ -156,7 +186,7 @@ impl ResponseParser {
         };
         if let Some(tmpl) = &block.call_prefix {
             let shown = if block.xtml_attrs() {
-                crate::kimi::escape_attr(name)
+                escape_attr(name)
             } else {
                 name.to_string()
             };

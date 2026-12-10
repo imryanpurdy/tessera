@@ -1,8 +1,10 @@
 //! Checks Kimi K3 XTML chat rendering, marking, and response parsing.
 
-use crate::{Chat, FunctionCall, Message, MessagePart, RenderOptions, ResponseEvent, ToolCall};
 use serde_json::{Value, json};
 use std::path::Path;
+use tessera_chat::{
+    Chat, FunctionCall, Message, MessagePart, RenderOptions, ResponseEvent, ToolCall,
+};
 
 fn kimi_config() -> String {
     json!({
@@ -136,10 +138,10 @@ fn render_xtml() {
     let parser = chat.response.as_ref().unwrap().clone();
     assert!(parser.supports_tools());
     assert_eq!(
-        crate::ChatSettings::read(Path::new(""), &kimi_config())
+        tessera_chat::ChatSettings::read(Path::new(""), &kimi_config())
             .unwrap()
             .templated_eos(),
-        Some("<|end_of_msg|>")
+        Some(crate::kimi::END_OF_MSG)
     );
     let tools = [
         json!({"type": "function", "function": {"name": "get_weather", "parameters": {"b": 1, "a": 2}}}),

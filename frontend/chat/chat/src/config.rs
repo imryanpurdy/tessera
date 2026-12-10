@@ -1,5 +1,6 @@
 //! Chat settings read from `tokenizer_config.json`.
 
+use crate::{Renderer, Signs};
 use serde::Deserialize;
 use serde_json::Value;
 use std::error::Error;
@@ -53,30 +54,8 @@ pub struct ChatSettings {
     pub bos_token: Option<String>,
     pub eos_token: Option<String>,
     pub class: Option<String>,
-    pub kimi_k3: bool,
-}
-
-fn is_kimi_k3(
-    dir: &Path,
-    added: Option<&Value>,
-    auto_map: Option<&Value>,
-    class: Option<&str>,
-) -> bool {
-    let Some(map) = added.and_then(Value::as_object) else {
-        return false;
-    };
-    let has_tokens = crate::kimi::TOKENS.iter().all(|want| {
-        map.values().any(|tok| {
-            tok.as_str() == Some(*want) || tok.get("content").and_then(Value::as_str) == Some(*want)
-        })
-    });
-    if !has_tokens {
-        return false;
-    }
-    let auto_kimi = auto_map
-        .and_then(|m| m.get("AutoTokenizer"))
-        .is_some_and(|v| v.to_string().contains("tokenization_kimi"));
-    auto_kimi || class == Some("TikTokenTokenizer") || dir.join("encoding_k3.py").is_file()
+    /// The native renderer, when no Jinja template is given.
+    pub native: Option<&'static dyn Renderer>,
 }
 
 impl ChatSettings {
@@ -94,26 +73,29 @@ impl ChatSettings {
                 .or_else(|| read(Path::new("tokenizer-compat/chat_template.jinja"))),
         };
         let class = raw.tokenizer_class.as_ref().and_then(Value::as_str);
-        let kimi_k3 = source.is_none()
-            && is_kimi_k3(
-                dir,
-                raw.added_tokens_decoder.as_ref(),
-                raw.auto_map.as_ref(),
-                class,
-            );
+        let signs = Signs {
+            dir,
+            added: raw.added_tokens_decoder.as_ref(),
+            auto_map: raw.auto_map.as_ref(),
+            class,
+        };
+        let native = match source {
+            Some(_) => None,
+            None => crate::native::detect(&signs)?,
+        };
         Ok(Self {
             source,
             bos_token: raw.bos_token.map(SpecialToken::text),
             eos_token: raw.eos_token.map(SpecialToken::text),
             class: class.map(str::to_owned),
-            kimi_k3,
+            native,
         })
     }
 
     /// The end token, when a chat template is also given.
     pub fn templated_eos(&self) -> Option<&str> {
-        if self.kimi_k3 {
-            return Some(crate::kimi::END_OF_MSG);
+        if let Some(renderer) = self.native {
+            return Some(renderer.end_token());
         }
         self.eos_token.as_deref().filter(|_| self.source.is_some())
     }

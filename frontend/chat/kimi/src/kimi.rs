@@ -1,32 +1,12 @@
 //! Kimi K3 XTML chat renderer, matching `encoding_k3.py`.
 
-use crate::EffortStyle;
-use crate::marks::{EDGE_MARK, Marks};
-use crate::template::{
-    Flags, Kind, Message, MessagePart, RenderOptions, Template, ToolCall, compact, spaced,
-};
 use minijinja::{Error, ErrorKind};
 use serde_json::Value;
 use std::collections::HashMap;
-
-impl Template {
-    /// Native Kimi K3 XTML template.
-    pub fn kimi_k3() -> Self {
-        let mut flags = Flags::default();
-        flags.effort = EffortStyle::Off {
-            medium: false,
-            max: None,
-        };
-        Self {
-            kind: Kind::KimiK3,
-            bos_token: None,
-            eos_token: None,
-            flags,
-            keeps_data: true,
-            marks: None,
-        }
-    }
-}
+use tessera_chat::{
+    EDGE_MARK, EffortStyle, Marks, Message, MessagePart, RenderOptions, ToolCall, compact,
+    escape_attr, spaced,
+};
 
 const OPEN: &str = "<|open|>";
 const CLOSE: &str = "<|close|>";
@@ -50,19 +30,6 @@ pub(crate) const MARKERS: &str = concat!(
 
 fn bad(msg: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidOperation, msg.into())
-}
-
-/// Escapes `&` and `"` for XTML attribute values.
-pub(crate) fn escape_attr(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '"' => out.push_str("&quot;"),
-            _ => out.push(ch),
-        }
-    }
-    out
 }
 
 fn push_marked(
@@ -672,7 +639,7 @@ pub(crate) fn image_order(messages: &[Message]) -> Vec<usize> {
 
 fn render_tools(out: &mut String, tools: &[Value], marks: Option<&Marks>) -> Result<(), Error> {
     let mut sorted = Value::Array(tools.to_vec());
-    crate::template::sort_json(&mut sorted);
+    tessera_chat::sort_json(&mut sorted);
     if let Some(m) = marks {
         m.json(&mut sorted)?;
     }

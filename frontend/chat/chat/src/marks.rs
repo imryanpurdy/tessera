@@ -40,11 +40,11 @@ fn is_mark(c: char) -> bool {
 }
 
 /// The control-token strings to break in message data.
-pub(crate) struct Marks {
+pub struct Marks {
     controls: Vec<String>,
     firsts: Vec<char>,
     /// Whether message text gets edge marks.
-    pub(crate) edges: bool,
+    pub edges: bool,
 }
 
 impl Marks {
@@ -61,7 +61,7 @@ impl Marks {
     }
 
     /// Rejects roles or call kinds that carry control-token text.
-    pub(crate) fn check_ident(&self, name: &str) -> Result<(), Error> {
+    pub fn check_ident(&self, name: &str) -> Result<(), Error> {
         if self.count(name) > 0 || self.opens(name) || self.closes(name) {
             let msg = "roles and call types must not hold control-token text";
             return Err(Error::new(ErrorKind::InvalidOperation, msg));
@@ -119,7 +119,7 @@ impl Marks {
     }
 
     /// Breaks each control in `texts`, read as one run.
-    pub(crate) fn escape(&self, texts: &mut [&mut String], edges: bool) -> Result<(), Error> {
+    pub fn escape(&self, texts: &mut [&mut String], edges: bool) -> Result<(), Error> {
         if texts.iter().any(|t| t.contains(is_mark)) {
             let msg = "message data must not contain U+FDD0 or U+FDD1";
             return Err(Error::new(ErrorKind::InvalidOperation, msg));
@@ -198,7 +198,7 @@ impl Marks {
     }
 
     /// Breaks controls in every key and string of `value`.
-    pub(crate) fn json(&self, value: &mut Value) -> Result<(), Error> {
+    pub fn json(&self, value: &mut Value) -> Result<(), Error> {
         match value {
             Value::String(text) => self.escape(&mut [text], false)?,
             Value::Array(items) => {
@@ -334,7 +334,8 @@ impl Template {
             return Ok(Cow::Borrowed(text));
         };
         let mut text = text.to_string();
-        let edges = matches!(self.kind, crate::template::Kind::KimiK3) && marks.edges;
+        let native = matches!(self.kind, crate::template::Kind::Native(r) if r.edges());
+        let edges = native && marks.edges;
         marks.escape(&mut [&mut text], edges)?;
         Ok(Cow::Owned(text))
     }
