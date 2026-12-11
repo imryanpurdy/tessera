@@ -1,6 +1,8 @@
 //! Fused CUDA HyperConn residual injection and grouped RMSNorm.
 
-use crate::kit::{flag_bf16, flag_bytes, form_bf16, kernel_file, plan_target, strip_reshapes};
+use crate::kit::{
+    flag_bf16, flag_bytes, form_bf16, kernel_file, plan_target, strip_reshapes, with_cuda_define,
+};
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, needs, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::Load as Stored;
@@ -25,6 +27,21 @@ tessera_lower::knob_table! {
     norm_waves_per_eu, knob 1..=16, unset;
     norm_inj_waves_per_eu, knob 1..=16, unset;
     inject_min_rows = inject::INJECT_MIN_ROWS, knob 1..=4096;
+}
+
+tessera_lower::knob_table! {
+    kernel "hc_post_slots" as HcSlotsTune;
+    fast_slots = 1, knob 0..=1;
+    max_slots = 4, knob 1..=4;
+}
+
+pub(super) fn pick_norm_slots(hidden: usize, rocm: bool, t: HcSlotsTune) -> usize {
+    let need = hidden.div_ceil(NORM_THREADS * 8);
+    if !rocm && t.fast_slots() != 0 && hidden.is_multiple_of(8) && need <= t.max_slots() {
+        need.max(1)
+    } else {
+        1
+    }
 }
 
 kernel_file! {
@@ -70,7 +87,7 @@ fn post_items(rows: usize, hidden: usize) -> usize {
     accepts = hc_post_accepts,
     emits = hc_post_emits,
     needs = needs(if self.rocm { Backend::Rocm } else { Backend::Cuda }, 0, THREADS),
-    source = hc_source(self.tune, "HCP_WAVES", self.rocm_waves, entry_name(false, self.gated, self.flags)),
+    source = hc_source(self.tune, "HCP_WAVES", self.rocm_waves, entry_name(false, self.gated, self.flags), 1),
     launches = hc_post_launches,
     load = hc_post_load,
     load_key = load_key((self.rows, self.hc, self.hidden, self.flags, self.gated, self.tune, self.rocm, self.rocm_waves)),
@@ -93,8 +110,10 @@ pub(super) fn hc_source(
     rocm_def: &'static str,
     rocm_waves: Option<usize>,
     entry: &'static str,
+    slots: usize,
 ) -> Source {
     match tune {
+        Some(t) if slots > 1 => with_cuda_define(PORT.source(t, entry), "HCP_SLOTS", slots),
         Some(t) => PORT.source(t, entry),
         None => Source::rocm(
             cuda_prefixed(rocm_text(), rocm_waves.map(|v| (rocm_def, v))),
@@ -424,11 +443,11 @@ fn check_post_plain(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     emits = hc_pn_emits,
     emits_at = hc_pn_emits_at,
     needs = needs(if self.rocm { Backend::Rocm } else { Backend::Cuda }, NORM_SMEM, NORM_THREADS),
-    source = hc_source(self.tune, "HCP_NORM_WAVES", self.rocm_waves, entry_name(true, self.gated, self.flags)),
+    source = hc_source(self.tune, "HCP_NORM_WAVES", self.rocm_waves, entry_name(true, self.gated, self.flags), self.slots),
     launches = hc_pn_launches,
     load = hc_pn_load,
-    load_key = load_key((self.rows, self.hc, self.hidden, self.flags, self.gated, self.tune, self.rocm, self.rocm_waves)),
-    row_slice = (rows, 1, 1, 0b11_0111, 0, 0), stream_io = (if (self.hidden & 7) == 0 && self.hidden <= 2560 { 0b01_0011 } else { 0 }, if (self.hidden & 7) == 0 && self.hidden <= 2560 { 2 } else { 0 }),
+    load_key = load_key((self.rows, self.hc, self.hidden, self.flags, self.gated, self.tune, self.rocm, self.rocm_waves, self.slots)),
+    row_slice = (rows, 1, 1, 0b11_0111, 0, 0), stream_io = (if (self.hidden & 7) == 0 && self.hidden <= self.slots * 2560 { 0b01_0011 } else { 0 }, if (self.hidden & 7) == 0 && self.hidden <= self.slots * 2560 { 2 } else { 0 }),
     pdl,
 )]
 struct HcPostNorm {
@@ -442,6 +461,7 @@ struct HcPostNorm {
     tune: Option<base::Tune>,
     rocm: bool,
     rocm_waves: Option<usize>,
+    slots: usize,
 }
 
 fn hc_pn_accepts(k: &HcPostNorm, i: usize, f: &dyn Stored) -> bool {
@@ -621,6 +641,7 @@ fn check_pn_with(tree: &Tree, at: T, rocm: bool, peel: bool) -> Option<Result<Ve
     } else {
         (Some(PORT.tune(&tree.knobs, &target)), None)
     };
+    let slots = pick_norm_slots(m.pm.hidden, rocm, HcSlotsTune::at(&tree.knobs, target));
     let kernel = HcPostNorm {
         rows: m.pm.rows,
         hc: m.pm.hc,
@@ -631,6 +652,7 @@ fn check_pn_with(tree: &Tree, at: T, rocm: bool, peel: bool) -> Option<Result<Ve
         tune,
         rocm,
         rocm_waves,
+        slots,
     };
     let draft = Draft::new(kernel, reads, m.pm.total).also(m.post_id, m.pm.total);
     Some(Ok(vec![draft]))
