@@ -1,13 +1,15 @@
 //! Portable rules for tree attention, tree-causal mask, and KV compaction.
 
-use crate::common::{CompactSpec, MAX_COMPACT_ROWS, TreeAttendSite, match_tree_attend};
+use crate::common::{
+    CompactSpec, TreeAttendSite, compact_drafts, match_compact, match_tree_attend,
+};
 use tessera_codegen::kept::{self, Layout};
 use tessera_codegen::prelude::*;
-use tessera_graph::{Op, Stage};
+use tessera_graph::Stage;
 use tessera_lower::form::{F32_FORM, Load as Stored, kv_read, plain};
 use tessera_lower::{
-    Arg, Draft, Extent, GUESS, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Term, Tree,
-    sites, small, source,
+    Arg, Draft, Extent, GUESS, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Tree, sites,
+    small, source,
 };
 
 /// One thread per `(row, head)` with 64-bit tree mask.
@@ -266,7 +268,12 @@ fn propose_cpu_tree_attend(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let s: TreeAttendSite = match_tree_attend(tree, at, false)?;
     let kf = kv_read(s.k_form);
     let vf = kv_read(s.v_form);
-    if matches!(kf.name(), "int4" | "int4_512") || matches!(vf.name(), "int4" | "int4_512") {
+    let ok_form = |f: &dyn Stored, dim: usize| match f.name() {
+        "int4" => dim == 576,
+        "int4_512" => dim == 512,
+        _ => true,
+    };
+    if !ok_form(kf, s.k_dim) || !ok_form(vf, s.v_dim) {
         return None;
     }
     let ids = s.ids.unwrap_or(s.slots);
@@ -445,24 +452,23 @@ fn kv_compact_write_k(
     scratch: Buf<U8>,
     mut kept: BufMut<U8>,
     mut out: BufMut<U32>,
-    rows: u32,
     row_bytes: u32,
+    rows: u32,
 ) {
-    let col = gid();
-    if col == 0 {
+    let c = gid() as u64;
+    let stride = row_bytes as u64;
+    if c < stride {
         for r in 0..rows {
-            out[r as u64] = dst_pos[r as u64];
+            let s = slots[r as u64];
+            if s != 0xFFFF_FFFFu32 {
+                let dr = kept_row(s, dst_pos[r as u64]) as u64;
+                kept[dr * stride + c] = scratch[r as u64 * stride + c];
+            }
         }
     }
-    if col >= row_bytes {
-        return;
-    }
-    for r in 0..rows {
-        let s = slots[r as u64];
-        if s != 0xFFFF_FFFFu32 {
-            let dr = kept_row(s, dst_pos[r as u64]) as u64;
-            kept[dr * row_bytes as u64 + col as u64] =
-                scratch[r as u64 * row_bytes as u64 + col as u64];
+    if c == 0 {
+        for r in 0..rows {
+            out[r as u64] = dst_pos[r as u64];
         }
     }
 }
@@ -536,7 +542,11 @@ fn compact_launches(k: &CpuKvCompact, step: &Step) -> Vec<Launch> {
     if let Some(t) = table {
         args.push(t);
     }
-    args.extend([Arg::count(s.rows), Arg::count(s.row_bytes)]);
+    if k.stage == 2 {
+        args.extend([Arg::count(s.row_bytes), Arg::count(s.rows)]);
+    } else {
+        args.extend([Arg::count(s.rows), Arg::count(s.row_bytes)]);
+    }
     for v in s.kept.values(s.seqs, s.context) {
         args.push(Arg::count(v as usize));
     }
@@ -547,62 +557,8 @@ fn compact_launches(k: &CpuKvCompact, step: &Step) -> Vec<Launch> {
 }
 
 fn propose_cpu_kv_compact(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let node = tree.node(at);
-    let Term::Op(Op::Compact(idx)) = node.term else {
-        return None;
-    };
-    let [slots, src_pos, dst_pos] = node.args[..] else {
-        return None;
-    };
-    let rows = tree.elements(slots);
-    if rows == 0 {
-        return None;
-    }
-    let (_, layout, context) = tree.kept_layout(idx)?;
-    let shape = tree.fixed_kept(idx)?;
-    let seqs = *shape.first()?;
-    let width: usize = shape[2..].iter().product();
-    let kept_form = tree.kept_row_form(idx);
-    let row_bytes = kept_form.bytes(width);
-    if row_bytes == 0 {
-        return None;
-    }
-    let s = CompactSpec {
-        rows,
-        seqs,
-        context,
-        row_bytes,
-        kept: layout,
-        sparse: tree.is_sparse_kept(idx),
-        kept_form,
-    };
-    if rows <= MAX_COMPACT_ROWS {
-        let reads = [
-            Read::Node(slots),
-            Read::Node(src_pos),
-            Read::Node(dst_pos),
-            Read::Kept(idx),
-        ];
-        return Some(vec![Draft::new(CpuKvCompact { s, stage: 0 }, reads, rows)]);
-    }
-    let scratch_f32 = (rows * row_bytes).div_ceil(4);
-    Some(vec![
-        Draft::new(
-            CpuKvCompact { s, stage: 1 },
-            [Read::Node(slots), Read::Node(src_pos), Read::Kept(idx)],
-            scratch_f32,
-        ),
-        Draft::new(
-            CpuKvCompact { s, stage: 2 },
-            [
-                Read::Node(slots),
-                Read::Node(dst_pos),
-                Read::Draft(0),
-                Read::Kept(idx),
-            ],
-            rows,
-        ),
-    ])
+    let m = match_compact(tree, at, false)?;
+    Some(compact_drafts(m, |s, stage| CpuKvCompact { s, stage }))
 }
 
 tessera_lower::rule!("cpu_tree_attend", propose_cpu_tree_attend);

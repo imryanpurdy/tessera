@@ -1,11 +1,11 @@
 //! CUDA snapshot KV compaction (1-launch <=64, 2-stage >64).
 
-use crate::common::{CompactSpec, LOCAL, MAX_COMPACT_ROWS, kept_stride, page_shift};
+use crate::common::{CompactSpec, LOCAL, compact_drafts, match_compact, page_shift};
 use tessera_device::{Backend, cuda_rule, needs};
-use tessera_graph::{Op, Order};
+use tessera_graph::Order;
 use tessera_lower::form::{F32_FORM, Load as Stored};
 use tessera_lower::{
-    Arg, ByBackend, Draft, GUESS, Kernel, Launch, Load, Read, Shape, Source, Step, T, Term, Tree,
+    Arg, ByBackend, Draft, GUESS, Kernel, Launch, Load, Shape, Source, Step, T, Tree,
 };
 
 const COMPACT_THREADS: usize = 64;
@@ -133,67 +133,8 @@ fn compact_launches(k: &CudaKvCompact, step: &Step) -> Vec<Launch> {
 }
 
 fn check_kv_compact(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    let node = tree.node(at);
-    let Term::Op(Op::Compact(idx)) = node.term else {
-        return None;
-    };
-    let [slots, src_pos, dst_pos] = node.args[..] else {
-        return None;
-    };
-    let rows = tree.elements(slots);
-    if rows == 0 {
-        return None;
-    }
-    let (_, raw_layout, raw_ctx) = tree.kept_layout(idx)?;
-    let (context, kept) = kept_stride(raw_layout, raw_ctx)?;
-    let shape = tree.fixed_kept(idx)?;
-    let seqs = *shape.first()?;
-    let width: usize = shape[2..].iter().product();
-    let kept_form = tree.kept_row_form(idx);
-    let row_bytes = kept_form.bytes(width);
-    if row_bytes == 0 {
-        return None;
-    }
-    let s = CompactSpec {
-        rows,
-        seqs,
-        context,
-        row_bytes,
-        kept,
-        sparse: tree.is_sparse_kept(idx),
-        kept_form,
-    };
-    if rows <= MAX_COMPACT_ROWS {
-        let reads = [
-            Read::Node(slots),
-            Read::Node(src_pos),
-            Read::Node(dst_pos),
-            Read::Kept(idx),
-        ];
-        return Some(Ok(vec![Draft::new(
-            CudaKvCompact { s, stage: 0 },
-            reads,
-            rows,
-        )]));
-    }
-    let scratch_f32 = (rows * row_bytes).div_ceil(4);
-    Some(Ok(vec![
-        Draft::new(
-            CudaKvCompact { s, stage: 1 },
-            [Read::Node(slots), Read::Node(src_pos), Read::Kept(idx)],
-            scratch_f32,
-        ),
-        Draft::new(
-            CudaKvCompact { s, stage: 2 },
-            [
-                Read::Node(slots),
-                Read::Node(dst_pos),
-                Read::Draft(0),
-                Read::Kept(idx),
-            ],
-            rows,
-        ),
-    ]))
+    let m = match_compact(tree, at, true)?;
+    Some(Ok(compact_drafts(m, |s, stage| CudaKvCompact { s, stage })))
 }
 
 cuda_rule!("cuda_kv_compact", check = check_kv_compact);

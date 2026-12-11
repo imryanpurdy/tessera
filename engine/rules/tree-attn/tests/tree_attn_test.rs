@@ -12,7 +12,7 @@ use tessera_graph::{
     Port, Role, Shape, TensorType,
 };
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored};
+use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load as Stored};
 use tessera_lower::{Device, Pins, Plan, Settings, kept, lower};
 use tessera_rules as _;
 use tessera_run::open;
@@ -107,12 +107,12 @@ fn model_dims(ctx_max: u64) -> Model {
     ])
 }
 
-fn build_mla_graph(ctx_max: u64, heads: u64, picks: Option<u64>) -> Graph {
+fn build_mla_graph(ctx_max: u64, heads: u64, k_dim: u64, picks: Option<u64>) -> Graph {
     let m = model_dims(ctx_max);
-    let kv = m.kept(ty(kv4(1, 576), F32));
+    let kv = m.kept(ty(kv4(1, k_dim), F32));
     let mut ports = vec![
-        pt(Role::Tokens, r3(heads, 576), F32),
-        pt(Role::Tokens, r3(1, 576), F32),
+        pt(Role::Tokens, r3(heads, k_dim), F32),
+        pt(Role::Tokens, r3(1, k_dim), F32),
         pt(Role::Slots, r1(), U32),
         pt(Role::Positions, r1(), U32),
         pt(Role::Allowed, r2(3), U32),
@@ -123,17 +123,20 @@ fn build_mla_graph(ctx_max: u64, heads: u64, picks: Option<u64>) -> Graph {
     let ins = m.entry_many(Step, &ports);
     let ka = ins[1].append(&kv, [&ins[2], &ins[3]]);
     let ids = picks.map(|_| &ins[5]);
-    let att = m
-        .attend_tree_rows(
-            Mask::Causal,
-            0.125,
-            [&ins[0], &ka, &ka],
-            [&ins[2], &ins[3]],
-            [ids, None],
-            &ins[4],
-        )
-        .slice(2, 0u64, 512u64);
-    let _ = m.finish([(Role::Logits, &att)]);
+    let att = m.attend_tree_rows(
+        Mask::Causal,
+        0.125,
+        [&ins[0], &ka, &ka],
+        [&ins[2], &ins[3]],
+        [ids, None],
+        &ins[4],
+    );
+    let out = if k_dim > 512 {
+        att.slice(2, 0u64, 512u64)
+    } else {
+        att
+    };
+    let _ = m.finish([(Role::Logits, &out)]);
     let [cs, csrc, cdst] = m.entry(
         Step,
         [
@@ -146,11 +149,17 @@ fn build_mla_graph(ctx_max: u64, heads: u64, picks: Option<u64>) -> Graph {
     m.finish([(Role::Logits, &comp)])
 }
 
-fn check_mla_compact(settings: &Settings, kv_form: &'static dyn Stored, paged: bool, picked: bool) {
+fn check_mla_compact(
+    settings: &Settings,
+    kv_form: &'static dyn Stored,
+    k_dim: usize,
+    paged: bool,
+    picked: bool,
+) {
     let (prefix, heads) = (16usize, 8usize);
     let parents: &[i32] = &[-1, 0, 0, 1, 1, 2, 2, 3, 4, 5, 6, 7];
     let m = parents.len();
-    let g = build_mla_graph(64, heads as u64, picked.then_some(16));
+    let g = build_mla_graph(64, heads as u64, k_dim as u64, picked.then_some(16));
     let mut pins = Pins::all(F32_FORM);
     pins.kept = kv_form;
     let mut dev = Device::guess(settings).pinned(pins);
@@ -189,8 +198,8 @@ fn check_mla_compact(settings: &Settings, kv_form: &'static dyn Stored, paged: b
     }
     let mk_step = |r: usize, pos: Vec<u32>, meta: Vec<u32>, hi: usize, seed: u64| {
         let mut xs = vec![
-            Tensor::f32(vec![r, heads, 576], det(r * heads * 576, seed)),
-            Tensor::f32(vec![r, 1, 576], det(r * 576, seed + 1)),
+            Tensor::f32(vec![r, heads, k_dim], det(r * heads * k_dim, seed)),
+            Tensor::f32(vec![r, 1, k_dim], det(r * k_dim, seed + 1)),
             Tensor::u32(vec![r], vec![0; r]),
             Tensor::u32(vec![r], pos),
             Tensor::u32(vec![r, 3], meta),
@@ -239,10 +248,103 @@ fn check_mla_compact(settings: &Settings, kv_form: &'static dyn Stored, paged: b
     let tol = match kv_form.name() {
         "f32" => 1e-5,
         "bf16" => 5e-3,
-        _ => 5e-2,
+        "fp8" => 5e-2,
+        _ => 1.5e-1,
     };
-    assert!(max_diff(got[1][0].floats().unwrap(), exp_tree[0].floats().unwrap()) <= tol);
-    assert!(max_diff(got[3][0].floats().unwrap(), exp_dec[0].floats().unwrap()) <= tol);
+    let d1 = max_diff(got[1][0].floats().unwrap(), exp_tree[0].floats().unwrap());
+    let d2 = max_diff(got[3][0].floats().unwrap(), exp_dec[0].floats().unwrap());
+    assert!(d1 <= tol && d2 <= tol, "diff {d1}, {d2} > {tol}");
+}
+
+fn check_mla64(
+    settings: &Settings,
+    kv_form: &'static dyn Stored,
+    io_form: &'static dyn Stored,
+    k_dim: usize,
+    prefix: usize,
+    paged: bool,
+    picked: Option<usize>,
+) {
+    let heads = 64usize;
+    let parents: &[i32] = &[-1, 0, 0, 1, 1, 2, 3, 4];
+    let m = parents.len();
+    let ctx_max = (prefix + m + 16) as u64;
+    let g = build_mla_graph(
+        ctx_max,
+        heads as u64,
+        k_dim as u64,
+        picked.map(|p| p as u64),
+    );
+    let mut pins = Pins::all(io_form);
+    pins.kept = kv_form;
+    let mut dev = Device::guess(settings).pinned(pins);
+    if paged {
+        dev.kept = &kept::PAGED16;
+    }
+    let p_pre = lower(
+        &g,
+        0,
+        &[(Rows, prefix as u64), (Context, prefix as u64)],
+        &dev,
+    )
+    .unwrap();
+    let p_tree = lower(
+        &g,
+        0,
+        &[(Rows, m as u64), (Context, (prefix + m) as u64)],
+        &dev,
+    )
+    .unwrap();
+    if settings.gpu() == Some(Backend::Cuda) {
+        let names: Vec<_> = p_tree.steps.iter().map(|s| s.kernel.name()).collect();
+        assert!(
+            names.contains(&"cuda_tree_mla64_attend"),
+            "expected cuda_tree_mla64_attend for {} (io={}), got {names:?}",
+            kv_form.name(),
+            io_form.name()
+        );
+        if picked.unwrap_or(prefix + m) > 256 {
+            assert!(
+                names.contains(&"cuda_tree_attn_reduce"),
+                "expected split-K reduce, got {names:?}"
+            );
+        }
+    }
+    let mk_step = |r: usize, pos: Vec<u32>, meta: Vec<u32>, hi: usize, seed: u64| {
+        let mut xs = vec![
+            Tensor::f32(vec![r, heads, k_dim], det(r * heads * k_dim, seed)),
+            Tensor::f32(vec![r, 1, k_dim], det(r * k_dim, seed + 1)),
+            Tensor::u32(vec![r], vec![0; r]),
+            Tensor::u32(vec![r], pos),
+            Tensor::u32(vec![r, 3], meta),
+        ];
+        if let Some(pk) = picked {
+            let ids = (0..r)
+                .flat_map(|_| (0..pk).map(move |j| ((j * 3) % hi) as u32))
+                .collect();
+            xs.push(Tensor::u32(vec![r, pk], ids));
+        }
+        xs
+    };
+    let pre_meta: Vec<u32> = (0..prefix as u32).flat_map(|i| [i + 1, 0, 0]).collect();
+    let pre = mk_step(prefix, (0..prefix as u32).collect(), pre_meta, prefix, 31);
+    let tpos = (0..m as u32).map(|i| prefix as u32 + i).collect();
+    let tr = mk_step(m, tpos, tree_meta(prefix as u32, parents), prefix + m, 37);
+    let mut store = Store::default();
+    let _ = run_kept(&g, &[], &mut store, 0, &pre).unwrap();
+    let exp = run_kept(&g, &[], &mut store, 0, &tr).unwrap();
+    let got = run_seq(settings, &[&p_pre, &p_tree], &[&pre, &tr], paged);
+    let tol = match kv_form.name() {
+        "bf16" => 1e-2,
+        "fp8" => 5e-2,
+        _ => 1.5e-1,
+    };
+    let diff = max_diff(got[1][0].floats().unwrap(), exp[0].floats().unwrap());
+    assert!(
+        diff <= tol,
+        "mla64 {} k_dim={k_dim} prefix={prefix} diff {diff} > {tol}",
+        kv_form.name()
+    );
 }
 
 fn check_gqa_indexer(settings: &Settings) {
@@ -500,13 +602,23 @@ fn tree_indexer_tc_parity() {
 #[test]
 fn tree_attn_parity() {
     for settings in runs() {
-        check_mla_compact(&settings, F32_FORM, false, false);
-        check_mla_compact(&settings, F32_FORM, false, true);
-        check_mla_compact(&settings, BF16_FORM, false, false);
-        check_mla_compact(&settings, FP8_FORM, false, true);
+        check_mla_compact(&settings, F32_FORM, 576, false, false);
+        check_mla_compact(&settings, F32_FORM, 576, false, true);
+        check_mla_compact(&settings, BF16_FORM, 576, false, false);
+        check_mla_compact(&settings, FP8_FORM, 576, false, true);
+        check_mla_compact(&settings, INT4_FORM, 576, false, false);
+        check_mla_compact(&settings, INT4_FORM, 512, false, true);
         if settings.gpu() == Some(Backend::Cuda) {
-            check_mla_compact(&settings, F32_FORM, true, false);
-            check_mla_compact(&settings, FP8_FORM, true, true);
+            check_mla_compact(&settings, F32_FORM, 576, true, false);
+            check_mla_compact(&settings, FP8_FORM, 576, true, true);
+            check_mla_compact(&settings, INT4_FORM, 576, true, true);
+            check_mla64(&settings, BF16_FORM, F32_FORM, 576, 64, false, None);
+            check_mla64(&settings, BF16_FORM, BF16_FORM, 576, 288, true, None);
+            check_mla64(&settings, FP8_FORM, F32_FORM, 576, 96, true, Some(64));
+            check_mla64(&settings, INT4_FORM, F32_FORM, 576, 64, false, None);
+            check_mla64(&settings, INT4_FORM, F32_FORM, 576, 288, false, None);
+            check_mla64(&settings, INT4_FORM, BF16_FORM, 576, 288, true, Some(64));
+            check_mla64(&settings, INT4_FORM, F32_FORM, 512, 64, false, None);
         }
         check_gqa_indexer(&settings);
     }

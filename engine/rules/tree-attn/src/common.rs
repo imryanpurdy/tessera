@@ -4,7 +4,7 @@ use tessera_codegen::kept::{DENSE, Layout};
 use tessera_graph::{DType, Mask, Op, View};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::module::Target;
-use tessera_lower::{Extent, T, Term, Tree};
+use tessera_lower::{Arg, Draft, Extent, Kernel, Load, Ops, Read, T, Term, Tree};
 
 tessera_lower::knob_table! {
     kernel "cuda_tree_attn" as TreeAttnTune;
@@ -76,6 +76,243 @@ pub(crate) struct CompactSpec {
     pub kept: &'static dyn Layout,
     pub sparse: bool,
     pub kept_form: &'static dyn Stored,
+}
+
+/// Matched KV compaction op and its input nodes.
+pub(crate) struct CompactMatch {
+    pub spec: CompactSpec,
+    pub slots: T,
+    pub src_pos: T,
+    pub dst_pos: T,
+    pub kept_idx: u32,
+}
+
+/// Shared descriptor for CUDA tree-attention kernels.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AttendSpec {
+    pub rows: usize,
+    pub heads: usize,
+    pub k_dim: usize,
+    pub out_dim: usize,
+    pub keys: Extent,
+    pub context: usize,
+    pub picks: usize,
+    pub from_list: bool,
+    pub back_win: u32,
+    pub splits: usize,
+    pub scale: f32,
+    pub sink_mode: usize,
+    pub kept: &'static dyn Layout,
+    pub sparse: bool,
+    pub kv_form: &'static dyn Stored,
+    pub q_bf16: bool,
+    pub sink_bf16: bool,
+    pub y_bf16: bool,
+    pub entry: &'static str,
+    pub min_blocks: Option<usize>,
+}
+
+impl AttendSpec {
+    pub(crate) fn from_site(
+        s: &TreeAttendSite,
+        out_dim: usize,
+        splits: usize,
+        entry: &'static str,
+        min_blocks: Option<usize>,
+    ) -> Option<Self> {
+        let (context, kept) = kept_stride(s.kept, s.context)?;
+        Some(Self {
+            rows: s.rows,
+            heads: s.heads,
+            k_dim: s.k_dim,
+            out_dim,
+            keys: s.keys,
+            context,
+            picks: s.picks,
+            from_list: s.ids.is_some(),
+            back_win: s.back_win,
+            splits,
+            scale: s.scale,
+            sink_mode: s.sink_mode,
+            kept,
+            sparse: s.sparse,
+            kv_form: s.k_form,
+            q_bf16: form_bf16(s.q_form)?,
+            sink_bf16: form_bf16(s.sink_form)?,
+            y_bf16: form_bf16(s.out_form)?,
+            entry,
+            min_blocks,
+        })
+    }
+
+    pub(crate) fn emits(&self, form: &dyn Stored) -> bool {
+        if self.splits > 1 {
+            form.name() == F32_FORM.name()
+        } else {
+            io_match(self.y_bf16, form)
+        }
+    }
+
+    pub(crate) fn kv_rows(&self) -> usize {
+        if self.from_list {
+            self.picks
+        } else {
+            self.keys.most()
+        }
+    }
+
+    pub(crate) fn out_bytes(&self) -> f64 {
+        (if self.splits > 1 {
+            4 * self.rows * self.heads * self.splits * (self.out_dim + 2)
+        } else {
+            (if self.y_bf16 { 2 } else { 4 }) * self.rows * self.heads * self.out_dim
+        }) as f64
+    }
+
+    pub(crate) fn load(
+        &self,
+        groups: usize,
+        group: usize,
+        trips: f64,
+        trip: Ops,
+        kv_bytes: f64,
+    ) -> Load {
+        Load {
+            threads: groups * self.splits * group,
+            group,
+            trips,
+            trip,
+            reads: vec![kv_bytes],
+            written: self.out_bytes(),
+            flight: 512.0,
+            ..Load::default()
+        }
+    }
+
+    pub(crate) fn load_key(&self, tag: usize) -> u64 {
+        tessera_lower::load_key((
+            (
+                tag,
+                self.rows,
+                self.heads,
+                self.k_dim,
+                self.out_dim,
+                self.keys,
+            ),
+            (
+                self.context,
+                self.picks,
+                self.from_list,
+                self.splits,
+                self.kept.name(),
+            ),
+            (
+                self.kv_form.name(),
+                self.q_bf16,
+                self.sink_bf16,
+                self.y_bf16,
+                self.min_blocks,
+            ),
+        ))
+    }
+
+    pub(crate) fn push_tail_args(&self, args: &mut Vec<Arg>, table: Arg) {
+        args.extend([
+            Arg::count(self.picks),
+            Arg::count(usize::from(self.from_list)),
+            Arg::count(self.back_win as usize),
+            Arg::count(self.splits),
+            table,
+            Arg::count(page_shift(self.kept)),
+            Arg::count(self.sink_mode),
+            Arg::count(usize::from(self.q_bf16)),
+            Arg::count(usize::from(self.sink_bf16)),
+            Arg::count(usize::from(self.y_bf16)),
+        ]);
+    }
+}
+
+/// Matches a KV compaction node and extracts its descriptor.
+pub(crate) fn match_compact(tree: &Tree, at: T, use_stride: bool) -> Option<CompactMatch> {
+    let node = tree.node(at);
+    let Term::Op(Op::Compact(idx)) = node.term else {
+        return None;
+    };
+    let [slots, src_pos, dst_pos] = node.args[..] else {
+        return None;
+    };
+    let rows = tree.elements(slots);
+    if rows == 0 {
+        return None;
+    }
+    let (_, raw_layout, raw_ctx) = tree.kept_layout(idx)?;
+    let (context, kept) = if use_stride {
+        kept_stride(raw_layout, raw_ctx)?
+    } else {
+        (raw_ctx, raw_layout)
+    };
+    let shape = tree.fixed_kept(idx)?;
+    let seqs = *shape.first()?;
+    let width: usize = shape[2..].iter().product();
+    let kept_form = tree.kept_row_form(idx);
+    let row_bytes = kept_form.bytes(width);
+    if row_bytes == 0 {
+        return None;
+    }
+    Some(CompactMatch {
+        spec: CompactSpec {
+            rows,
+            seqs,
+            context,
+            row_bytes,
+            kept,
+            sparse: tree.is_sparse_kept(idx),
+            kept_form,
+        },
+        slots,
+        src_pos,
+        dst_pos,
+        kept_idx: idx,
+    })
+}
+
+/// Builds 1-stage or 2-stage KV compaction drafts.
+pub(crate) fn compact_drafts<K: Kernel + 'static>(
+    m: CompactMatch,
+    make: impl Fn(CompactSpec, u8) -> K,
+) -> Vec<Draft> {
+    let s = m.spec;
+    if s.rows <= MAX_COMPACT_ROWS {
+        let reads = [
+            Read::Node(m.slots),
+            Read::Node(m.src_pos),
+            Read::Node(m.dst_pos),
+            Read::Kept(m.kept_idx),
+        ];
+        return vec![Draft::new(make(s, 0), reads, s.rows)];
+    }
+    let scratch_f32 = (s.rows * s.row_bytes).div_ceil(4);
+    vec![
+        Draft::new(
+            make(s, 1),
+            [
+                Read::Node(m.slots),
+                Read::Node(m.src_pos),
+                Read::Kept(m.kept_idx),
+            ],
+            scratch_f32,
+        ),
+        Draft::new(
+            make(s, 2),
+            [
+                Read::Node(m.slots),
+                Read::Node(m.dst_pos),
+                Read::Draft(0),
+                Read::Kept(m.kept_idx),
+            ],
+            s.rows,
+        ),
+    ]
 }
 
 /// Extracted ragged tree-attention site (with optional trailing MLA slice).
