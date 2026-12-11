@@ -21,6 +21,7 @@ tessera_lower::knob_table! {
     kernel "cuda_gated_add_norm" as GanTune;
     warps = 8, knob 4..=16;
     warps = 16, rows 1..=48;
+    warps = 16, rows 1..=96, chip "sm_121";
     min_blocks, knob 1..=8, unset;
     vec = 8, knob 4..=8;
     cache_slots = 4, knob 1..=8;
