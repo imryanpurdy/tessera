@@ -1,7 +1,6 @@
 // Grouped-Q multi-row Tensor-Core tree GQA attention (sm_80+).
 
 #include "tree_common.cuh"
-#include <tessera/1/mma>
 
 #if defined(TESSERA_CUDA)
 
@@ -431,19 +430,19 @@ TESSERA_FN void gqa_online_softmax(
     bool act1 = (rm1 != 0u) && (tm1 > neg_inf);
     float mn0 = act0 ? fmaxf(q0.m, tm0) : q0.m;
     float mn1 = act1 ? fmaxf(q1.m, tm1) : q1.m;
-    corr0 = act0 ? ((q0.m > neg_inf) ? ((q0.m == mn0) ? 1.0f : exp2f(q0.m - mn0)) : 0.0f) : 1.0f;
-    corr1 = act1 ? ((q1.m > neg_inf) ? ((q1.m == mn1) ? 1.0f : exp2f(q1.m - mn1)) : 0.0f) : 1.0f;
-    pmax0 = act0 ? ((tm0 == mn0) ? 1.0f : exp2f(tm0 - mn0)) : 0.0f;
-    pmax1 = act1 ? ((tm1 == mn1) ? 1.0f : exp2f(tm1 - mn1)) : 0.0f;
+    corr0 = act0 ? ((q0.m > neg_inf) ? ((q0.m == mn0) ? 1.0f : tree_exp2(q0.m - mn0)) : 0.0f) : 1.0f;
+    corr1 = act1 ? ((q1.m > neg_inf) ? ((q1.m == mn1) ? 1.0f : tree_exp2(q1.m - mn1)) : 0.0f) : 1.0f;
+    pmax0 = act0 ? ((tm0 == mn0) ? 1.0f : tree_exp2(tm0 - mn0)) : 0.0f;
+    pmax1 = act1 ? ((tm1 == mn1) ? 1.0f : tree_exp2(tm1 - mn1)) : 0.0f;
 
     float ps0 = 0.0f, ps1 = 0.0f;
 #pragma unroll
     for (u32 ni = 0u; ni < NT_N; ni++) {
         u32 k0 = ni * 8u + t * 2u;
-        float e0 = (act0 && ((rm0 >> k0) & 1u)) ? ((s[ni][0] == mn0) ? 1.0f : exp2f(s[ni][0] - mn0)) : 0.0f;
-        float e1 = (act0 && ((rm0 >> (k0 + 1u)) & 1u)) ? ((s[ni][1] == mn0) ? 1.0f : exp2f(s[ni][1] - mn0)) : 0.0f;
-        float e2 = (act1 && ((rm1 >> k0) & 1u)) ? ((s[ni][2] == mn1) ? 1.0f : exp2f(s[ni][2] - mn1)) : 0.0f;
-        float e3 = (act1 && ((rm1 >> (k0 + 1u)) & 1u)) ? ((s[ni][3] == mn1) ? 1.0f : exp2f(s[ni][3] - mn1)) : 0.0f;
+        float e0 = (act0 && ((rm0 >> k0) & 1u)) ? ((s[ni][0] == mn0) ? 1.0f : tree_exp2(s[ni][0] - mn0)) : 0.0f;
+        float e1 = (act0 && ((rm0 >> (k0 + 1u)) & 1u)) ? ((s[ni][1] == mn0) ? 1.0f : tree_exp2(s[ni][1] - mn0)) : 0.0f;
+        float e2 = (act1 && ((rm1 >> k0) & 1u)) ? ((s[ni][2] == mn1) ? 1.0f : tree_exp2(s[ni][2] - mn1)) : 0.0f;
+        float e3 = (act1 && ((rm1 >> (k0 + 1u)) & 1u)) ? ((s[ni][3] == mn1) ? 1.0f : tree_exp2(s[ni][3] - mn1)) : 0.0f;
         s[ni][0] = e0;
         s[ni][1] = e1;
         s[ni][2] = e2;
@@ -691,34 +690,6 @@ TESSERA_FN void tree_gqa_bf16_body(const GqaTcArgs& a, GqaBf16Smem<D, BN, Q_IN_S
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 
-TESSERA_FN float4 gqa_load_q4(const void* q, u64 idx, u32 q_bf16) {
-    if (q_bf16 != 0u) {
-        uint2 v = *reinterpret_cast<const uint2*>(static_cast<const u16*>(q) + idx);
-        return make_float4(__uint_as_float(v.x << 16u), __uint_as_float(v.x & 0xFFFF0000u),
-                           __uint_as_float(v.y << 16u), __uint_as_float(v.y & 0xFFFF0000u));
-    }
-    return *reinterpret_cast<const float4*>(static_cast<const float*>(q) + idx);
-}
-
-TESSERA_FN u32 gqa_pack4_fp8(float4 v, float inv) {
-    return u32(mma::f2_e4m3x2(v.x * inv, v.y * inv)) |
-           (u32(mma::f2_e4m3x2(v.z * inv, v.w * inv)) << 16u);
-}
-
-TESSERA_FN u32 gqa_mx_scale4(float4 a, float4 b, float& inv) {
-    float mx = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w)));
-    mx = fmaxf(mx, fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w))));
-    mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 1u, 4));
-    mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 2u, 4));
-    return mma::mx_scale(mx, inv);
-}
-
-TESSERA_FN u32 gqa_prmt(u32 a, u32 b, u32 sel) {
-    u32 out;
-    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(out) : "r"(a), "r"(b), "r"(sel));
-    return out;
-}
-
 template <u32 D, bool DEV_ONLY>
 TESSERA_FN void gqa_stage_b8(const u64* ptrs, u8 dst[32][D], u32 tid) {
     constexpr u32 C16 = D >> 4u;
@@ -758,20 +729,20 @@ TESSERA_FN void tree_gqa_mx8_body(const GqaTcArgs& a, GqaMx8Smem<D>& sm) {
 #pragma unroll
     for (u32 s = 0u; s < K_STEPS; s++) {
         u64 off = u64((s << 5u) + (t << 2u));
-        float4 a0 = q0.valid ? gqa_load_q4(a.q, qb0 + off, a.q_bf16) : z4;
-        float4 b0 = q0.valid ? gqa_load_q4(a.q, qb0 + off + 16ull, a.q_bf16) : z4;
-        float4 a1 = q1.valid ? gqa_load_q4(a.q, qb1 + off, a.q_bf16) : z4;
-        float4 b1 = q1.valid ? gqa_load_q4(a.q, qb1 + off + 16ull, a.q_bf16) : z4;
+        float4 a0 = q0.valid ? tree_load_q4(a.q, qb0 + off, a.q_bf16) : z4;
+        float4 b0 = q0.valid ? tree_load_q4(a.q, qb0 + off + 16ull, a.q_bf16) : z4;
+        float4 a1 = q1.valid ? tree_load_q4(a.q, qb1 + off, a.q_bf16) : z4;
+        float4 b1 = q1.valid ? tree_load_q4(a.q, qb1 + off + 16ull, a.q_bf16) : z4;
         float inv0, inv1;
-        u32 sc0 = gqa_mx_scale4(a0, b0, inv0);
-        u32 sc1 = gqa_mx_scale4(a1, b1, inv1);
+        u32 sc0 = tree_mx_scale4(a0, b0, inv0);
+        u32 sc1 = tree_mx_scale4(a1, b1, inv1);
         u32 sc = ((lane & 1u) ? sc1 : sc0) & 0xFFu;
         if (s < 4u) q_sa0 |= sc << (s << 3u);
         else q_sa1 |= sc << ((s - 4u) << 3u);
-        u32 p0 = gqa_pack4_fp8(a0, inv0);
-        u32 p1 = gqa_pack4_fp8(a1, inv1);
-        u32 p2 = gqa_pack4_fp8(b0, inv0);
-        u32 p3 = gqa_pack4_fp8(b1, inv1);
+        u32 p0 = tree_pack4_fp8(a0, inv0);
+        u32 p1 = tree_pack4_fp8(a1, inv1);
+        u32 p2 = tree_pack4_fp8(b0, inv0);
+        u32 p3 = tree_pack4_fp8(b1, inv1);
         if constexpr (QA_SMEM) {
             sm.qa[s][0][tid] = p0;
             sm.qa[s][1][tid] = p1;
@@ -847,10 +818,10 @@ TESSERA_FN void tree_gqa_mx8_body(const GqaTcArgs& a, GqaMx8Smem<D>& sm) {
                 u32 raw[4];
                 u32 vc = gqa_swz_b8<D>(lane, nt >> 1u);
                 gqa_ldm_x4_t(raw, &sm.v[lane][vc << 4u]);
-                u32 even[2] = {gqa_prmt(raw[0], raw[1], 0x6420u),
-                               gqa_prmt(raw[2], raw[3], 0x6420u)};
-                u32 odd[2] = {gqa_prmt(raw[0], raw[1], 0x7531u),
-                              gqa_prmt(raw[2], raw[3], 0x7531u)};
+                u32 even[2] = {tree_prmt(raw[0], raw[1], 0x6420u),
+                               tree_prmt(raw[2], raw[3], 0x6420u)};
+                u32 odd[2] = {tree_prmt(raw[0], raw[1], 0x7531u),
+                              tree_prmt(raw[2], raw[3], 0x7531u)};
                 mma::mma_mx8(o[nt], pa, even, p_sa, 127u);
                 mma::mma_mx8(o[nt + 1u], pa, odd, p_sa, 127u);
             }

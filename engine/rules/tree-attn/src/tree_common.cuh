@@ -1,6 +1,7 @@
 // Shared device helpers for tree-topology attention, indexing, and KV compaction.
 
 #include <tessera/1/core>
+#include <tessera/1/mma>
 
 #define TREE_MLA_THREADS 256
 #ifndef TREE_MLA_MIN_BLOCKS
@@ -254,6 +255,51 @@ TESSERA_FN float tree_warp_sum(float v) {
     v += __shfl_xor_sync(0xFFFFFFFFu, v, 1u);
     return v;
 }
+
+#ifndef TREE_FAST_EXP2
+#define TREE_FAST_EXP2 1
+#endif
+TESSERA_FN float tree_exp2(float x) {
+#if TREE_FAST_EXP2
+    float r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+#else
+    return exp2f(x);
+#endif
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+
+TESSERA_FN float4 tree_load_q4(const void* q, u64 idx, u32 q_bf16) {
+    if (q_bf16 != 0u) {
+        uint2 v = *reinterpret_cast<const uint2*>(static_cast<const u16*>(q) + idx);
+        return make_float4(__uint_as_float(v.x << 16u), __uint_as_float(v.x & 0xFFFF0000u),
+                           __uint_as_float(v.y << 16u), __uint_as_float(v.y & 0xFFFF0000u));
+    }
+    return *reinterpret_cast<const float4*>(static_cast<const float*>(q) + idx);
+}
+
+TESSERA_FN u32 tree_pack4_fp8(float4 v, float inv) {
+    return u32(mma::f2_e4m3x2(v.x * inv, v.y * inv)) |
+           (u32(mma::f2_e4m3x2(v.z * inv, v.w * inv)) << 16u);
+}
+
+TESSERA_FN u32 tree_mx_scale4(float4 a, float4 b, float& inv) {
+    float mx = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w)));
+    mx = fmaxf(mx, fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w))));
+    mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 1u, 4));
+    mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 2u, 4));
+    return mma::mx_scale(mx, inv);
+}
+
+TESSERA_FN u32 tree_prmt(u32 a, u32 b, u32 sel) {
+    u32 out;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(out) : "r"(a), "r"(b), "r"(sel));
+    return out;
+}
+
+#endif
 
 }  // namespace
 

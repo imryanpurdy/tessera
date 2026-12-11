@@ -1,7 +1,6 @@
 // Tensor-Core 16/32/64-head tree MLA attention (FP8/BF16/INT4 KV, sm_80+).
 
 #include "tree_common.cuh"
-#include <tessera/1/mma>
 
 #if defined(TESSERA_CUDA)
 
@@ -93,10 +92,19 @@ TESSERA_FN void t64_ldm_x4_t(u32 d[4], const void* s) {
                  : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a));
 }
 
+#ifndef TREE_KV_L1
+#define TREE_KV_L1 0
+#endif
+
 TESSERA_FN void t64_cp_async16(void* dst, const void* src, u32 bytes) {
     u32 a = u32(__cvta_generic_to_shared(dst));
+#if TREE_KV_L1
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(a), "l"(src), "r"(bytes) : "memory");
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
                  :: "r"(a), "l"(src), "r"(bytes) : "memory");
+#endif
 }
 
 TESSERA_FN void t64_cp_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
@@ -244,7 +252,7 @@ TESSERA_FN void t64_qk_half(
 
 template <bool MX8>
 TESSERA_FN float t64_safe_exp(float x, float m_max) {
-    if constexpr (MX8) return (x == m_max) ? 1.0f : exp2f(x - m_max);
+    if constexpr (MX8) return (x == m_max) ? 1.0f : tree_exp2(x - m_max);
     return (x == m_max) ? 1.0f : __expf(x - m_max);
 }
 
@@ -298,7 +306,7 @@ TESSERA_FN void t64_softmax(SM& sm, u32 vmask, float scale, u32 tid) {
     for (u32 d = 1u; d <= 4u; d <<= 1u) ps += __shfl_xor_sync(0xFFFFFFFFu, ps, d);
     if constexpr (MX8) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-        float pmax = (tmax >= nm) ? 1.0f : ((tmax > neg) ? exp2f(tmax - nm) : 0.0f), pinv;
+        float pmax = (tmax >= nm) ? 1.0f : ((tmax > neg) ? tree_exp2(tmax - nm) : 0.0f), pinv;
         u32 pscale = mma::mx_scale(pmax, pinv), pidx = ((sp & 3u) << 1u) | (sp >> 2u);
         sm.p8[shg][shl][pidx] = mma::f2_e4m3x2(pv0 * pinv, pv1 * pinv);
         sm.p8[shg][shl][pidx | 8u] = mma::f2_e4m3x2(pv2 * pinv, pv3 * pinv);
@@ -634,34 +642,6 @@ TESSERA_FN void tree_mla_tc_body(const Mla64Args& a, tree_mla_tc_smem<HG>& sm) {
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 
-TESSERA_FN float4 t64_load_q4(const void* q, u64 idx, u32 q_bf16) {
-    if (q_bf16 != 0u) {
-        uint2 v = *reinterpret_cast<const uint2*>(static_cast<const u16*>(q) + idx);
-        return make_float4(__uint_as_float(v.x << 16u), __uint_as_float(v.x & 0xFFFF0000u),
-                           __uint_as_float(v.y << 16u), __uint_as_float(v.y & 0xFFFF0000u));
-    }
-    return *reinterpret_cast<const float4*>(static_cast<const float*>(q) + idx);
-}
-
-TESSERA_FN u32 t64_pack4_fp8(float4 v, float inv) {
-    return u32(mma::f2_e4m3x2(v.x * inv, v.y * inv)) |
-           (u32(mma::f2_e4m3x2(v.z * inv, v.w * inv)) << 16u);
-}
-
-TESSERA_FN u32 t64_max4_scale(float4 a, float4 b, float& inv) {
-    float mx = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w)));
-    mx = fmaxf(mx, fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w))));
-    mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 1u, 4));
-    mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 2u, 4));
-    return mma::mx_scale(mx, inv) * 0x01010101u;
-}
-
-TESSERA_FN u32 t64_prmt(u32 a, u32 b, u32 sel) {
-    u32 out;
-    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(out) : "r"(a), "r"(b), "r"(sel));
-    return out;
-}
-
 template <u32 HG>
 TESSERA_FN const u8* t64_nope_at(const tree_mla_mx8_smem<HG>& sm, u32 b, u32 r, u32 col) {
     return &sm.nope[b][r][(((col >> 4u) ^ (r & 7u)) << 4u) + (col & 15u)];
@@ -782,16 +762,16 @@ TESSERA_FN void tree_mla_mx8_body(const Mla64Args& a, tree_mla_mx8_smem<HG>& sm)
         float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f), a0 = z, b0 = z, a1 = z, b1 = z;
         if (s < 4u || (K_DIM > 512u && wl < 2u)) {
             u32 off = (s < 4u ? ((wl * 4u + s) << 5u) : (512u + (wl << 5u))) + (t << 2u);
-            a0 = t64_load_q4(a.q_ptr, qb0 + u64(off), a.q_bf16);
-            b0 = t64_load_q4(a.q_ptr, qb0 + u64(off + 16u), a.q_bf16);
-            a1 = t64_load_q4(a.q_ptr, qb8 + u64(off), a.q_bf16);
-            b1 = t64_load_q4(a.q_ptr, qb8 + u64(off + 16u), a.q_bf16);
+            a0 = tree_load_q4(a.q_ptr, qb0 + u64(off), a.q_bf16);
+            b0 = tree_load_q4(a.q_ptr, qb0 + u64(off + 16u), a.q_bf16);
+            a1 = tree_load_q4(a.q_ptr, qb8 + u64(off), a.q_bf16);
+            b1 = tree_load_q4(a.q_ptr, qb8 + u64(off + 16u), a.q_bf16);
         }
         float inv0, inv1;
-        u32 sc0 = t64_max4_scale(a0, b0, inv0), sc1 = t64_max4_scale(a1, b1, inv1);
+        u32 sc0 = tree_mx_scale4(a0, b0, inv0) * 0x01010101u, sc1 = tree_mx_scale4(a1, b1, inv1) * 0x01010101u;
         q_sc[s] = (lane & 1u) ? sc1 : sc0;
-        qa[s][0] = t64_pack4_fp8(a0, inv0); qa[s][1] = t64_pack4_fp8(a1, inv1);
-        qa[s][2] = t64_pack4_fp8(b0, inv0); qa[s][3] = t64_pack4_fp8(b1, inv1);
+        qa[s][0] = tree_pack4_fp8(a0, inv0); qa[s][1] = tree_pack4_fp8(a1, inv1);
+        qa[s][2] = tree_pack4_fp8(b0, inv0); qa[s][3] = tree_pack4_fp8(b1, inv1);
     }
     u32 q_sa0 = (q_sc[0] & 0xFFu) | ((q_sc[1] & 0xFFu) << 8u) |
                 ((q_sc[2] & 0xFFu) << 16u) | ((q_sc[3] & 0xFFu) << 24u);
@@ -847,8 +827,8 @@ TESSERA_FN void tree_mla_mx8_body(const Mla64Args& a, tree_mla_mx8_smem<HG>& sm)
 #pragma unroll
         for (u32 nt = 0u; nt < NT; nt += 2u) {
             if (nt + 2u < NT) t64_ldm_x4_t(raw_n, t64_nope_at(sm, cur, vrow, d_base + (nt + 2u) * 8u));
-            u32 even[2] = {t64_prmt(raw[0], raw[1], 0x6420u), t64_prmt(raw[2], raw[3], 0x6420u)};
-            u32 odd[2] = {t64_prmt(raw[0], raw[1], 0x7531u), t64_prmt(raw[2], raw[3], 0x7531u)};
+            u32 even[2] = {tree_prmt(raw[0], raw[1], 0x6420u), tree_prmt(raw[2], raw[3], 0x6420u)};
+            u32 odd[2] = {tree_prmt(raw[0], raw[1], 0x7531u), tree_prmt(raw[2], raw[3], 0x7531u)};
             mma::mma_mx8(o[nt], pa, even, sa, 127u);
             mma::mma_mx8(o[nt + 1u], pa, odd, sa, 127u);
             if (nt + 2u < NT) {

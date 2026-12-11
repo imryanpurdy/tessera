@@ -144,6 +144,8 @@ fn mla_source(
     mode: MlaMode,
     min_blocks: Option<usize>,
     mla_mx8: bool,
+    fast_exp2: bool,
+    kv_l1: bool,
 ) -> Source {
     let base = if mode.is_tc() {
         tree_mla64_text()
@@ -161,6 +163,12 @@ fn mla_source(
     }
     if mode.is_tc() && !mla_mx8 {
         defs.push(("TREE_MLA_MX8", 0));
+    }
+    if mode.is_tc() && !fast_exp2 {
+        defs.push(("TREE_FAST_EXP2", 0));
+    }
+    if mode.is_tc() && kv_l1 {
+        defs.push(("TREE_KV_L1", 1));
     }
     let text = tessera_device::cuda_prefixed(base, defs);
     Source::Fixed {
@@ -202,15 +210,17 @@ fn mla_tc_splits(rows: usize, heads: usize, h_tile: usize, keys_hint: usize) -> 
     emits = mla_emits,
     needs = mla_needs(self),
     order = Order::PerConfig,
-    source = mla_source(self.s.entry, self.mode, self.s.min_blocks, self.mla_mx8),
+    source = mla_source(self.s.entry, self.mode, self.s.min_blocks, self.mla_mx8, self.fast_exp2, self.kv_l1),
     launches = mla_launches,
     load = mla_load,
-    load_key = self.s.load_key((self.mode.tag() << 1) | usize::from(self.mla_mx8)),
+    load_key = self.s.load_key((self.mode.tag() << 3) | (usize::from(self.mla_mx8) << 2) | (usize::from(self.fast_exp2) << 1) | usize::from(self.kv_l1)),
 )]
 struct CudaTreeMlaAttend {
     s: AttendSpec,
     mode: MlaMode,
     mla_mx8: bool,
+    fast_exp2: bool,
+    kv_l1: bool,
 }
 
 fn mla_accepts(k: &CudaTreeMlaAttend, input: usize, form: &dyn Stored) -> bool {
@@ -308,7 +318,7 @@ fn mla_launches(k: &CudaTreeMlaAttend, step: &Step) -> Vec<Launch> {
     emits = red_emits,
     needs = needs(Backend::Cuda, 0, RED_THREADS),
     order = Order::PerConfig,
-    source = mla_source("tree_attn_reduce", MlaMode::Scalar, None, true),
+    source = mla_source("tree_attn_reduce", MlaMode::Scalar, None, true, false, false),
     launches = red_launches,
     load = red_load,
     load_key = tessera_lower::load_key((self.total_heads, self.splits, self.v_dim, self.y_bf16)),
@@ -450,6 +460,8 @@ fn check_mla(tree: &Tree, at: T, mode: MlaMode) -> Option<Result<Vec<Draft>, Str
         s: spec,
         mode,
         mla_mx8,
+        fast_exp2: tune.fast_exp2() != 0,
+        kv_l1: s.k_form.name() == "bf16" && tune.mla_bf16_kv_l1() != 0,
     };
     Some(Ok(attend_drafts(attend, reads, &spec)))
 }

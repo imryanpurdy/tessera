@@ -72,7 +72,12 @@ fn gqa_entry(kv_name: &str, dim: usize, mode: GqaMode) -> Option<&'static str> {
     }
 }
 
-fn gqa_source(entry: &'static str, mode: GqaMode, min_blocks: Option<usize>) -> Source {
+fn gqa_source(
+    entry: &'static str,
+    mode: GqaMode,
+    min_blocks: Option<usize>,
+    fast_exp2: bool,
+) -> Source {
     let text = if mode.is_tc() {
         let mut defs: Vec<(&'static str, usize)> = Vec::new();
         if let Some(v) = min_blocks {
@@ -80,6 +85,9 @@ fn gqa_source(entry: &'static str, mode: GqaMode, min_blocks: Option<usize>) -> 
         }
         if mode == GqaMode::Bf16Tc {
             defs.push(("TREE_GQA_MX8", 0));
+        }
+        if !fast_exp2 {
+            defs.push(("TREE_FAST_EXP2", 0));
         }
         tessera_device::cuda_prefixed(tree_gqa_tc_text(), defs)
     } else {
@@ -153,15 +161,16 @@ fn gqa_tc_splits(
     emits = gqa_emits,
     needs = gqa_needs(self),
     order = Order::PerConfig,
-    source = gqa_source(self.s.entry, self.mode, self.s.min_blocks),
+    source = gqa_source(self.s.entry, self.mode, self.s.min_blocks, self.fast_exp2),
     launches = gqa_launches,
     load = gqa_load,
-    load_key = self.s.load_key((self.kv_heads << 2) | self.mode.tag()),
+    load_key = self.s.load_key((self.kv_heads << 3) | (self.mode.tag() << 1) | usize::from(self.fast_exp2)),
 )]
 struct CudaTreeGqaAttend {
     s: AttendSpec,
     kv_heads: usize,
     mode: GqaMode,
+    fast_exp2: bool,
 }
 
 fn gqa_accepts(k: &CudaTreeGqaAttend, input: usize, form: &dyn Stored) -> bool {
@@ -322,6 +331,7 @@ fn check_gqa(tree: &Tree, at: T, mode: GqaMode) -> Option<Result<Vec<Draft>, Str
         s: spec,
         kv_heads: s.kv_heads,
         mode,
+        fast_exp2: tune.fast_exp2() != 0,
     };
     Some(Ok(attend_drafts(attend, reads, &spec)))
 }
