@@ -18,6 +18,8 @@ tessera_registry::knob_table! {
     wy_min_blocks, knob 1..=4, unset;
     rec_min_blocks, knob 1..=3, unset;
     v_split, knob 1..=16, dynamic;
+    small_v_split = 8, knob 1..=16;
+    small_v_split = 4, chip "sm_121";
     dec_min_blocks, knob 1..=8, unset;
 }
 
@@ -73,9 +75,9 @@ impl DecCfg {
     }
 }
 
-fn default_v_split(d: &sites::Delta) -> usize {
+fn default_v_split(d: &sites::Delta, small: usize) -> usize {
     let want = match d.seqs.saturating_mul(d.heads) {
-        0..=32 => 8,
+        0..=32 => small,
         33..=64 => 4,
         _ => 2,
     };
@@ -445,7 +447,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return Some(vec![d0, Draft::new(rec, reads, site.out())]);
     }
     reads.push(Read::Kept(idx));
-    let v_split = tune.v_split(|| default_v_split(&site));
+    let v_split = tune.v_split(|| default_v_split(&site, tune.small_v_split()));
     let cfg = DecCfg::from_site(&site, v_split, tune.dec_min_blocks());
     let kernel = FastDeltaRows {
         site,

@@ -170,14 +170,14 @@ fn fast_delta_wy_knob() {
     let d0 = step_of(&low(&g, 4, &dev), "fast_delta_rows").clone();
     let d1 = step_of(&low(&g, 4, &ovr), "fast_delta_rows").clone();
     assert!(!src_of(&d1).starts_with(wy) && d0.kernel.load_key() == d1.kernel.load_key());
-    assert_eq!(common::grid(&d0), (8, 8, 64));
+    assert_eq!(common::grid(&d0), (8, 4, 64));
     for (spec, grid, def) in [
         ("v_split=1", (8, 1, 256), "DEC_WARPS 8\n"),
         ("v_split=2", (8, 2, 128), "DEC_WARPS 4\n"),
-        ("v_split=4", (8, 4, 64), "DEC_VEC 2\n"),
+        ("v_split=8", (8, 8, 64), "FAST_DELTA"),
         ("v_split=5", (8, 5, 64), "DEC_VEC 2\n"),
         ("v_split=16", (8, 16, 32), "DEC_WARPS 1\n"),
-        ("dec_min_blocks=3", (8, 8, 64), "DEC_BLK 3\n"),
+        ("dec_min_blocks=3", (8, 4, 64), "DEC_BLK 3\n"),
         ("v_split=1;dec_min_blocks=8", (8, 1, 256), "DEC_BLK 1\n"),
     ] {
         let st = step_of(&low(&g, 4, &with_knob(&dev, spec)), "fast_delta_rows").clone();
