@@ -9,12 +9,32 @@ use tessera_lower::{
     Step, T, Tree, sites,
 };
 
-const DEC_MAX_ROWS: usize = 16;
+const DEC_MAX_ROWS: usize = 32;
 const CFG: [(usize, usize, usize, usize); 2] = [(64, 16, 1_280, 640), (256, 32, 3_072, 1_536)];
 
 tessera_registry::knob_table! {
     kernel "cuda_delta_dec_fast";
-    dec_max_rows = DEC_MAX_ROWS, knob 0..=16;
+    dec_max_rows = DEC_MAX_ROWS, knob 0..=32;
+    wide_min_rows = 2, knob 1..=33;
+    wide_min_rows = 1, chip "sm_121";
+    groups = 8, knob 1..=24;
+    v4_warps = 8, knob 2..=8;
+    v4_warps = 2, chip "sm_121";
+    v4_groups = 3, knob 1..=12;
+    v4_groups = 4, chip "sm_121";
+}
+
+fn dec_cfg(wide: bool, v4_warps: usize) -> (usize, usize, usize, usize) {
+    if !wide {
+        CFG[0]
+    } else {
+        (
+            v4_warps * 32,
+            32,
+            1024 + 256 * v4_warps,
+            512 + 128 * v4_warps,
+        )
+    }
 }
 
 tessera_device::device_module!(
@@ -28,7 +48,7 @@ fn form_bf16(form: &dyn Stored) -> Option<bool> {
         .or_else(|| (n == F32_FORM.name()).then_some(false))
 }
 
-fn dec_source(wide: bool, flags: u8, commit: bool) -> Source {
+fn dec_source(wide: bool, flags: u8, commit: bool, v4_warps: usize, groups: usize) -> Source {
     const NAMES: [&str; 8] = [
         "cuda_delta_dec128_fast",
         "cuda_delta_dec128_fast_bf16",
@@ -45,8 +65,20 @@ fn dec_source(wide: bool, flags: u8, commit: bool) -> Source {
         flags != 0
     };
     let idx = (usize::from(commit) << 2) | (usize::from(wide) << 1) | usize::from(has_bf16);
+    let mut defs = Vec::new();
+    if wide {
+        if v4_warps != 8 {
+            defs.push(("DDEC_V4_WARPS", v4_warps));
+        }
+        if groups != 3 {
+            defs.push(("DDEC_V4_GROUPS", groups));
+        }
+    } else if groups != 8 {
+        defs.push(("DDEC_GROUPS", groups));
+    }
+    let text = tessera_device::cuda_prefixed(delta_dec_text(), defs);
     Source::Fixed {
-        text: ByBackend::from_fn(|_| delta_dec_text()),
+        text: ByBackend::from_fn(move |_| text),
         entry: NAMES[idx],
     }
 }
@@ -59,9 +91,9 @@ fn dec_source(wide: bool, flags: u8, commit: bool) -> Source {
     guess = GUESS * 0.20,
     accepts = dec_accepts,
     emits = dec_emits,
-    needs = dec_needs(self.wide, self.keeping == Keeping::Commits),
+    needs = dec_needs(self.wide, self.v4_warps, self.keeping == Keeping::Commits),
     order = Order::PerConfig,
-    source = dec_source(self.wide, self.flags, self.keeping == Keeping::Commits),
+    source = dec_source(self.wide, self.flags, self.keeping == Keeping::Commits, self.v4_warps, self.groups),
     launches = dec_launches,
     commit = dec_commit,
     no_spare,
@@ -71,10 +103,12 @@ struct CudaDeltaDecFast {
     keeping: Keeping,
     wide: bool,
     flags: u8,
+    v4_warps: usize,
+    groups: usize,
 }
 
-fn dec_needs(wide: bool, commit: bool) -> Needs {
-    let (threads, _, smem, c_smem) = CFG[usize::from(wide)];
+fn dec_needs(wide: bool, v4_warps: usize, commit: bool) -> Needs {
+    let (threads, _, smem, c_smem) = dec_cfg(wide, v4_warps);
     needs(Backend::Cuda, if commit { c_smem } else { smem }, threads)
 }
 
@@ -94,7 +128,7 @@ fn dec_emits(k: &CudaDeltaDecFast, form: &dyn Stored) -> bool {
 fn dec_launches(k: &CudaDeltaDecFast, step: &Step) -> Vec<Launch> {
     let (s, rows) = (&k.site, k.keeping.rows(k.site.rows));
     let sf = usize::from(k.keeping != Keeping::Peeks) | (usize::from(k.flags) << 8);
-    let (threads, tile_w, _, _) = CFG[usize::from(k.wide)];
+    let (threads, tile_w, _, _) = dec_cfg(k.wide, k.v4_warps);
     let across = s.seqs.min(rows.most()) * s.heads * (s.width / tile_w);
     let tail = [
         step.out(),
@@ -132,7 +166,12 @@ fn propose_dec_fast(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         && s.seqs > 0
         && (s.seqs >= 5 || s.heads >= 8);
     let rows = s.rows.most();
-    let wide = rows >= 2 && s.width.is_multiple_of(32);
+    let target = Target {
+        rows: rows as u64,
+        chip: &tree.chip,
+    };
+    let tune = Tune::at(&tree.knobs, target);
+    let wide = rows >= tune.wide_min_rows() && s.width.is_multiple_of(32);
     let blocks = s
         .seqs
         .min(rows)
@@ -144,14 +183,20 @@ fn propose_dec_fast(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         && blocks > 0
         && blocks.max(s.seqs) <= i32::MAX as usize
         && s.heads.max(s.width) <= u32::MAX as usize;
-    let target = Target {
-        rows: rows as u64,
-        chip: &tree.chip,
-    };
-    let dec_max = Tune::at(&tree.knobs, target).dec_max_rows();
+    let dec_max = tune.dec_max_rows();
     if !in_bounds || dec_max > DEC_MAX_ROWS || rows > dec_max {
         return None;
     }
+    let v4_warps = match tune.v4_warps() {
+        2 | 3 => 2,
+        4..=7 => 4,
+        _ => 8,
+    };
+    let groups = if wide {
+        tune.v4_groups()
+    } else {
+        tune.groups()
+    };
     let (idx, [slots, positions]) = s.state?;
     let mut flags = u8::from(form_bf16(tree.node(at).form)?) << 5;
     for (i, r) in s.reads.into_iter().enumerate() {
@@ -164,6 +209,8 @@ fn propose_dec_fast(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         keeping: tree.keeping(),
         wide,
         flags,
+        v4_warps,
+        groups,
     };
     Some(vec![Draft::new(k, reads, s.out())])
 }

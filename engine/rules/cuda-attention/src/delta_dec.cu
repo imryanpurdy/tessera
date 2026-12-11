@@ -10,8 +10,11 @@ using namespace tessera;
 #ifndef DDEC_GROUPS
 #define DDEC_GROUPS 8
 #endif
+#ifndef DDEC_V4_WARPS
+#define DDEC_V4_WARPS 8
+#endif
 #ifndef DDEC_V4_THREADS
-#define DDEC_V4_THREADS 256
+#define DDEC_V4_THREADS (DDEC_V4_WARPS * 32)
 #endif
 #ifndef DDEC_V4_GROUPS
 #define DDEC_V4_GROUPS 3
@@ -19,7 +22,9 @@ using namespace tessera;
 
 #if defined(TESSERA_CUDA)
 
-static_assert(DDEC_THREADS == 64 && DDEC_V4_THREADS == 256, "DDEC thread count");
+static_assert(DDEC_THREADS == 64 && DDEC_V4_THREADS == DDEC_V4_WARPS * 32 &&
+                  (DDEC_V4_WARPS == 2 || DDEC_V4_WARPS == 4 || DDEC_V4_WARPS == 8),
+              "DDEC thread count");
 
 namespace {
 
@@ -94,7 +99,7 @@ template <> struct DdecVec<false> {
 
 template <> struct DdecVec<true> {
     using T = float4;
-    static constexpr u32 WARPS = 8u, I_PER = 4u, TILE_SH = 5u, ELEM_SH = 2u;
+    static constexpr u32 WARPS = DDEC_V4_WARPS, I_PER = 32u / DDEC_V4_WARPS, TILE_SH = 5u, ELEM_SH = 2u;
     static TESSERA_FN T zero() { return make_float4(0.0f, 0.0f, 0.0f, 0.0f); }
     static TESSERA_FN T ld_io(const float* p, u64 i, bool bf) {
         if (!bf) return *reinterpret_cast<const float4*>(p + i);
@@ -167,8 +172,11 @@ template <bool WIDE> struct alignas(16) DdecSmem<WIDE, true> {
     typename DdecVec<WIDE>::T red_a[DdecVec<WIDE>::WARPS][8];
     float k[128];
 };
-static_assert(sizeof(DdecSmem<false>) == 1280u && sizeof(DdecSmem<true>) == 3072u
-    && sizeof(DdecSmem<false, true>) == 640u && sizeof(DdecSmem<true, true>) == 1536u, "DdecSmem");
+static_assert(sizeof(DdecSmem<false>) == 1280u &&
+                  sizeof(DdecSmem<true>) == 1024u + 256u * DDEC_V4_WARPS &&
+                  sizeof(DdecSmem<false, true>) == 640u &&
+                  sizeof(DdecSmem<true, true>) == 512u + 128u * DDEC_V4_WARPS,
+              "DdecSmem");
 
 template <bool WIDE, bool HAS_BF16, bool COMMIT = false>
 TESSERA_FN void ddec_run(
@@ -233,9 +241,12 @@ TESSERA_FN void ddec_run(
         if (!seen || pos != prev) {
             if constexpr (COMMIT) if (seen) __syncthreads();
             u64 qk_row = (u64(r) * u64(kv_heads) + u64(kh)) * u64(DK);
-            if constexpr (WIDE) {
+            if constexpr (V::WARPS == 8u) {
                 if (tid < DK) sm.k[tid] = ddec_ld1(k, qk_row + u64(tid), bf_k);
                 else if constexpr (!COMMIT) sm.q[tid - DK] = ddec_ld1(q, qk_row + u64(tid - DK), bf_q) * scale;
+            } else if constexpr (V::WARPS == 4u) {
+                sm.k[tid] = ddec_ld1(k, qk_row + u64(tid), bf_k);
+                if constexpr (!COMMIT) sm.q[tid] = ddec_ld1(q, qk_row + u64(tid), bf_q) * scale;
             } else {
                 u64 qk_base = qk_row + u64(tid << 1u);
                 *reinterpret_cast<float2*>(&sm.k[tid << 1u]) = ddec_ld2(k, qk_base, bf_k);

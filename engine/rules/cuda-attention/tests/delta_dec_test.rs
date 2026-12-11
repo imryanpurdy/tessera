@@ -135,10 +135,10 @@ fn delta_dec_lowering() {
         |g: &Graph, r, d: &Device| low(g, &[(Rows, r)], d).steps[0].kernel.name().to_owned();
     let g_prod = ragged_delta(30, [24, 8, 128, 128], 64);
 
-    // Small seqs, rows>16, dk!=128, dv%16!=0 decline fast decode.
+    // Small seqs, rows>32, dk!=128, dv%16!=0 decline fast decode.
     for (g, r) in [
         (ragged_delta(2, [4, 2, 128, 128], 64), 4u64),
-        (g_prod.clone(), 17),
+        (g_prod.clone(), 33),
         (ragged_delta(16, [24, 8, 64, 128], 32), 4),
         (ragged_delta(16, [24, 8, 128, 24], 32), 4),
     ] {
@@ -146,12 +146,13 @@ fn delta_dec_lowering() {
     }
 
     let cases = [
-        (1u64, FAST, (192, 64)),
-        (2, V4, (192, 256)),
-        (4, V4, (384, 256)),
-        (6, V4, (576, 256)),
-        (8, V4, (768, 256)),
-        (16, V4, (1536, 256)),
+        (1u64, V4, (96, 64)),
+        (2, V4, (192, 64)),
+        (4, V4, (384, 64)),
+        (6, V4, (576, 64)),
+        (8, V4, (768, 64)),
+        (16, V4, (1536, 64)),
+        (32, V4, (2880, 64)),
     ];
     for (rows, ent, grid) in cases {
         let p = low(&g_prod, &[(Rows, rows)], &dev);
@@ -162,7 +163,7 @@ fn delta_dec_lowering() {
 
     // Small seqs with heads>=8 caps grid by seqs.
     let g4 = ragged_delta(4, [24, 8, 128, 128], 32);
-    assert_eq!(grid_of(&low(&g4, &[(Rows, 8)], &dev)), (384, 256));
+    assert_eq!(grid_of(&low(&g4, &[(Rows, 8)], &dev)), (384, 64));
     let g8 = ragged_delta(8, [4, 2, 128, 128], 32);
     assert_eq!(entry_of(&low(&g8, &[(Rows, 2)], &dev), 0), V4);
 
@@ -189,13 +190,11 @@ fn delta_dec_lowering() {
     assert!(pk.steps[0].kernel.no_spare());
     assert_eq!(entry_of(&pk, 0), V4);
     assert_eq!(entry_of(&pk, pk.commit().start), V4_CMT);
-    assert_eq!(pk.steps[0].kernel.needs().group_bytes, 3_072);
-    assert_eq!(
-        pk.steps[pk.commit().start].kernel.needs().group_bytes,
-        1_536
-    );
+    assert_eq!(pk.steps[0].kernel.needs().group_bytes, 1_536);
+    assert_eq!(pk.steps[pk.commit().start].kernel.needs().group_bytes, 768);
 
-    let pk1 = low(&g_prod, &[(Rows, 1), (PEEK, 1)], &dev);
+    let g48 = ragged_delta(16, [24, 8, 128, 48], 32);
+    let pk1 = low(&g48, &[(Rows, 1), (PEEK, 1)], &dev);
     assert_eq!(
         (entry_of(&pk1, 0), entry_of(&pk1, pk1.commit().start)),
         (FAST, FAST_CMT)
@@ -228,12 +227,15 @@ fn delta_dec_parity() {
         let s16 = [0, 3, 7, 19, 0, 3, 7, 19, 0, 3, 7, 19, 0, 3, 7, 19];
         let p16 = [3, 4, 3, 3, 4, 5, 4, 4, 5, 0, 5, 5, 6, 1, 6, 6];
         let c8 = ([0, 2, 3, 5, 7, 11, 17, 19], [2, 0, 3, 0, 2, 0, 0, 2]);
+        let s32 = [3u32; 32];
+        let p32: [u32; 32] = std::array::from_fn(|i| 7 + i as u32);
         let steps: &[(&str, &[u32], &[u32], u64)] = &[
             ("seed_r8", &s16[..8], &[0, 0, 0, 0, 1, 1, 1, 1], 101),
             ("c1_r1", &[3], &[2], 102),
             ("c1_rst_r6", &[3; 6], &[3, 3, 0, 0, 1, 2], 103),
             ("c8_r8", &c8.0, &c8.1, 104),
             ("r16", &s16, &p16, 105),
+            ("r32", &s32, &p32, 106),
         ];
 
         let mut runner = open(low(&g_f32, &[(Rows, 8)], &dev), &settings).unwrap();
@@ -242,7 +244,11 @@ fn delta_dec_parity() {
             let want = ref_one(&g_f32, &mut store, &inp);
             if i > 0 {
                 let p = low(&g_f32, &[(Rows, sl.len() as u64)], &dev);
-                assert_eq!(entry_of(&p, 0), if sl.len() >= 2 { V4 } else { FAST });
+                if sl.len() >= 2 {
+                    assert_eq!(entry_of(&p, 0), V4);
+                } else {
+                    assert!(matches!(entry_of(&p, 0), V4 | FAST));
+                }
                 runner.replan(&p).unwrap();
             }
             check_t(&run_one(runner.as_mut(), &inp), &want, lim, label);
