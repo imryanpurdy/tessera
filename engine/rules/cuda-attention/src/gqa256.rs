@@ -35,9 +35,18 @@ tessera_registry::knob_table! {
     splits, knob 1..=32, unset;
     split_goal, knob 1..=2048, unset;
     split_cap = 32, knob 1..=32;
+    split_wave, knob 1..=512, unset;
+    split_min_keys = 0, knob 0..=4096;
     min_blocks, knob 1..=4, unset;
+    bf16_min_blocks, knob 1..=4, unset;
     reduce_min_blocks, knob 1..=8, unset;
     fp8_mma = 0, knob 0..=1;
+    bf16_kv_l1 = 0, knob 0..=1;
+    split_wave = 192, chip "sm_121";
+    split_cap = 16, chip "sm_121";
+    split_min_keys = 128, chip "sm_121";
+    bf16_min_blocks = 3, chip "sm_121";
+    bf16_kv_l1 = 1, chip "sm_121";
 }
 
 tessera_registry::knob_table! {
@@ -51,10 +60,14 @@ struct GqaKnobs {
     splits: Option<usize>,
     split_goal: Option<usize>,
     split_cap: usize,
+    split_wave: Option<usize>,
+    split_min_keys: usize,
     min_blocks: Option<usize>,
+    bf16_min_blocks: Option<usize>,
     min_groups: usize,
     reduce_min_blocks: Option<usize>,
     fp8_mma: bool,
+    bf16_kv_l1: bool,
 }
 
 impl GqaKnobs {
@@ -66,10 +79,14 @@ impl GqaKnobs {
                 splits: Some(1),
                 split_goal: None,
                 split_cap: 1,
+                split_wave: None,
+                split_min_keys: 0,
                 min_blocks: t.min_blocks(),
+                bf16_min_blocks: None,
                 min_groups: t.min_groups(),
                 reduce_min_blocks: None,
                 fp8_mma: false,
+                bf16_kv_l1: false,
             }
         } else {
             let t = Bf16Tune::at(&tree.knobs, target);
@@ -77,10 +94,14 @@ impl GqaKnobs {
                 splits: t.splits(),
                 split_goal: t.split_goal(),
                 split_cap: t.split_cap(),
+                split_wave: t.split_wave(),
+                split_min_keys: t.split_min_keys(),
                 min_blocks: t.min_blocks(),
+                bf16_min_blocks: t.bf16_min_blocks(),
                 min_groups: 1,
                 reduce_min_blocks: t.reduce_min_blocks(),
                 fp8_mma: t.fp8_mma() != 0,
+                bf16_kv_l1: t.bf16_kv_l1() != 0,
             }
         }
     }
@@ -115,6 +136,9 @@ fn gqa256_splits(groups: usize, picks: usize, tile: usize, tune: GqaKnobs) -> us
     if let Some(goal) = tune.split_goal {
         return goal.div_ceil(groups.max(1)).next_power_of_two().min(cap);
     }
+    if let Some(wave) = tune.split_wave {
+        return super::tune::wave_splits(groups, picks, wave, cap, tune.split_min_keys);
+    }
     let ends: &[usize] = &[16, 32, 64, 128];
     (1usize << ends.iter().filter(|&&end| groups <= end).count()).min(cap)
 }
@@ -144,7 +168,7 @@ fn gqa256_fixed(
     source = gqa256_attn_source(self),
     launches = gqa256_launches,
     load = gqa256_load,
-    load_key = tessera_lower::load_key(((self.exact, self.rows, self.queries, self.heads, self.kv_heads, self.keys, self.context), (self.kept.name(), self.is_index, self.picks, self.ragged, self.has_sinks, self.scale.to_bits()), (self.window, self.splits, self.min_blocks, self.fp8_mma, self.x_bf16, self.y_bf16, self.kv_form.name(), self.entry))),
+    load_key = tessera_lower::load_key(((self.exact, self.rows, self.queries, self.heads, self.kv_heads, self.keys, self.context), (self.kept.name(), self.is_index, self.picks, self.ragged, self.has_sinks, self.scale.to_bits()), (self.window, self.splits, self.min_blocks, self.fp8_mma, self.kv_l1, self.x_bf16, self.y_bf16, self.kv_form.name(), self.entry))),
     unproven,
 )]
 struct FastGqa256 {
@@ -165,6 +189,7 @@ struct FastGqa256 {
     splits: usize,
     min_blocks: Option<u32>,
     fp8_mma: bool,
+    kv_l1: bool,
     x_bf16: bool,
     y_bf16: bool,
     kv_form: &'static dyn Stored,
@@ -237,6 +262,9 @@ fn gqa256_attn_source(k: &FastGqa256) -> Source {
         .collect();
     if k.fp8_mma {
         defs.push(("GQA256_FP8_MMA", 1));
+    }
+    if k.kv_l1 {
+        defs.push(("ATTN_CP_CA", 1));
     }
     gqa256_fixed(base, k.entry, io_defs(defs, k.x_bf16, k.y_bf16, false))
 }
@@ -523,6 +551,11 @@ fn check_gqa256_mode(tree: &Tree, at: T, exact: bool) -> Option<Result<Vec<Draft
     let lists_ext = rows_ext.times(span.heads);
     let (before, after) = a.mask.window(most);
     let window = (before.min(u32::MAX as usize), after.min(u32::MAX as usize));
+    let is_bf16 = !exact && kv_form.name() == "bf16";
+    let min_blocks = tune
+        .min_blocks
+        .or_else(|| is_bf16.then_some(tune.bf16_min_blocks).flatten())
+        .map(|v| v as u32);
     let attend = FastGqa256 {
         exact,
         rows: rows_ext,
@@ -539,8 +572,9 @@ fn check_gqa256_mode(tree: &Tree, at: T, exact: bool) -> Option<Result<Vec<Draft
         scale: a.scale,
         window,
         splits,
-        min_blocks: tune.min_blocks.map(|v| v as u32),
+        min_blocks,
         fp8_mma: !exact && kv_form.name() == "fp8" && tune.fp8_mma,
+        kv_l1: is_bf16 && tune.bf16_kv_l1,
         x_bf16,
         y_bf16: attend_y_bf16,
         kv_form,
