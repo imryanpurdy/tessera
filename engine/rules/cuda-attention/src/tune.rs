@@ -8,10 +8,13 @@ macro_rules! mla_knob_table {
             splits, knob 1..=32, unset;
             split_goal, knob 1..=2048, unset;
             split_cap = 32, knob 1..=32;
+            split_wave, knob 1..=512, unset;
+            split_min_keys = 0, knob 0..=4096;
             min_blocks, knob 1..=16, unset;
             reduce_min_blocks, knob 1..=16, unset;
             reduce_threads = 160, knob 32..=1024;
             fp8_q = 0, knob 0..=1;
+            kv_l1 = 0, knob 0..=1;
             host_stage_min_rows = 16, knob 0..=4096;
             host_stage_mb = 48, knob 1..=512;
             host_stage_min_blocks, knob 1..=6, unset;
@@ -22,12 +25,9 @@ macro_rules! mla_knob_table {
 
 mla_knob_table! {
     "fast_mla_attend" as MlaTune;
-    split_wave, knob 1..=512, unset;
-    split_min_keys = 0, knob 0..=4096;
     fp8_db_max_rows = 32, knob 0..=usize::MAX as u64;
     i4_v512_min_rows = 16, knob 1..=128;
     i4_wide_min_heads = 32, knob 32..=128;
-    kv_l1 = 0, knob 0..=1;
     split_wave = 96, chip "sm_121";
     split_cap = 24, chip "sm_121";
     split_min_keys = 128, chip "sm_121";
@@ -44,6 +44,10 @@ mla_knob_table! {
     multirow_fp8_row_keys = 0, knob 0..=262_144;
     multirow_min_keys = 4096, rows 512..=2048, chip "sm_121";
     multirow_fp8_row_keys = 2560, chip "sm_121";
+    split_wave = 48, chip "sm_121";
+    split_min_keys = 128, chip "sm_121";
+    reduce_threads = 128, chip "sm_121";
+    reduce_min_blocks = 8, chip "sm_121";
 }
 
 tessera_registry::knob_table! {
@@ -51,9 +55,16 @@ tessera_registry::knob_table! {
     splits, knob 1..=128, unset;
     split_goal, knob 1..=2048, unset;
     split_cap = 64, knob 1..=128;
+    split_wave, knob 1..=512, unset;
+    split_min_keys = 0, knob 0..=4096;
     min_blocks, knob 1..=16, unset;
     reduce_min_blocks, knob 1..=16, unset;
     reduce_threads = 128, knob 32..=256;
+    kv_l1 = 0, knob 0..=1;
+    split_wave = 240, chip "sm_121";
+    split_cap = 60, chip "sm_121";
+    split_min_keys = 48, chip "sm_121";
+    kv_l1 = 1, chip "sm_121";
 }
 
 tessera_registry::knob_table! {
@@ -129,12 +140,12 @@ impl<'a> AttendTune<'a> {
         pub(super) fn splits -> Option<usize>;
         pub(super) fn split_goal -> Option<usize>;
         pub(super) fn split_cap -> usize;
+        pub(super) fn split_wave -> Option<usize>;
+        pub(super) fn split_min_keys -> usize;
         pub(super) fn min_blocks -> Option<usize>;
         pub(super) fn reduce_min_blocks -> Option<usize>;
         pub(super) fn reduce_threads -> usize;
         @mla
-        pub(super) fn split_wave -> Option<usize> = None;
-        pub(super) fn split_min_keys -> usize = 0;
         pub(super) fn fp8_db_max_rows -> usize = 0;
         pub(super) fn i4_v512_min_rows -> usize = 16;
         pub(super) fn i4_wide_min_heads -> usize = 32;
@@ -150,7 +161,11 @@ impl<'a> AttendTune<'a> {
     }
 
     pub(super) fn kv_l1(self) -> bool {
-        matches!(self, Self::Mla(t) if t.kv_l1() != 0)
+        match self {
+            Self::Mla(t) => t.kv_l1() != 0,
+            Self::Mla64(t) => t.kv_l1() != 0,
+            Self::Gqa(t) => t.kv_l1() != 0,
+        }
     }
 
     pub(super) fn multirow_min_rows(self) -> usize {
@@ -251,7 +266,7 @@ pub(super) fn wave_splits(
             return full.max(1);
         }
         let half = (wave / 2) / groups;
-        if half >= 1 && half <= key_cap {
+        if groups > 1 && half >= 1 && half <= key_cap {
             return half;
         }
         return key_cap;
