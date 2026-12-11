@@ -27,6 +27,9 @@ tessera_registry::knob_table! {
     cols = 4, knob 1..=8;
     min_blocks = 4, knob 1..=16;
     max_mt = 4, knob 1..=4;
+    evict = 0, knob 0..=1;
+    hw16 = 1, knob 0..=1;
+    u4_min_k = 1024, knob 256..=16384;
 }
 
 const DOT_ENTRIES: [&str; 3] = [
@@ -84,6 +87,7 @@ fn flag_bytes(flags: u8, bit: u8, elems: usize) -> f64 {
         self.warps,
         self.cols,
         self.min_blocks,
+        [self.evict, self.hw16, self.u4],
     )),
     unproven,
 )]
@@ -98,6 +102,9 @@ struct CudaBatched {
     warps: usize,
     cols: usize,
     min_blocks: usize,
+    evict: bool,
+    hw16: bool,
+    u4: bool,
 }
 
 impl CudaBatched {
@@ -107,8 +114,9 @@ impl CudaBatched {
 
     fn grid(self) -> (usize, usize) {
         let rtiles = self.m.div_ceil(self.mt);
-        let ctiles = self.n.div_ceil(self.warps * self.cols);
-        (self.batches * rtiles, ctiles)
+        let groups = self.warps * if self.hw16 { 2 } else { 1 };
+        let ctiles = self.n.div_ceil(groups * self.cols);
+        (self.batches.saturating_mul(rtiles), ctiles)
     }
 
     fn defs(self) -> Vec<(&'static str, usize)> {
@@ -121,6 +129,24 @@ impl CudaBatched {
         }
         if self.min_blocks != 4 {
             out.push(("BM_MIN_BLK", self.min_blocks));
+        }
+        if flag_bf16(self.flags, 0) {
+            out.push(("BM_X_BF16", 1));
+        }
+        if flag_bf16(self.flags, 1) {
+            out.push(("BM_W_BF16", 1));
+        }
+        if flag_bf16(self.flags, 2) {
+            out.push(("BM_Y_BF16", 1));
+        }
+        if self.evict {
+            out.push(("BM_EVICT", 1));
+        }
+        if self.hw16 {
+            out.push(("BM_HW16", 1));
+        }
+        if self.u4 {
+            out.push(("BM_U4", 1));
         }
         out
     }
@@ -144,7 +170,6 @@ fn bm_launches(k: &CudaBatched, step: &Step) -> Vec<Launch> {
         Arg::count(k.k),
         Arg::count(k.x_div),
         Arg::count(k.batches),
-        Arg::count(usize::from(k.flags)),
     ];
     vec![Launch {
         args,
@@ -223,6 +248,8 @@ fn propose_batched(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
     let tune = BatchedTune::at(&tree.knobs, plan_target(tree, m));
     let mt = dot_mt(m, tune.max_mt());
+    let hw16 = x_bf16 && w_bf16 && k == STEP && tune.hw16() != 0;
+    let u4 = !hw16 && x_bf16 && w_bf16 && k >= tune.u4_min_k() && k.is_multiple_of(8);
     let kernel = CudaBatched {
         batches,
         m,
@@ -234,6 +261,9 @@ fn propose_batched(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         warps: tune.warps(),
         cols: tune.cols(),
         min_blocks: tune.min_blocks(),
+        evict: tune.evict() != 0,
+        hw16,
+        u4,
     };
     let (gx, gy) = kernel.grid();
     if gx == 0 || gy == 0 || gx > MAX_GRID_X || gy > MAX_GRID_Y {

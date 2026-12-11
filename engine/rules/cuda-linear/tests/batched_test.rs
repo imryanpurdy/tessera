@@ -108,6 +108,21 @@ fn batched_cuda_parity() {
             bf16: false,
             knobs: &["max_mt=1"],
         },
+        Case {
+            dims: [16, 16, 4, 512, 128],
+            bf16: true,
+            knobs: &[],
+        },
+        Case {
+            dims: [16, 16, 8, 128, 512],
+            bf16: true,
+            knobs: &[],
+        },
+        Case {
+            dims: [2, 2, 3, 13, 128],
+            bf16: true,
+            knobs: &["cols=2"],
+        },
     ];
     let mut rng = Noise(0xBA7C_1001);
     for c in cases {
