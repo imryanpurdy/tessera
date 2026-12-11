@@ -2,14 +2,15 @@
 #![allow(dead_code)]
 
 use tessera_gpukit::backend::{Backend, picked};
-use tessera_gpukit::platform::{Asked, Platform};
+use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Picks, Rows, Seqs};
 use tessera_graph::{
     Act, DType, Dim, DimExpr, EntryKind, Graph, Mask, PathSeg, Port, Qsa, Role, TensorType,
 };
 use tessera_interp::Tensor;
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{COMMIT, Device, Limits, PEEK, Plan, Settings, Shape, Source, Step, lower};
+use tessera_lower::{COMMIT, Device, PEEK, Plan, Settings, lower};
+pub use tessera_rule_cases::testing::*;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::Noise;
@@ -64,30 +65,6 @@ pub fn qsa_cfg(compress: u32, budget: u32, rotary: u32) -> Qsa {
     }
 }
 
-/// Values of `t`, widened from BF16 if needed.
-pub fn as_f32(t: &Tensor) -> Vec<f32> {
-    if t.dtype() == DType::Bf16 {
-        BF16_FORM.unpack_all(t.bytes())
-    } else {
-        t.floats().unwrap().to_vec()
-    }
-}
-
-/// Some step of `plan` runs the kernel `name`.
-pub fn has_step(plan: &Plan, name: &str) -> bool {
-    plan.steps.iter().any(|s| s.kernel.name() == name)
-}
-
-/// Bit patterns of `v`.
-pub fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
-
-pub fn run_step(r: &mut dyn tessera_run::Run, ins: &[Tensor]) -> Tensor {
-    let views: Vec<_> = ins.iter().map(Tensor::view).collect();
-    r.run(&views).unwrap().remove(0)
-}
-
 /// Feeds `ins`, runs forward, then commits `keep` rows.
 pub fn peek_commit(r: &mut dyn tessera_run::Run, ins: &[Tensor], keep: u32) {
     let views: Vec<_> = ins.iter().map(Tensor::view).collect();
@@ -98,29 +75,9 @@ pub fn peek_commit(r: &mut dyn tessera_run::Run, ins: &[Tensor], keep: u32) {
     r.submit(cmt).unwrap();
 }
 
-/// First `k` rows of each tensor in `x`.
-pub fn head_rows(x: &[Tensor], k: usize) -> Vec<Tensor> {
-    let mut out = Vec::new();
-    for t in x {
-        let mut sh = t.shape.clone();
-        let stride = t.bytes().len() / sh[0];
-        sh[0] = k;
-        out.push(Tensor::from_bytes(sh, t.dtype(), &t.bytes()[..k * stride]));
-    }
-    out
-}
-
-/// Grid launch of `s` as (across, down, threads).
-pub fn grid(s: &Step) -> (usize, usize, usize) {
-    let Shape::Grid {
-        across,
-        down,
-        threads,
-    } = s.kernel.launches(s)[0].shape
-    else {
-        panic!("expected grid launch");
-    };
-    (across, down, threads)
+/// Clones `base` and parses every knob override in `specs`.
+pub fn with_knobs(base: &Device, specs: &[&str]) -> Device {
+    tuned(base, specs)
 }
 
 /// Uploads page tables of `plan`, in reverse order if `rev`.
@@ -328,24 +285,6 @@ pub fn tri_inputs(ws: [usize; 3], at: &[(u32, u32)], bf: bool, rng: &mut Noise) 
     vec![mk(ws[0]), mk(ws[1]), mk(ws[2]), u(|x| x.0), u(|x| x.1)]
 }
 
-/// A test GPU of `backend`: CUDA discrete, others integrated.
-pub fn test_platform(backend: &'static str, arch: &str, group_bytes: usize) -> Platform {
-    Platform::new(Asked {
-        backend,
-        arch: arch.into(),
-        name: arch.into(),
-        driver: String::new(),
-        limits: Limits {
-            group_bytes,
-            ..Limits::assumed()
-        },
-        units: if backend == "cuda" { 188 } else { 40 },
-        bandwidth: if backend == "cuda" { 1792e9 } else { 256e9 },
-        integrated: backend != "cuda",
-        memory: 64 << 30,
-    })
-}
-
 /// A GB10-like integrated GPU.
 pub fn igpu() -> Platform {
     Platform {
@@ -438,101 +377,4 @@ pub fn kept_graph_seqs(s: u64, m: Mask, c: u64, r: u64, d: u64, sunk: bool) -> G
 /// Kept-KV attention with `2 * Rows` query/KV tokens.
 pub fn doubled_kept_graph(seqs: u64, ctx: u64, rows: u64, dim: u64) -> Graph {
     kept_graph_scaled(seqs, Mask::Causal, ctx, rows, dim, false, 2)
-}
-
-/// Fixed backend source text of `src`.
-pub fn fixed_src(src: Source, be: Backend) -> &'static str {
-    match src {
-        Source::Fixed { text, .. } => text[be],
-        Source::Made(_) => "",
-    }
-}
-
-/// Clones `base` and parses every knob override in `specs`.
-pub fn with_knobs(base: &Device, specs: &[&str]) -> Device {
-    let mut d = base.clone();
-    for s in specs {
-        d.knobs.parse(s).unwrap();
-    }
-    d
-}
-
-/// Asserts every invalid knob spec in `specs` fails to parse.
-pub fn assert_bad_knobs(base: &Device, specs: &[&str]) {
-    let mut d = base.clone();
-    for s in specs {
-        assert!(d.knobs.parse(s).is_err(), "{s}");
-    }
-}
-
-/// Finds first step matching `rule` and optional kernel `name`.
-pub fn find_step<'a>(plan: &'a Plan, rule: &str, name: Option<&str>) -> &'a Step {
-    plan.steps
-        .iter()
-        .find(|s| s.rule == rule && name.is_none_or(|n| s.kernel.name() == n))
-        .unwrap_or_else(|| panic!("missing step rule={rule} name={name:?}"))
-}
-
-/// Target graph, sizes, device, and step selector for knob tests.
-pub struct KnobTarget<'a> {
-    pub g: &'a Graph,
-    pub sizes: &'a [(DimName, u64)],
-    pub base: &'a Device,
-    pub be: Backend,
-    pub rule: &'a str,
-    pub name: Option<&'a str>,
-}
-
-impl<'a> KnobTarget<'a> {
-    pub fn new(
-        g: &'a Graph,
-        sizes: &'a [(DimName, u64)],
-        base: &'a Device,
-        be: Backend,
-        rule: &'a str,
-        name: Option<&'a str>,
-    ) -> Self {
-        Self {
-            g,
-            sizes,
-            base,
-            be,
-            rule,
-            name,
-        }
-    }
-
-    pub fn plan(&self, specs: &[&str]) -> Plan {
-        lower(self.g, 0, self.sizes, &with_knobs(self.base, specs)).unwrap()
-    }
-
-    /// Checks `prefix` and `load_key` change iff `hit`.
-    pub fn check_prefix(&self, specs: &[&str], prefix: &str, hit: bool) {
-        let (p0, p1) = (self.plan(&[]), self.plan(specs));
-        let (s0, s1) = (
-            find_step(&p0, self.rule, self.name),
-            find_step(&p1, self.rule, self.name),
-        );
-        let head = prefix
-            .split_whitespace()
-            .take(2)
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(!fixed_src(s0.kernel.source(), self.be).starts_with(&head));
-        let got = fixed_src(s1.kernel.source(), self.be).starts_with(prefix);
-        assert_eq!(got, hit, "{specs:?}");
-        assert_eq!(
-            s0.kernel.load_key() != s1.kernel.load_key(),
-            hit,
-            "{specs:?}"
-        );
-    }
-
-    /// Checks each `"{spec},{tail}"` against `prefix` and `load_key`.
-    pub fn check_scoped(&self, spec: &str, prefix: &str, cases: &[(&str, bool)]) {
-        for &(tail, hit) in cases {
-            let full = format!("{spec},{tail}");
-            self.check_prefix(&[&full], prefix, hit);
-        }
-    }
 }

@@ -6,13 +6,14 @@ use tessera_attention as _;
 use tessera_cuda_kernels as _;
 use tessera_kernels as _;
 
-use common::{bits, diff_cos, gpu_runs, retyped, step_entry, step_text, tuned};
+use common::{bits, diff_cos, gpu_runs, retyped, tuned};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::{DType::Bf16 as Bf, DimExpr, DimName::Rows, Graph, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Arg, Backend, Compute, Device, PEEK, Pins, Settings, knob_faults, lower};
 use tessera_registry::module::bare_bounds;
+use tessera_rule_cases::testing::cuda::{step_entry, step_text};
 use tessera_run::{Run, open};
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::{SsmScan, ragged_delta, ssm_scan};

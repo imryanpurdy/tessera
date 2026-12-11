@@ -1,6 +1,6 @@
 //! Knob, plan-`Rows` and SiTU fusion checks.
 mod common;
-use common::{assert_close, bf16_io, cuda, exec, gb10_host, sig_gate, smlp, step_entry, step_text};
+use common::{assert_close, bf16_io, cuda, exec, gb10_host, sig_gate, smlp};
 use common::{step_text_for, to_f32, tuned, typed};
 use tessera_cuda_kernels::{PLAIN_BODIES, SITU_BODIES};
 use tessera_gpukit::{backend::Backend, platform::Platform};
@@ -11,6 +11,7 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, Load, named};
 use tessera_lower::module::{MODULES, Target};
 use tessera_lower::{Device, Knobs, Pins, Plan, Settings, explain, lower};
 use tessera_rocm_kernels as _;
+use tessera_rule_cases::testing::cuda::{step_entry, step_text};
 use tessera_rule_cases::testing::names;
 use tessera_testkit::{Noise, freeze_local_rows, graphs::MlpPart, weights_with};
 use tessera_trace::{EntryKind, Linear, Model, Norm, Port, Role};

@@ -1,7 +1,7 @@
 //! Lowering, knob, and CUDA parity tests for `cuda_delta_tree_wy`.
 
 mod common;
-use common::{close, gpu_runs, retyped, step_entry, step_text, to_f32, tuned};
+use common::{close, gpu_runs, retyped, to_f32, tuned};
 use tessera_cuda_kernels as _;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DType::{self, Bf16 as Bf, F16 as Fh, F32};
@@ -12,6 +12,7 @@ use tessera_lower::Compute::{self, Bf16 as Cbf, Exact};
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Arg, Backend, COMMIT, Device, GUESS, PEEK, Pins, Settings};
 use tessera_lower::{knob_faults, lower, module::bare_bounds};
+use tessera_rule_cases::testing::cuda::{step_entry, step_text};
 use tessera_run::{Run, open};
 use tessera_testkit::{Noise, graphs::ragged_delta};
 

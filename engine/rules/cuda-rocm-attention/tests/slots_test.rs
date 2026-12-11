@@ -229,8 +229,8 @@ fn check_dec_bound(
     t.check_prefix(&[spec], pfx, true);
     let (p0, p1) = (t.plan(&[]), t.plan(&[spec]));
     let (m0, m1) = (
-        common::find_step(&p0, t.rule, Some(merge)),
-        common::find_step(&p1, t.rule, Some(merge)),
+        common::rule_step(&p0, t.rule, Some(merge)),
+        common::rule_step(&p1, t.rule, Some(merge)),
     );
     assert!(!common::fixed_src(m1.kernel.source(), t.be).starts_with(pfx));
     assert_eq!(m0.kernel.load_key(), m1.kernel.load_key());
@@ -301,8 +301,8 @@ fn decode_bounds_knobs() {
         t12.plan(&["rocm_decode_sunk:waves_per_eu=2"]),
         t12.plan(&[w3]),
     );
-    let s2 = common::find_step(&p2, rc, t12.name);
-    let s3 = common::find_step(&p3, rc, t12.name);
+    let s2 = common::rule_step(&p2, rc, t12.name);
+    let s3 = common::rule_step(&p3, rc, t12.name);
     let s3_src = common::fixed_src(s3.kernel.source(), Backend::Rocm);
     assert!(s3_src.starts_with("#define DEC_ROCM_WAVES 2\n"));
     assert_eq!(s2.kernel.load_key(), s3.kernel.load_key());

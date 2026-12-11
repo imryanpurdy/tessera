@@ -1,27 +1,11 @@
 //! Helpers the kernel rule files share.
 
 use tessera_device::Backend;
+pub(crate) use tessera_device::{flag_bf16, flag_bytes, form_bf16, kernel_file};
 use tessera_graph::{Op, View};
-use tessera_lower::form::{BF16_FORM, Load as Stored};
+use tessera_lower::form::BF16_FORM;
 pub(crate) use tessera_lower::plan_target;
 use tessera_lower::{Arg, Keeping, Source, Step, T, Term, Tree, define_prefix, prefixed, sites};
-
-/// Whether a plain float form is BF16.
-pub(crate) fn form_bf16(form: &dyn Stored) -> Option<bool> {
-    match form.name() {
-        "f32" => Some(false),
-        "bf16" => Some(true),
-        _ => None,
-    }
-}
-
-pub(crate) fn flag_bf16(flags: u8, bit: u8) -> bool {
-    (flags & (1 << bit)) != 0
-}
-
-pub(crate) fn flag_bytes(flags: u8, bit: u8, elems: usize) -> f64 {
-    (if flag_bf16(flags, bit) { 2 } else { 4 } * elems) as f64
-}
 
 /// Peels unshared reshapes off `t`.
 pub(crate) fn strip_reshapes(tree: &Tree, mut t: T) -> T {
@@ -140,54 +124,3 @@ pub(crate) fn ssm_io_load(
     };
     (rows, active, vec![state_b + v_b, qkd_b], written)
 }
-
-/// Declares a kernel file's base values, module and rule.
-macro_rules! kernel_file {
-    (
-        file = $file:literal,
-        rule = $rule:literal,
-        check = $check:ident,
-        concrete {
-            $($name:ident : $define:ident = $value:expr $(, knob $lo:literal..=$hi:literal)?;)*
-        }
-        $(optional {
-            $($oname:ident : $odefine:ident = $ovalue:expr, knob $olo:literal..=$ohi:literal, unset;)*
-        })?
-        $(entries {
-            $($entry:tt)*
-        })?
-    ) => {
-        mod base {
-            use tessera_lower::{Draft, T, Tree};
-
-            tessera_registry::kernel_base! {
-                abstract {}
-                concrete {
-                    $($name: $define = $value $(, knob $lo..=$hi)?;)*
-                    $($($oname: $odefine = $ovalue, knob $olo..=$ohi, unset;)*)?
-                    $($($entry)*)?
-                }
-            }
-
-            const fn required(_: &Port) -> &'static [&'static str] {
-                &[$(stringify!($name)),*]
-            }
-
-            pub fn check(
-                tree: &Tree,
-                at: T,
-                port: &'static Port,
-            ) -> Option<Result<Vec<Draft>, String>> {
-                super::$check(tree, at, port)
-            }
-        }
-
-        tessera_lower::kernel_module! {
-            file = $file,
-            base = base,
-            rule = $rule,
-        }
-    };
-}
-
-pub(crate) use kernel_file;

@@ -44,7 +44,7 @@ fn cuda_sunk_selection() {
     let sizes128 = [(Context, 128), (Rows, 128)];
     let pick_step = |plat: Platform, rule: &str| {
         let p = lower(&g256, 0, &sizes128, &cuda_dev(plat, bf, FP8_FORM)).unwrap();
-        common::find_step(&p, rule, None).clone()
+        common::rule_step(&p, rule, None).clone()
     };
     let mut gb10 = cuda_gpu("sm_121");
     gb10.name = "NVIDIA GB10".into();
@@ -87,7 +87,7 @@ fn cuda_sunk_selection() {
             let dev_io = cuda_dev(gb10.clone(), bf, kv).pinned(pins);
             let g = if x_bf16 { &g_xbf16 } else { &g_base };
             let plan_io = lower(g, 0, &sizes128, &dev_io).unwrap();
-            let k = &common::find_step(&plan_io, r_cu, None).kernel;
+            let k = &common::rule_step(&plan_io, r_cu, None).kernel;
             let src = k.source();
             let ovr = overrides::entry(&src);
             assert_eq!((&*k.entry(), ovr), (&*want_entry, &*want_entry));
@@ -171,7 +171,7 @@ fn cuda_sunk_fp8_knobs() {
     let sizes = [(Context, 128), (Rows, 128)];
     let lower_flash = |g: &Graph, sz: &[(DimName, u64)], d: &Device| {
         let p = lower(g, 0, sz, d).unwrap();
-        common::find_step(&p, "flash_sunk_cuda", None).clone()
+        common::rule_step(&p, "flash_sunk_cuda", None).clone()
     };
     let csrc = |s: &tessera_lower::Step| common::fixed_src(s.kernel.source(), Backend::Cuda);
     let mb_def = "#define CS_FP8_MIN_BLOCKS";

@@ -66,7 +66,7 @@ fn src_of(s: &Step) -> &'static str {
 }
 
 fn step_of<'a>(p: &'a Plan, name: &str) -> &'a Step {
-    common::find_step(p, "fast_delta_rows", Some(name))
+    common::rule_step(p, "fast_delta_rows", Some(name))
 }
 
 fn batch(

@@ -2626,6 +2626,7 @@ dependencies = [
  "tessera-kernels",
  "tessera-lower",
  "tessera-registry",
+ "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",

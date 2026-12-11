@@ -107,7 +107,7 @@ fn entry_at(p: &Plan, i: usize) -> &'static str {
 }
 
 fn conv_step(p: &tessera_lower::Plan) -> &tessera_lower::Step {
-    common::find_step(p, "conv_silu_rms_cuda", None)
+    common::rule_step(p, "conv_silu_rms_cuda", None)
 }
 
 fn synthetic_cuda_device() -> Device {
