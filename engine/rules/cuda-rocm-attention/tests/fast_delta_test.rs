@@ -18,7 +18,13 @@ use tessera_testkit::graphs::ragged_delta;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::Model;
 
-fn delta_graph(seqs: u64, [h, kh, dk, dv]: [u64; 4], sc: u64, dt: DType) -> Graph {
+fn delta_graph_kind(
+    seqs: u64,
+    [h, kh, dk, dv]: [u64; 4],
+    sc: u64,
+    dt: DType,
+    scalar_decay: bool,
+) -> Graph {
     let m = Model::new(vec![
         Dim::bounded(Rows, 256),
         Dim::fixed(Seqs, seqs),
@@ -44,7 +50,11 @@ fn delta_graph(seqs: u64, [h, kh, dk, dv]: [u64; 4], sc: u64, dt: DType) -> Grap
         tok(&[KvHeads, HeadDim]),
         tok(&[KvHeads, HeadDim]),
         tok(&[Heads, Hidden]),
-        tok(&[Heads, HeadDim]),
+        if scalar_decay {
+            tok(&[Heads])
+        } else {
+            tok(&[Heads, HeadDim])
+        },
         tok(&[Heads]),
         p(Role::Slots, vec![r.clone()], DType::U32),
         p(Role::Positions, vec![r], DType::U32),
@@ -59,6 +69,10 @@ fn delta_graph(seqs: u64, [h, kh, dk, dv]: [u64; 4], sc: u64, dt: DType) -> Grap
         [&x[5], &x[6]],
     );
     m.finish([(Role::Logits, &out)])
+}
+
+fn delta_graph(seqs: u64, dims: [u64; 4], sc: u64, dt: DType) -> Graph {
+    delta_graph_kind(seqs, dims, sc, dt, false)
 }
 
 fn src_of(s: &Step) -> &'static str {
@@ -490,6 +504,36 @@ fn fast_delta_wy_parity() {
             ws.len(),
             (5e-3, 0.9995),
             "wy_sc",
+        );
+        let gs_bf = delta_graph_kind(2, [8, 4, 128, 128], 1, DType::Bf16, true);
+        let ps_bf = lower(
+            &gs_bf,
+            0,
+            &[(Rows, n as u64)],
+            &with_knob(&cdev_bf, "scalar_wy=1"),
+        )
+        .unwrap();
+        let _ = step_of(&ps_bf, "fast_delta_prep");
+        let (mut sbi, mut sbr) = batch([8, 4, 128, 128], &sl, &po, false, DType::Bf16, 82);
+        let wsb = want_of(&gs, &mut Store::default(), &sbr);
+        chk(
+            &common::run_step(open(ps_bf.clone(), &s).unwrap().as_mut(), &sbi),
+            &wsb,
+            wsb.len(),
+            (5e-3, 0.9995),
+            "wy_sc_bf16",
+        );
+        let b40 = ((-40.0f32).to_bits() >> 16) as u16;
+        let neg: Vec<u8> = (0..sbi[3].len()).flat_map(|_| b40.to_le_bytes()).collect();
+        sbi[3] = Tensor::from_bytes(sbi[3].shape.clone(), DType::Bf16, &neg);
+        sbr[3] = Tensor::f32(sbr[3].shape.clone(), vec![-40.0f32; sbr[3].len()]);
+        let wsbu = want_of(&gs, &mut Store::default(), &sbr);
+        chk(
+            &common::run_step(open(ps_bf, &s).unwrap().as_mut(), &sbi),
+            &wsbu,
+            wsbu.len(),
+            (5e-3, 0.9995),
+            "wy_sc_bf16_underflow",
         );
     }
 }
