@@ -548,17 +548,30 @@ fn tree_indexer_tc_parity() {
             .find(|s| s.kernel.name() == "cuda_tree_indexer")
             .unwrap()
     }
-    for (form, want) in [
-        (FP8_FORM, "tree_indexer_tc_fp8"),
-        (BF16_FORM, "tree_indexer_tc_bf16"),
-    ] {
+    let has_mx8 = plat.mxfp8_tile().is_some();
+    let mut cases: Vec<(&'static dyn Stored, Option<&str>, &str, f32)> = vec![
+        (
+            FP8_FORM,
+            Some("cuda_tree_indexer:mx8=0"),
+            "tree_indexer_tc_fp8",
+            0.02,
+        ),
+        (BF16_FORM, None, "tree_indexer_tc_bf16", 0.02),
+    ];
+    if has_mx8 {
+        cases.push((FP8_FORM, None, "tree_indexer_mx8_fp8", 0.15));
+    }
+    for (form, extra_knob, want, rtol) in cases {
         let mut pins = Pins::all(F32_FORM);
         pins.kept = form;
-        let dev_tc = Device::default()
+        let mut dev_tc = Device::default()
             .on(plat.clone())
             .pinned(pins)
             .favoring("cuda_tree_indexer");
         let mut dev_sc = dev_tc.clone();
+        if let Some(k) = extra_knob {
+            dev_tc.knobs.parse(k).unwrap();
+        }
         dev_sc.knobs.parse("cuda_tree_indexer:tc=0").unwrap();
         let (pt0, pt1) = (
             plan(prefix as u64, prefix as u64, &dev_tc),
@@ -577,7 +590,7 @@ fn tree_indexer_tc_parity() {
         assert_scores(
             got[1][0].floats().unwrap(),
             exp[1][0].floats().unwrap(),
-            |b| b.abs().max(1.0) * 0.02,
+            |b| b.abs().max(1.0) * rtol,
         );
     }
     let mut pins = Pins::all(F32_FORM);
@@ -588,10 +601,13 @@ fn tree_indexer_tc_parity() {
         .favoring("cuda_tree_indexer");
     d_mb.knobs.parse("cuda_tree_indexer:min_blocks=3").unwrap();
     d_mb.knobs.parse("cuda_tree_indexer:tile_keys=256").unwrap();
-    let p_mb = plan(4, 1024, &d_mb);
-    let tessera_lower::Source::Fixed { text, .. } = find_idx(&p_mb).kernel.source() else {
+    let p_mb = plan(64, 2048, &d_mb);
+    let tessera_lower::Source::Fixed { text, entry } = find_idx(&p_mb).kernel.source() else {
         panic!("expected fixed source");
     };
+    if has_mx8 {
+        assert_eq!(entry, "tree_indexer_mx8_fp8");
+    }
     assert!(
         text.0
             .iter()

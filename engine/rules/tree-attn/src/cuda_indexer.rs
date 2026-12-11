@@ -13,31 +13,41 @@ use tessera_lower::{
 
 const IDX_THREADS: usize = 128;
 const IDX_SMEM: usize = 33_280;
+const MX8_SMEM: usize = 17_664;
 const IDX_MAX_Q: usize = 8_192;
 const IDX_MAX_W: usize = 128;
 const TC_WORDS: usize = 4_096;
 const CAUSAL_THREADS: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum IdxMode {
+    Scalar,
+    Bf16Tc,
+    Mx8Fp8,
+}
 
 tessera_lower::knob_table! {
     kernel "cuda_tree_indexer" as TreeIdxTune;
     tile_keys, knob 64..=2048, dynamic;
     small_tile_blocks = 0, knob 0..=4096;
     small_tile_blocks = 192, chip "sm_121";
-    min_blocks, knob 1..=4, unset;
+    min_blocks, knob 1..=5, unset;
     tc = 1, knob 0..=1;
+    mx8 = 1, knob 0..=1;
 }
 
 tessera_device::device_module!(
     tree_idx_text = Cuda("tree_indexer.cu", include_str!("tree_indexer.cu"), LOCAL)
 );
 
-fn idx_entry(kf: &str, tc: bool) -> Option<&'static str> {
-    match (kf, tc) {
-        ("fp8", true) => Some("tree_indexer_tc_fp8"),
-        ("bf16", true) => Some("tree_indexer_tc_bf16"),
-        ("fp8", false) => Some("tree_indexer_fp8"),
-        ("bf16", false) => Some("tree_indexer_bf16"),
-        ("f32", false) => Some("tree_indexer_f32"),
+fn idx_entry(kf: &str, mode: IdxMode) -> Option<&'static str> {
+    match (kf, mode) {
+        ("fp8", IdxMode::Mx8Fp8) => Some("tree_indexer_mx8_fp8"),
+        ("fp8", IdxMode::Bf16Tc) => Some("tree_indexer_tc_fp8"),
+        ("bf16", IdxMode::Bf16Tc) => Some("tree_indexer_tc_bf16"),
+        ("fp8", IdxMode::Scalar) => Some("tree_indexer_fp8"),
+        ("bf16", IdxMode::Scalar) => Some("tree_indexer_bf16"),
+        ("f32", IdxMode::Scalar) => Some("tree_indexer_f32"),
         _ => None,
     }
 }
@@ -54,13 +64,16 @@ fn idx_source(entry: &'static str, min_blocks: Option<usize>) -> Source {
 }
 
 fn idx_needs(k: &CudaTreeIndexer) -> Needs {
-    if k.tc {
-        Needs {
+    match k.mode {
+        IdxMode::Mx8Fp8 => Needs {
+            mxfp8_tile: true,
+            ..needs(Backend::Cuda, MX8_SMEM, IDX_THREADS)
+        },
+        IdxMode::Bf16Tc => Needs {
             bf16_tile: true,
             ..needs(Backend::Cuda, IDX_SMEM, IDX_THREADS)
-        }
-    } else {
-        needs(Backend::Cuda, IDX_SMEM, IDX_THREADS)
+        },
+        IdxMode::Scalar => needs(Backend::Cuda, IDX_SMEM, IDX_THREADS),
     }
 }
 
@@ -69,7 +82,11 @@ fn idx_needs(k: &CudaTreeIndexer) -> Needs {
     name = "cuda_tree_indexer",
     sizes = [self.rows, self.out_keys, self.heads, self.dim],
     work = self.rows * self.out_keys * self.heads * self.dim,
-    guess = GUESS * if self.tc { 0.08 } else { 0.12 },
+    guess = GUESS * match self.mode {
+        IdxMode::Mx8Fp8 => 0.05,
+        IdxMode::Bf16Tc => 0.08,
+        IdxMode::Scalar => 0.12,
+    },
     accepts = idx_accepts,
     emits = idx_emits,
     needs = idx_needs(self),
@@ -79,7 +96,7 @@ fn idx_needs(k: &CudaTreeIndexer) -> Needs {
     load = idx_load,
     load_key = tessera_lower::load_key((
         (self.rows, self.out_keys, self.keys, self.context, self.kept.name()),
-        (self.heads, self.dim, self.tile_keys, self.k_form.name(), self.tc, self.min_blocks),
+        (self.heads, self.dim, self.tile_keys, self.k_form.name(), self.mode, self.min_blocks),
         (self.q_bf16, self.w_bf16, self.y_bf16),
     )),
 )]
@@ -93,7 +110,7 @@ struct CudaTreeIndexer {
     heads: usize,
     dim: usize,
     tile_keys: usize,
-    tc: bool,
+    mode: IdxMode,
     min_blocks: Option<usize>,
     q_bf16: bool,
     w_bf16: bool,
@@ -121,13 +138,16 @@ fn idx_load(k: &CudaTreeIndexer, _: usize) -> Option<Load> {
     let q_bytes = (q_elem * k.rows * k.heads * k.dim) as f64;
     let k_bytes = k.k_form.bytes(k.rows * k.out_keys * k.dim) as f64;
     let out_bytes = ((if k.y_bf16 { 2 } else { 4 }) * k.rows * k.out_keys) as f64;
-    let (trips, flight) = if k.tc {
-        (
+    let (trips, flight) = match k.mode {
+        IdxMode::Mx8Fp8 => (
+            k.tile_keys.div_ceil(64) as f64 * (k.heads / 16) as f64 * 0.5,
+            1024.0,
+        ),
+        IdxMode::Bf16Tc => (
             k.tile_keys.div_ceil(64) as f64 * (k.heads / 16) as f64,
             1024.0,
-        )
-    } else {
-        (k.tile_keys.div_ceil(4) as f64 * k.heads as f64, 512.0)
+        ),
+        IdxMode::Scalar => (k.tile_keys.div_ceil(4) as f64 * k.heads as f64, 512.0),
     };
     Some(Load {
         threads: bx * k.rows * IDX_THREADS,
@@ -245,7 +265,7 @@ fn check_tree_indexer(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> 
     let (_, layout, raw_ctx) = tree.kept_layout(ki)?;
     let (context, kept) = kept_stride(layout, raw_ctx)?;
     let kf = k_node.form.name();
-    let scalar_entry = idx_entry(kf, false)?;
+    let scalar_entry = idx_entry(kf, IdxMode::Scalar)?;
     let q_bf16 = form_bf16(q_node.form)?;
     let w_bf16 = form_bf16(tree.node(by_head).form)?;
     let y_bf16 = form_bf16(node.form)?;
@@ -270,9 +290,15 @@ fn check_tree_indexer(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> 
         && 64usize
             .checked_mul(tc_stride)
             .is_some_and(|n| n <= TC_WORDS);
-    let tc_entry = tc_ok.then(|| idx_entry(kf, true)).flatten();
+    let tc_entry = tc_ok.then(|| idx_entry(kf, IdxMode::Bf16Tc)).flatten();
+    let mx8_ok = tune.tc() != 0
+        && tune.mx8() != 0
+        && dim == 128
+        && (16..=64).contains(&heads)
+        && heads.is_multiple_of(16);
+    let mx8_entry = mx8_ok.then(|| idx_entry(kf, IdxMode::Mx8Fp8)).flatten();
     let tile_keys = tune.tile_keys(|| {
-        let small = tc_entry.is_some()
+        let small = (tc_entry.is_some() || mx8_entry.is_some())
             && rows.saturating_mul(out_keys.div_ceil(128)) < tune.small_tile_blocks();
         if out_keys <= 256 || small { 64 } else { 128 }
     });
@@ -288,7 +314,7 @@ fn check_tree_indexer(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> 
         heads,
         dim,
         tile_keys,
-        tc: false,
+        mode: IdxMode::Scalar,
         min_blocks,
         q_bf16,
         w_bf16,
@@ -296,16 +322,24 @@ fn check_tree_indexer(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> 
         k_form: k_node.form,
         entry: scalar_entry,
     };
-    let mut drafts = Vec::with_capacity(2);
-    drafts.push(Draft::new(base, reads, rows * out_keys).choice(0));
+    let mut drafts = Vec::with_capacity(3);
+    if let Some(entry) = mx8_entry {
+        let mx8_kernel = CudaTreeIndexer {
+            mode: IdxMode::Mx8Fp8,
+            entry,
+            ..base
+        };
+        drafts.push(Draft::new(mx8_kernel, reads, rows * out_keys).choice(0));
+    }
     if let Some(entry) = tc_entry {
         let tc_kernel = CudaTreeIndexer {
-            tc: true,
+            mode: IdxMode::Bf16Tc,
             entry,
             ..base
         };
         drafts.push(Draft::new(tc_kernel, reads, rows * out_keys).choice(1));
     }
+    drafts.push(Draft::new(base, reads, rows * out_keys).choice(2));
     Some(Ok(drafts))
 }
 

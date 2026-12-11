@@ -17,7 +17,15 @@ struct alignas(16) tree_idx_tc_smem {
     float w[TREE_IDX_MAX_W];
 };
 
+struct alignas(16) tree_idx_mx8_smem {
+    u8 q[64][128];
+    u8 k[4][16][128];
+    u32 q_sc[64][4];
+    float w[64];
+};
+
 static_assert(sizeof(tree_idx_tc_smem) == 33280u, "tree_idx_tc_smem size mismatch");
+static_assert(sizeof(tree_idx_mx8_smem) == 17664u, "tree_idx_mx8_smem size mismatch");
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 TESSERA_FN u32 tc_pack_bf16x2(float lo, float hi) {
@@ -79,6 +87,87 @@ TESSERA_FN bool tree_idx_init(
     }
     return true;
 }
+
+TESSERA_FN void tree_idx_accum_head(
+    float acc[4], const float s0[4], const float s1[4], float w0, float w1) {
+    acc[0] += fmaxf(s0[0], 0.f) * w0 + fmaxf(s0[2], 0.f) * w1;
+    acc[1] += fmaxf(s0[1], 0.f) * w0 + fmaxf(s0[3], 0.f) * w1;
+    acc[2] += fmaxf(s1[0], 0.f) * w0 + fmaxf(s1[2], 0.f) * w1;
+    acc[3] += fmaxf(s1[1], 0.f) * w0 + fmaxf(s1[3], 0.f) * w1;
+}
+
+TESSERA_FN void tree_idx_store_tile(
+    float acc[4], u32 vis_mask, u32 j0, const tree_idx_tile& tile, void* out_ptr, u32 y_bf16) {
+#pragma unroll
+    for (u32 i = 0u; i < 4u; i++) {
+        acc[i] += __shfl_xor_sync(0xFFFFFFFFu, acc[i], 4u);
+        acc[i] += __shfl_xor_sync(0xFFFFFFFFu, acc[i], 8u);
+        acc[i] += __shfl_xor_sync(0xFFFFFFFFu, acc[i], 16u);
+    }
+    u32 g = tile.lane >> 2u;
+    u32 t = tile.lane & 3u;
+    if (g == 0u) {
+        u32 ks[4] = {t << 1u, (t << 1u) + 1u, 8u + (t << 1u), 8u + (t << 1u) + 1u};
+#pragma unroll
+        for (u32 i = 0u; i < 4u; i++) {
+            u32 j = j0 + ks[i];
+            if (j < tile.j_end) {
+                float val = ((vis_mask >> ks[i]) & 1u) ? acc[i] : tile.neg;
+                tree_store_f32_or_bf16(out_ptr, tile.out_row + u64(j), val, y_bf16);
+            }
+        }
+    }
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+TESSERA_FN float4 tree_mx8_load4(const void* p, u64 off, u32 bf16) {
+    if (bf16 == 0u) return *reinterpret_cast<const float4*>(static_cast<const float*>(p) + off);
+    uint2 pk = *reinterpret_cast<const uint2*>(static_cast<const u16*>(p) + off);
+    return make_float4(
+        __uint_as_float(pk.x << 16u), __uint_as_float(pk.x & 0xFFFF0000u),
+        __uint_as_float(pk.y << 16u), __uint_as_float(pk.y & 0xFFFF0000u));
+}
+
+TESSERA_FN u32 tree_mx8_pack4(float4 v, float inv) {
+    return u32(mma::f2_e4m3x2(v.x * inv, v.y * inv)) |
+           (u32(mma::f2_e4m3x2(v.z * inv, v.w * inv)) << 16u);
+}
+
+TESSERA_FN void tree_mx8_ldm4(u32 d[4], const void* s) {
+    u32 a = u32(__cvta_generic_to_shared(s));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a));
+}
+
+TESSERA_FN void tree_mx8_stage_q(
+    tree_idx_mx8_smem& sm, const void* q_ptr, const void* w_ptr, u32 row, u32 heads, u32 tid,
+    u32 q_bf16, u32 w_bf16) {
+    if (tid < heads) {
+        sm.w[tid] = tree_load_f32_or_bf16(w_ptr, u64(row) * u64(heads) + tid, w_bf16);
+    }
+    u32 lane4 = tid & 3u;
+    u64 q_row = u64(row) * u64(heads) * 128ull;
+    for (u32 blk = tid >> 2u; blk < (heads << 2u); blk += 32u) {
+        u32 head = blk >> 2u;
+        u32 seg = blk & 3u;
+        u64 off = q_row + u64(head) * 128ull + u64(seg << 5u) + u64(lane4 << 2u);
+        float4 lo = tree_mx8_load4(q_ptr, off, q_bf16);
+        float4 hi = tree_mx8_load4(q_ptr, off + 16ull, q_bf16);
+        float peak = fmaxf(fmaxf(fabsf(lo.x), fabsf(lo.y)), fmaxf(fabsf(lo.z), fabsf(lo.w)));
+        peak = fmaxf(peak, fmaxf(fmaxf(fabsf(hi.x), fabsf(hi.y)), fmaxf(fabsf(hi.z), fabsf(hi.w))));
+        peak = fmaxf(peak, __shfl_xor_sync(0xFFFFFFFFu, peak, 1u, 4));
+        peak = fmaxf(peak, __shfl_xor_sync(0xFFFFFFFFu, peak, 2u, 4));
+        float inv = 0.0f;
+        u32 sc = mma::mx_scale(peak, inv) * 0x01010101u;
+        u32 c0 = (seg << 1u) ^ (head & 7u);
+        u32 c1 = ((seg << 1u) | 1u) ^ (head & 7u);
+        *reinterpret_cast<u32*>(&sm.q[head][(c0 << 4u) + (lane4 << 2u)]) = tree_mx8_pack4(lo, inv);
+        *reinterpret_cast<u32*>(&sm.q[head][(c1 << 4u) + (lane4 << 2u)]) = tree_mx8_pack4(hi, inv);
+        if (lane4 == 0u) sm.q_sc[head][seg] = sc;
+    }
+    __syncthreads();
+}
+#endif
 
 template <u32 KV_FMT>
 TESSERA_FN void tree_indexer_body(
@@ -252,33 +341,102 @@ TESSERA_FN void tree_indexer_tc_body(
                 tc_mma_bf16(s0, a, b0);
                 tc_mma_bf16(s1, a, b1);
             }
-            float w0 = sm.w[h0 + g];
-            float w1 = sm.w[h0 + g + 8u];
-            acc[0] += fmaxf(s0[0], 0.f) * w0 + fmaxf(s0[2], 0.f) * w1;
-            acc[1] += fmaxf(s0[1], 0.f) * w0 + fmaxf(s0[3], 0.f) * w1;
-            acc[2] += fmaxf(s1[0], 0.f) * w0 + fmaxf(s1[2], 0.f) * w1;
-            acc[3] += fmaxf(s1[1], 0.f) * w0 + fmaxf(s1[3], 0.f) * w1;
+            tree_idx_accum_head(acc, s0, s1, sm.w[h0 + g], sm.w[h0 + g + 8u]);
         }
-#pragma unroll
-        for (u32 i = 0u; i < 4u; i++) {
-            acc[i] += __shfl_xor_sync(0xFFFFFFFFu, acc[i], 4u);
-            acc[i] += __shfl_xor_sync(0xFFFFFFFFu, acc[i], 8u);
-            acc[i] += __shfl_xor_sync(0xFFFFFFFFu, acc[i], 16u);
-        }
-        if (g == 0u) {
-            u32 ks[4] = {t << 1u, (t << 1u) + 1u, 8u + (t << 1u), 8u + (t << 1u) + 1u};
-#pragma unroll
-            for (u32 i = 0u; i < 4u; i++) {
-                u32 j = j0 + ks[i];
-                if (j < tile.j_end) {
-                    float val = ((vis_mask >> ks[i]) & 1u) ? acc[i] : tile.neg;
-                    tree_store_f32_or_bf16(out_ptr, tile.out_row + u64(j), val, y_bf16);
-                }
-            }
-        }
+        tree_idx_store_tile(acc, vis_mask, j0, tile, out_ptr, y_bf16);
     }
 #else
     tree_indexer_body<KV_FMT>(
+        q_ptr, k_ptr, k_host, w_ptr, slots, tree_meta, out_ptr, rows, out_keys, live_keys,
+        context, heads, dim, tile_keys, page_table, page_shift, q_bf16, w_bf16, y_bf16);
+#endif
+}
+
+template <u32 KV_FMT>
+TESSERA_FN void tree_indexer_mx8_body(
+    const void* q_ptr, const void* k_ptr, const void* k_host, const void* w_ptr,
+    const u32* slots, const u32* tree_meta, void* out_ptr, u32 rows, u32 out_keys,
+    u32 live_keys, u32 context, u32 heads, u32 dim, u32 tile_keys, const u32* page_table,
+    u32 page_shift, u32 q_bf16, u32 w_bf16, u32 y_bf16) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    tree_idx_tile tile;
+    if (!tree_idx_init(
+            slots, tree_meta, out_ptr, rows, out_keys, live_keys, tile_keys, y_bf16, tile)) {
+        return;
+    }
+    if (dim != 128u || heads > 64u) return;
+
+    __shared__ tree_idx_mx8_smem sm;
+    tree_mx8_stage_q(sm, q_ptr, w_ptr, tile.row, heads, tile.tid, q_bf16, w_bf16);
+
+    u32 g = tile.lane >> 2u;
+    u32 q_off = tile.lane & 15u;
+    u32 q_ch = tile.lane >> 4u;
+    u32 k_row_ld = ((tile.lane >> 4u) << 3u) + (tile.lane & 7u);
+    u32 k_ch = (tile.lane >> 3u) & 1u;
+    u32 l7 = tile.lane & 7u;
+
+    for (u32 j0 = tile.j_begin + (tile.warp << 4u); j0 < tile.j_end; j0 += 64u) {
+        u32 j_self = j0 + tile.lane;
+        if (j0 >= tile.max_vis) {
+            if (tile.lane < 16u && j_self < tile.j_end) {
+                tree_store_f32_or_bf16(out_ptr, tile.out_row + u64(j_self), tile.neg, y_bf16);
+            }
+            continue;
+        }
+        bool vis_self = (tile.lane < 16u) && (j_self < tile.j_end) &&
+                        tree_key_visible(j_self, 0u, live_keys, tile.base, tile.anc_mask);
+        u32 vis_mask = __ballot_sync(0xFFFFFFFFu, vis_self) & 0xFFFFu;
+        if (vis_mask == 0u) {
+            if (tile.lane < 16u && j_self < tile.j_end) {
+                tree_store_f32_or_bf16(out_ptr, tile.out_row + u64(j_self), tile.neg, y_bf16);
+            }
+            continue;
+        }
+        u64 row_addr = 0ull;
+        if (vis_self) {
+            bool is_host = false;
+            u64 k_row = tree_kv_row_tier(page_table, tile.slot, j_self, context, page_shift, is_host);
+            row_addr =
+                reinterpret_cast<u64>(tree_tier_ptr(k_ptr, k_host, is_host)) + k_row * 128ull;
+        }
+#pragma unroll
+        for (u32 it = 0u; it < 4u; it++) {
+            u32 idx = tile.lane + (it << 5u);
+            u32 kr = idx >> 3u;
+            u32 ch = idx & 7u;
+            u64 addr = __shfl_sync(0xFFFFFFFFu, row_addr, kr);
+            uint4 pk = (addr != 0ull)
+                           ? *reinterpret_cast<const uint4*>(addr + u64(ch) * 16ull)
+                           : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&sm.k[tile.warp][kr][(ch ^ (kr & 7u)) << 4u]) = pk;
+        }
+        __syncwarp();
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};
+        for (u32 h0 = 0u; h0 < heads; h0 += 16u) {
+            float s0[4] = {0.f, 0.f, 0.f, 0.f};
+            float s1[4] = {0.f, 0.f, 0.f, 0.f};
+            u32 qr = h0 + q_off;
+            u32 qr7 = qr & 7u;
+#pragma unroll
+            for (u32 ds = 0u; ds < 4u; ds++) {
+                u32 qa[4], kb[4];
+                u32 q_sw = (((ds << 1u) | q_ch) ^ qr7) << 4u;
+                u32 k_sw = (((ds << 1u) | k_ch) ^ l7) << 4u;
+                tree_mx8_ldm4(qa, &sm.q[qr][q_sw]);
+                tree_mx8_ldm4(kb, &sm.k[tile.warp][k_row_ld][k_sw]);
+                u32 b0[2] = {kb[0], kb[1]};
+                u32 b1[2] = {kb[2], kb[3]};
+                u32 sa = sm.q_sc[h0 + g + ((tile.lane & 1u) << 3u)][ds];
+                mma::mma_mx8(s0, qa, b0, sa, 0x7F7F7F7Fu);
+                mma::mma_mx8(s1, qa, b1, sa, 0x7F7F7F7Fu);
+            }
+            tree_idx_accum_head(acc, s0, s1, sm.w[h0 + g], sm.w[h0 + g + 8u]);
+        }
+        tree_idx_store_tile(acc, vis_mask, j0, tile, out_ptr, y_bf16);
+    }
+#else
+    tree_indexer_tc_body<KV_FMT>(
         q_ptr, k_ptr, k_host, w_ptr, slots, tree_meta, out_ptr, rows, out_keys, live_keys,
         context, heads, dim, tile_keys, page_table, page_shift, q_bf16, w_bf16, y_bf16);
 #endif
@@ -302,6 +460,7 @@ DEFINE_TREE_IDX(tree_indexer_bf16, tree_indexer_body, 1u)
 DEFINE_TREE_IDX(tree_indexer_f32, tree_indexer_body, 2u)
 DEFINE_TREE_IDX(tree_indexer_tc_fp8, tree_indexer_tc_body, 0u)
 DEFINE_TREE_IDX(tree_indexer_tc_bf16, tree_indexer_tc_body, 1u)
+DEFINE_TREE_IDX(tree_indexer_mx8_fp8, tree_indexer_mx8_body, 0u)
 
 extern "C" __global__ __launch_bounds__(TREE_CAUSAL_THREADS, TREE_CAUSAL_MIN_BLOCKS) void
 tree_causal_mask(const void* x_ptr, const u32* tree_meta, void* out_ptr, u64 len,
