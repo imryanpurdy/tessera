@@ -15,6 +15,7 @@ const CHUNK_WORDS: usize = 8836;
 tessera_registry::knob_table! {
     kernel "fast_delta_rows";
     wy_min_rows = 64, knob 32..=512;
+    scalar_wy = 0, knob 0..=1;
     wy_min_blocks, knob 1..=4, unset;
     rec_min_blocks, knob 1..=3, unset;
     v_split, knob 1..=16, dynamic;
@@ -400,11 +401,16 @@ fn rec_launches(k: &FastDeltaRec, step: &Step) -> Vec<Launch> {
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let site: sites::Delta = tree.site(at)?;
-    if !site.vector_decay {
-        return None;
-    }
     let (idx, [slots, positions]) = site.state?;
     if site.key_width == 0 || site.key_width > 128 || site.width == 0 || site.width > 128 {
+        return None;
+    }
+    let tune = Tune::at(&tree.knobs, plan_target(tree, site.rows.most()));
+    let keeping = tree.keeping();
+    let want_wy = site.rows.most() >= tune.wy_min_rows()
+        && matches!(keeping, Keeping::Stores)
+        && tree.compute_at(at) == Compute::Bf16;
+    if !site.vector_decay && !(want_wy && tune.scalar_wy() != 0) {
         return None;
     }
     let mut bf16_mask = 0u32;
@@ -416,14 +422,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if plain_bf16(writable(tree.node(at).form))? {
         bf16_mask |= 1u32 << 5;
     }
-    let tune = Tune::at(&tree.knobs, plan_target(tree, site.rows.most()));
     let mut reads: Vec<Read> = site.reads.into_iter().map(Read::Node).collect();
     reads.extend([Read::Node(slots), Read::Node(positions)]);
-    let keeping = tree.keeping();
-    if site.rows.most() >= tune.wy_min_rows()
-        && matches!(keeping, Keeping::Stores)
-        && tree.compute_at(at) == Compute::Bf16
-    {
+    if want_wy {
         let wy_min_blocks = tune.wy_min_blocks();
         let rec_bound = tune
             .rec_min_blocks()

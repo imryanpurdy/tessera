@@ -184,6 +184,25 @@ fn fast_delta_wy_knob() {
         assert!(common::grid(&st) == grid && src_of(&st).contains(def));
         assert_ne!(st.kernel.load_key(), d0.kernel.load_key());
     }
+    let gs = ragged_delta(2, [8, 4, 128, 128], 128);
+    common::assert_bad_knobs(&dev, &["fast_delta_rows:scalar_wy=2"]);
+    let (on, pon) = (
+        with_knob(&dev, "scalar_wy=1"),
+        low(&gs, 64, &with_knob(&dev, "scalar_wy=1")),
+    );
+    let pa = &step_of(&pon, "fast_delta_prep")
+        .kernel
+        .launches(step_of(&pon, "fast_delta_prep"))[0]
+        .args;
+    assert_eq!(
+        (&pa[pa.len() - 3], &pa[pa.len() - 2]),
+        (&Arg::count(1), &Arg::count(0))
+    );
+    assert!(
+        common::has_step(&pon, "fast_delta_rec")
+            && !common::has_step(&low(&gs, 64, &dev), "fast_delta_prep")
+            && !common::has_step(&low(&gs, 4, &on), "fast_delta_rows")
+    );
     let sm75 = Device::default().on(common::test_platform("cuda", "sm_75", 48 * 1024));
     assert!(!common::has_step(&low(&g, 4, &sm75), "fast_delta_rows"));
     step_of(
@@ -454,6 +473,24 @@ fn fast_delta_wy_parity() {
         let wu = want_of(&g_odd, &mut Store::default(), &oi);
         let gu = common::run_step(open(p_odd, &s).unwrap().as_mut(), &oi);
         chk(&gu, &wu, wu.len(), (5e-3, 0.9995), "wy_underflow");
+        let gs = ragged_delta(2, [8, 4, 128, 128], 128);
+        let ps = lower(
+            &gs,
+            0,
+            &[(Rows, n as u64)],
+            &with_knob(&cdev, "scalar_wy=1"),
+        )
+        .unwrap();
+        let _ = step_of(&ps, "fast_delta_prep");
+        let (si, _) = batch([8, 4, 128, 128], &sl, &po, false, DType::F32, 81);
+        let ws = want_of(&gs, &mut Store::default(), &si);
+        chk(
+            &common::run_step(open(ps, &s).unwrap().as_mut(), &si),
+            &ws,
+            ws.len(),
+            (5e-3, 0.9995),
+            "wy_sc",
+        );
     }
 }
 
