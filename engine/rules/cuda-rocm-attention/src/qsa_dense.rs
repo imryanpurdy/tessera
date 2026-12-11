@@ -16,6 +16,15 @@ const QSA_DENSE_QBLK: usize = 128;
 const QSA_DENSE_BK: usize = 32;
 const QSA_DENSE_THREADS: usize = 256;
 const QSA_DENSE_SMEM: usize = 67_744;
+const QSA_DENSE_MX8_SMEM: usize = 34_976;
+
+fn is_sm120_plus(chip: &str) -> bool {
+    let Some(rest) = chip.strip_prefix("sm_") else {
+        return false;
+    };
+    let end = rest.bytes().take_while(u8::is_ascii_digit).count();
+    rest[..end].parse::<u32>().is_ok_and(|v| v >= 120)
+}
 
 tessera_device::device_module!(pub cuda_qsa_dense_source = Cuda("qsa_dense.cu", include_str!("qsa_dense.cu")));
 
@@ -25,6 +34,7 @@ tessera_registry::knob_table! {
     min_slot_rows = 2, knob 0..=64;
     g_pack, knob 1..=16, unset;
     mx8 = 1, knob 0..=1;
+    tight_mx8_smem = 1, knob 0..=1;
 }
 
 fn qsa_dense_entry(kv: &str, x_bf16: bool, y_bf16: bool) -> Option<&'static str> {
@@ -91,7 +101,7 @@ fn pick_g_pack(g: usize, rows: usize, override_pack: Option<usize>) -> usize {
     guess = GUESS * 0.25,
     accepts = qsa_dense_accepts,
     emits = qsa_dense_emits,
-    needs = qsa_dense_needs(),
+    needs = qsa_dense_needs(self),
     order = Order::PerConfig,
     source = qsa_dense_source(self),
     launches = qsa_dense_launches,
@@ -100,7 +110,7 @@ fn pick_g_pack(g: usize, rows: usize, override_pack: Option<usize>) -> usize {
         (self.rows, self.queries, self.keys, self.heads, self.kv_heads),
         (self.kept.name(), self.kept_mode, self.kept_param, self.page_shift, self.is_index),
         (self.g_pack, self.window, self.ragged, self.sink_mode, self.scale.to_bits()),
-        (self.x_bf16, self.y_bf16, self.mx8, self.kv_form.name(), self.entry),
+        (self.x_bf16, self.y_bf16, self.mx8, self.dyn_smem, self.kv_form.name(), self.entry),
     )),
 )]
 struct FastQsaDense {
@@ -122,6 +132,7 @@ struct FastQsaDense {
     x_bf16: bool,
     y_bf16: bool,
     mx8: bool,
+    dyn_smem: usize,
     kv_form: &'static dyn Stored,
     entry: &'static str,
 }
@@ -161,9 +172,9 @@ fn qsa_dense_emits(k: &FastQsaDense, form: &dyn Stored) -> bool {
     io_match(k.y_bf16, form)
 }
 
-fn qsa_dense_needs() -> Needs {
+fn qsa_dense_needs(k: &FastQsaDense) -> Needs {
     Needs {
-        dynamic_shared: QSA_DENSE_SMEM,
+        dynamic_shared: k.dyn_smem,
         fp16_tile: true,
         ..needs(Backend::Cuda, 0, QSA_DENSE_THREADS)
     }
@@ -201,7 +212,7 @@ fn qsa_dense_load(k: &FastQsaDense, len: usize) -> Option<Load> {
         reads: vec![q_bytes, kv_bytes, kv_bytes],
         written: (y_elem * len) as f64,
         flight: 1024.0,
-        group_bytes: QSA_DENSE_SMEM as f64,
+        group_bytes: k.dyn_smem as f64,
         ..Load::default()
     };
     load.trip.fresh = 1.0;
@@ -446,6 +457,14 @@ fn check_qsa_dense(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if !fits_u32 {
         return Some(Err("qsa dense geometry exceeds u32 launch bounds".into()));
     }
+    let mx8 = tune.mx8() != 0;
+    let use_mx8_smem =
+        tune.tight_mx8_smem() != 0 && mx8 && kv_form.name() == "fp8" && is_sm120_plus(&tree.chip);
+    let dyn_smem = if use_mx8_smem {
+        QSA_DENSE_MX8_SMEM
+    } else {
+        QSA_DENSE_SMEM
+    };
     let kernel = FastQsaDense {
         rows: rows_ext,
         queries,
@@ -464,7 +483,8 @@ fn check_qsa_dense(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         scale: a.scale,
         x_bf16,
         y_bf16,
-        mx8: tune.mx8() != 0,
+        mx8,
+        dyn_smem,
         kv_form,
         entry,
     };

@@ -57,7 +57,7 @@ struct alignas(16) qd_mx8_smem {
     u8 k[QD_MX8_BK][QD_DIM], v[QD_MX8_BK][QD_DIM];
     qd_meta_smem m;
 };
-static_assert(sizeof(qd_mx8_smem) <= sizeof(qd_smem), "qd_mx8_smem must fit QSA_DENSE_SMEM");
+static_assert(sizeof(qd_mx8_smem) == 34976u, "qd_mx8_smem size must match QSA_DENSE_MX8_SMEM");
 
 TESSERA_FN float qd_neg_inf() { return __int_as_float(0xff800000u); }
 TESSERA_FN u32 qd_swiz(u32 row, u32 col) { return col ^ ((row & 7u) << 3u); }
