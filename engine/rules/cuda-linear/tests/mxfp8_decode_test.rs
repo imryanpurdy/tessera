@@ -183,7 +183,7 @@ fn cuda_run_case(
     let kvs: &[&str] = if entry.contains("_wide_") {
         &["narrow_max_n=0", "narrow8_max_n=0"]
     } else if entry.contains("_nar8_") {
-        &["narrow8_max_n=512"]
+        &["narrow8_max_n=512", "narrow8_min_k=4096"]
     } else {
         &["narrow_max_n=512", "narrow8_max_n=0"]
     };
@@ -294,6 +294,16 @@ fn decode_knobs() {
     for (k, kv) in [(8192, "narrow_max_n=0"), (2048, "narrow_min_k=8192")] {
         let p = run(2, 256, k, true, &[kv]);
         assert_eq!(p.steps[0].kernel.name(), "cuda_mxfp8_decode");
+    }
+    let sm121 = mxfp8_dev(&cuda_gb10("sm_121"), true);
+    for (m, n, k, want) in [
+        (3, 4096, 5120, "cuda_mxfp8_dec_nar4_m3"),
+        (3, 4096, 6144, "cuda_mxfp8_dec_nar8_m3"),
+        (4, 4096, 5120, "cuda_mxfp8_dec_nar4_m4"),
+        (4, 4096, 6144, "cuda_mxfp8_dec_nar8_m4"),
+    ] {
+        let p = run_plan(&sm121, m, n, k, true, Epi::Plain);
+        assert_eq!(step_entry(&p.steps[0]), want);
     }
     let g = linear_graph(2048, 8192, true, Epi::Plain);
     let rep = tessera_lower::explain(&g, 0, &[(Rows, 1)], &base).unwrap();
