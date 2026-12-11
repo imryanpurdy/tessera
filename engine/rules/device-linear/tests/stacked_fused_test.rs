@@ -134,7 +134,7 @@ fn stacked_fused_variants() {
         (false, 8, "mma16", 128, 16),
         (true, 8, "mma16_t", 128, 16),
         (false, 1, "lanes", 256, 17),
-        (true, 1, "wide", 256, 16),
+        (true, 1, "mma16_t", 128, 16),
     ] {
         let g = stacked_graph((16, 128, 512, 576, 64, sw, !sw, sw, F32));
         let p = plan_at(&g, rows, &dev);
@@ -142,10 +142,8 @@ fn stacked_fused_variants() {
         only(&p, sfx);
         assert_eq!(fixed_meta(st).0, format!("tessera_sf_{sfx}"));
         let ls = st.kernel.launches(st);
-        let GridShape::Grid { threads, .. } = ls[0].shape else {
-            panic!("grid")
-        };
-        assert_eq!((ls.len(), threads, ls[0].args.len()), (1, thr, args));
+        assert!(matches!(ls[0].shape, GridShape::Grid { threads, .. } if threads == thr));
+        assert_eq!((ls.len(), ls[0].args.len()), (1, args));
     }
 }
 #[test]
@@ -277,18 +275,18 @@ fn stacked_fused_knobs() {
     let (gl, gw, gw1k) = (mk(false, 512), mk(true, 512), mk(true, 1024));
     let s0 = ["mma:min_rows=128", "mma16:max_rows=16"];
     let s1 = ["mma_t:min_rows=128", "mma16_t:max_rows=16"];
-    let s2 = ["mma16:min_rows=16"];
-    let s3 = ["wide:max_k=1024"];
+    let (s2, m2) = (["mma16:min_rows=16"], tuned(&["mma16_t:min_rows=2"]));
+    let s3 = ["wide:max_k=1024", "mma16_t:min_rows=2"];
     for (g, rows, sp, want) in [
         (&gl, 64u64, &s0[..], "lanes"),
         (&gw, 64, &s1[..], "wide"),
         (&gl, 8, &s2[..], "lanes"),
         (&gw1k, 1, &s3[..], "wide"),
     ] {
-        let p = plan_at(g, rows, &tuned(sp));
-        assert_eq!(p.steps[0].kernel.name(), sf(want));
+        only(&plan_at(g, rows, &tuned(sp)), want);
     }
-    assert!(!has_fused(&plan_at(&gw, 1, &tuned(&["wide:max_k=256"]))));
+    let w0 = tuned_sf(&m2, &["wide:max_k=256"]);
+    assert!(!has_fused(&plan_at(&gw, 1, &w0)));
     for (g, rows, sfx, mac, val) in [
         (&gl, 64u64, "mma", "SF_MMA_BLK", 3usize),
         (&gw, 64, "mma_t", "SF_MMA_T_BLK", 3),
@@ -297,12 +295,13 @@ fn stacked_fused_knobs() {
         (&gl, 1, "lanes", "SF_LANES_BLK", 4),
         (&gw, 1, "wide", "SF_WIDE_BLK", 4),
     ] {
-        let bp = plan_at(g, rows, &base);
-        let tp = plan_at(g, rows, &tuned(&[&format!("{sfx}:min_blocks={val}")]));
-        assert_eq!(tp.steps[0].kernel.name(), sf(sfx));
+        let d0 = if sfx == "wide" { &m2 } else { &base };
+        let (bp, sp) = (plan_at(g, rows, d0), format!("{sfx}:min_blocks={val}"));
+        let tp = plan_at(g, rows, &tuned_sf(d0, &[&sp]));
+        only(&tp, sfx);
+        let def = format!("#define {mac} {val}");
         assert_ne!(bp.steps[0].kernel.load_key(), tp.steps[0].kernel.load_key());
-        let pre = fixed_meta(&tp.steps[0]).1;
-        assert!(pre.contains(&format!("#define {mac} {val}")));
+        assert!(fixed_meta(&tp.steps[0]).1.contains(&def));
     }
     // Qualified rows= and chip= entries resolve via knob_table! at().
     let qd = tuned(&[
@@ -314,7 +313,7 @@ fn stacked_fused_knobs() {
     assert!(has(&gl, 64, &qd, "#define SF_MMA_BLK 3") && has(&gl, 128, &qd, m4));
     assert!(!has(&gl, 256, &qd, "#define SF_MMA_BLK 3") && !has(&gl, 256, &qd, m4));
     assert!(has(&gl, 512, &base, m4) && !has(&gl, 256, &base, m4));
-    assert!(has(&gw, 256, &base, t4) && !has(&gw, 128, &base, t4));
+    assert!(has(&gw, 256, &base, t4) && has(&gw, 32, &base, t4));
     let sm90 = qd.on(cuda_plat("sm_90"));
     assert!(!has(&gl, 128, &sm90, m4) && !has(&gl, 512, &sm90, m4) && !has(&gw, 256, &sm90, t4));
 }
@@ -353,10 +352,11 @@ fn stacked_fused_parity() {
         (true, 64, "mma_t", 4),
     ] {
         let f = format!("{sfx}:min_blocks={mb}");
-        check(mk(sw, 256), rows, &[], &[], sfx, &mut rng);
-        check(mk(sw, 256), rows, &[&f], &[], sfx, &mut rng);
+        let b: &[&str] = if sfx == "wide" { &["mma16_t"] } else { &[] };
+        check(mk(sw, 256), rows, &[], b, sfx, &mut rng);
+        check(mk(sw, 256), rows, &[&f], b, sfx, &mut rng);
     }
-    let w1 = ["wide:max_k=1024"];
+    let w1 = ["wide:max_k=1024", "mma16_t:min_rows=2"];
     let w3 = [w1[0], "mma16_t:min_rows=16", "mma_t:min_rows=64"];
     check(mk(true, 1024), 1, &w1, &[], "wide", &mut rng);
     check(mk(true, 1024), 3, &w3, &[], "wide", &mut rng);
