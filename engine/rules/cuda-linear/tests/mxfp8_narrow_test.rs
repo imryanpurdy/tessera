@@ -147,10 +147,12 @@ fn mxfp8_narrow_lower() {
         }
         let four = lower_names(p, 1, &[1024; 4], 1536, true, 0);
         let cnt = |k| four.iter().filter(|&&n| n == k).count();
-        assert_eq!(
-            (cnt("cuda_gemv_mxfp8_multi"), cnt("cuda_mxfp8_decode")),
-            (1, 1)
-        );
+        let tail = if is_narrow {
+            "fast_gemv_mxfp8"
+        } else {
+            "cuda_mxfp8_decode"
+        };
+        assert_eq!((cnt("cuda_gemv_mxfp8_multi"), cnt(tail)), (1, 1));
         // Five siblings emit two disjoint multi groups (3 + 2).
         let (mut seen, mut multi) = (std::collections::HashSet::new(), 0usize);
         for st in lower_plan(p, 1, &[1024; 5], 1536, true, 0).steps {
@@ -168,15 +170,9 @@ fn mxfp8_narrow_lower() {
         .pinned(pin_projs(2, BF16_FORM, named("mxfp8").unwrap()))
         .with_compute(Compute::Bf16)
         .without("cuda_gemv_mxfp8_multi");
-    for k in [256u64, 3584] {
+    for (k, want) in [(256u64, "cuda_mxfp8_decode"), (3584, "fast_gemv_mxfp8")] {
         let p = lower(&proj_graph(&[2048, 2048], k, 0), 0, &[(Rows, 1)], &dev).unwrap();
-        assert_eq!(
-            names(&p)
-                .iter()
-                .filter(|&&n| n == "cuda_mxfp8_decode")
-                .count(),
-            2
-        );
+        assert_eq!(names(&p).iter().filter(|&&n| n == want).count(), 2);
     }
 }
 

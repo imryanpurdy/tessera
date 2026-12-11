@@ -75,7 +75,7 @@ fn knobs_and_bounds() {
     assert!(srcs.into_iter().all(|s| bare_bounds(s, Backend::Cuda) == 0));
     let mut kn = tessera_lower::Knobs::default();
     let bad = [
-        ("cuda_mxfp8_decode:evict", 2),
+        ("cuda_mxfp8_decode:evict", 3),
         ("cuda_mm_mxfp8_prefill:mm128_min_blocks", 3),
         ("cuda_mm_bf16_n256:red_min_blocks", 7),
         ("trellis_shared_relu2:evict", 2),

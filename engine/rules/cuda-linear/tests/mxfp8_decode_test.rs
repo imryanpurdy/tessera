@@ -40,8 +40,6 @@ fn mxfp8_decode_wins_gb10() {
     let gb10 = cuda_gb10("sm_121a");
     let sm120 = cuda_sized("sm_120", "NVIDIA RTX 5090", 170, 1792e9, Some(true));
     let wide = [
-        (1, 7168, 3584),
-        (1, 18432, 1536),
         (1, 24576, 512),
         (2, 2048, 8192),
         (3, 2048, 8192),
@@ -60,7 +58,13 @@ fn mxfp8_decode_wins_gb10() {
     ];
     for bf16 in [false, true] {
         let (dev, d120) = (mxfp8_dev(&gb10, bf16), mxfp8_dev(&sm120, bf16));
-        for (n, k) in [(2048, 8192), (8192, 2048), (8192, 8192)] {
+        for (n, k) in [
+            (2048, 8192),
+            (8192, 2048),
+            (8192, 8192),
+            (7168, 3584),
+            (18432, 1536),
+        ] {
             let p1 = run_plan(&dev, 1, n, k, bf16, Epi::Plain);
             assert_eq!(p1.steps[0].kernel.name(), "fast_gemv_mxfp8");
             let p2 = run_plan(&d120, 1, n, k, bf16, Epi::Plain);
@@ -106,7 +110,7 @@ fn mxfp8_decode_wins_gb10() {
             bf16
         );
         let p1 = run_plan(&d, 1, 7168, 3584, bf16, Epi::Add);
-        assert_eq!(p1.steps[0].kernel.name(), "cuda_mxfp8_decode");
+        assert_eq!(p1.steps[0].kernel.name(), "fast_gemv_mxfp8");
         assert!(avoids(&p1, "lanes_mxfp8"));
     }
 }
@@ -135,9 +139,9 @@ fn mxfp8_decode_keeps_rules() {
     assert_eq!(nm(&rf(&dk1, 1, 2048, 8192, Epi::Plain)), "fast_gemv_mxfp8");
     assert!(no_d(&rf(&dk4, 4, 2048, 8192, Epi::Plain)));
     // M=1 narrow opt-out uses decode and Add->Rms stays fused.
-    assert_eq!(nm(&rf(&dn, 1, 256, 3584, Epi::Plain)), "cuda_mxfp8_decode");
+    assert_eq!(nm(&rf(&dn, 1, 256, 512, Epi::Plain)), "cuda_mxfp8_decode");
     let p_rms = rf(&dev, 1, 1024, 3584, Epi::AddRms);
-    assert_eq!(nm(&p_rms), "cuda_mxfp8_decode");
+    assert_eq!(nm(&p_rms), "fast_gemv_mxfp8");
     assert!(names(&p_rms).iter().any(|s| s.contains("add_rms")));
 }
 
@@ -304,6 +308,7 @@ fn decode_knobs() {
     ] {
         let p = run_plan(&sm121, m, n, k, true, Epi::Plain);
         assert_eq!(step_entry(&p.steps[0]), want);
+        assert!(hdr(&p).contains("#define MXD_EVICT 2"));
     }
     let g = linear_graph(2048, 8192, true, Epi::Plain);
     let rep = tessera_lower::explain(&g, 0, &[(Rows, 1)], &base).unwrap();
