@@ -185,6 +185,7 @@ fn scoped_trellis_knobs() {
             (tile(128), tile(512), sk(2048, 6144), sk(6144, 4096)),
             (Ok(sm), Ok(md), qa, o)
         );
+        assert_eq!(pf.fuse_f16_max_rpe(), if chip == "sm_120" { 24 } else { 0 });
         assert_eq!(
             (
                 pf.min_rows_per_expert(),

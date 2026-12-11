@@ -757,10 +757,27 @@ fn pf_fuse_and_swizzle() {
             std::fs::remove_file(&path).unwrap();
         }
     }
-    // Check Kimi auto-fuse and down_swizzle auto-bump versus explicit knob.
-    let p_auto = pk(&gb10, &mk(7168, 512, 7168), k1p5, 64, &[]);
+    // Check Kimi auto-fuse, sm_120 f16 rpe cap, and down_swizzle auto-bump.
+    let kimi = mk(7168, 512, 7168);
+    let p_auto = pk(&gb10, &kimi, k1p5, 64, &[]);
     assert_entries("auto_kimi", &p_auto, &["pf_fc1f2_k2", "pf_dn2_k2"]);
     assert!(!entries(&p_auto, |_| true).contains(&"pf_prep2_f16"));
+    let p120 = sm120("NVIDIA RTX PRO 6000", 188, 1792e9);
+    assert_entries(
+        "sm120_f16_fuse_lo",
+        &pk(&p120, &kimi, k1p5, 48, &[]),
+        &["pf_fc1f2_k2"],
+    );
+    assert_entries(
+        "sm120_f16_fuse_hi",
+        &pk(&p120, &kimi, k1p5, 64, &[]),
+        &["pf_prep2_f16", "pf_fc1_k2"],
+    );
+    assert_entries(
+        "sm120_f16_fuse_uncap",
+        &pk(&p120, &kimi, k1p5, 64, &["fuse_f16_max_rpe=0"]),
+        &["pf_fc1f2_k2"],
+    );
     let huge = mk(1024, 3072, 1024);
     let huge_mx8 = moe_graph(spec_dims(64, 8, 1024, 3072, 1024), None);
     let (pm, m1) = ("trellis_k4_pmul1x", "trellis_k4_mul1");

@@ -73,6 +73,7 @@ tessera_registry::knob_table! {
     bm16_max_rpe = 0, knob 0..=32;
     bm32_max_rpe = 0, knob 0..=64;
     fuse_max_rpe = 24, knob 0..=64;
+    fuse_f16_max_rpe = 0, knob 0..=64;
     batch_bm16_max_rpe = 8, knob 0..=32;
     batch_bm32_max_rpe = 16, knob 0..=64;
     fuse_wide_max_rpe = 0, knob 0..=32;
@@ -82,6 +83,7 @@ tessera_registry::knob_table! {
     min_rows_per_expert = 8, chip "sm_120";
     bm16_max_rpe = 3, chip "sm_120";
     bm32_max_rpe = 6, chip "sm_120";
+    fuse_f16_max_rpe = 24, chip "sm_120";
     min_rows_per_expert = 2, chip "sm_121";
     down_swizzle = 1, chip "sm_121";
     swizzle_wide_mb = 12, chip "sm_121";
@@ -860,7 +862,13 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let fuse_ok = (m.gate.n <= 512 || wide_fuse) && x_bytes <= (16 << 20) && pre_bytes >= (4 << 20);
     let max_fuse = 1 + u8::from(can_dual_c);
     let auto_ways = if bm == 16 && mx8 { 1 } else { max_fuse };
-    let auto_f = u8::from(fuse_ok && (!mx8 || m.total_rows <= hi)) * auto_ways;
+    let f16_hi = tune.fuse_f16_max_rpe();
+    let rpe_ok = if mx8 {
+        m.total_rows <= hi
+    } else {
+        f16_hi == 0 || m.total_rows <= ex.saturating_mul(f16_hi)
+    };
+    let auto_f = u8::from(fuse_ok && rpe_ok) * auto_ways;
     let fuse_prep =
         u8::from(can_fuse) * tune.fuse_prep().map_or(auto_f, |v| (v as u8).min(max_fuse));
     let fused = fuse_prep != 0;
