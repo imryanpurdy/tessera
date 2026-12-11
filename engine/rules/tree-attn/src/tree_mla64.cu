@@ -1,4 +1,4 @@
-// Tensor-Core 64-head tree MLA attention (FP8/BF16/INT4 KV, sm_80+).
+// Tensor-Core 16/32/64-head tree MLA attention (FP8/BF16/INT4 KV, sm_80+).
 
 #include "tree_common.cuh"
 #include <tessera/1/mma>
@@ -7,15 +7,22 @@
 
 namespace {
 
-struct alignas(16) tree_mla64_smem {
-    u16 kv[2][16][584];
-    float red[4][4][16][36];
-    u32 p16[4][16][16];
-    float m[64], l[64], corr[64];
+struct tree_mla_meta {
     u32 valid_mask, slot, from, range_lo, base, anc_lo, anc_hi;
 };
 
-static_assert(sizeof(tree_mla64_smem) == 79136u, "tree_mla64_smem size mismatch");
+template <u32 HG>
+struct alignas(16) tree_mla_tc_smem {
+    u16 kv[2][16][584];
+    float red[HG][4][16][36];
+    u32 p16[HG][16][16];
+    float m[HG * 16u], l[HG * 16u], corr[HG * 16u];
+    tree_mla_meta meta;
+};
+
+static_assert(sizeof(tree_mla_tc_smem<1u>) == 47840u, "tree_mla16_smem size mismatch");
+static_assert(sizeof(tree_mla_tc_smem<2u>) == 58272u, "tree_mla32_smem size mismatch");
+static_assert(sizeof(tree_mla_tc_smem<4u>) == 79136u, "tree_mla64_smem size mismatch");
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
@@ -99,12 +106,12 @@ TESSERA_FN void t64_unpack_int4(u32 w, float sc, u32* d) {
 }
 
 TESSERA_FN u32 t64_pick_id(
-    const u32* ids, u32 row, u32 picks, u32 from_list, u32 keys, const tree_mla64_smem& sm, u32 p,
+    const u32* ids, u32 row, u32 picks, u32 from_list, u32 keys, const tree_mla_meta& mt, u32 p,
     u32 p_end) {
     if (p >= p_end) return 0xFFFFFFFFu;
-    u32 cand = (from_list != 0u) ? ids[u64(row) * u64(picks) + u64(p)] : (sm.range_lo + p);
-    u64 anc = u64(sm.anc_lo) | (u64(sm.anc_hi) << 32u);
-    return tree_key_visible(cand, sm.from, keys, sm.base, anc) ? cand : 0xFFFFFFFFu;
+    u32 cand = (from_list != 0u) ? ids[u64(row) * u64(picks) + u64(p)] : (mt.range_lo + p);
+    u64 anc = u64(mt.anc_lo) | (u64(mt.anc_hi) << 32u);
+    return tree_key_visible(cand, mt.from, keys, mt.base, anc) ? cand : 0xFFFFFFFFu;
 }
 
 template <u32 K_DIM>
@@ -118,17 +125,8 @@ TESSERA_FN void t64_stage_fp8(
         r = static_cast<const u8*>(tree_tier_ptr(kv, kv_host, is_host)) + row * u64(K_DIM);
     }
     if (r != nullptr) {
-        const u32* rp = reinterpret_cast<const u32*>(r + u64(l32) * 16ull);
-        u32 x0 = __ldg(rp), x1 = __ldg(rp + 1u);
-        *reinterpret_cast<uint2*>(d + l32 * 8u) =
-            make_uint2(mma::e4m3x2_to_f16x2(u16(x0)), mma::e4m3x2_to_f16x2(u16(x0 >> 16u)));
-        *reinterpret_cast<uint2*>(d + l32 * 8u + 2u) =
-            make_uint2(mma::e4m3x2_to_f16x2(u16(x1)), mma::e4m3x2_to_f16x2(u16(x1 >> 16u)));
-        u32 x2 = __ldg(rp + 2u), x3 = __ldg(rp + 3u);
-        *reinterpret_cast<uint2*>(d + l32 * 8u + 4u) =
-            make_uint2(mma::e4m3x2_to_f16x2(u16(x2)), mma::e4m3x2_to_f16x2(u16(x2 >> 16u)));
-        *reinterpret_cast<uint2*>(d + l32 * 8u + 6u) =
-            make_uint2(mma::e4m3x2_to_f16x2(u16(x3)), mma::e4m3x2_to_f16x2(u16(x3 >> 16u)));
+        uint4 pb = __ldg(reinterpret_cast<const uint4*>(r + u64(l32) * 16ull));
+        t64_unpack_fp8(pb, d + l32 * 8u);
     } else {
         *reinterpret_cast<uint4*>(d + l32 * 8u) = make_uint4(0u, 0u, 0u, 0u);
         *reinterpret_cast<uint4*>(d + l32 * 8u + 4u) = make_uint4(0u, 0u, 0u, 0u);
@@ -227,8 +225,28 @@ TESSERA_FN float t64_safe_exp(float x, float m_max) {
     return (x == m_max) ? 1.0f : __expf(x - m_max);
 }
 
-template <bool USE_BF16>
-TESSERA_FN void t64_softmax(tree_mla64_smem& sm, u32 vmask, float scale, u32 tid) {
+template <u32 KV_FMT, u32 K_DIM, u32 N_WARPS>
+TESSERA_FN void t64_stage_half(
+    const void* kv_ptr, const void* kv_host, const u32* ids, const u32* pt, u32 row, u32 picks,
+    u32 from_list, u32 keys, const tree_mla_meta& mt, u32 p_base, u32 p_end, u32 ctx, u32 sh,
+    u32 warp, u32 lane, u16 (*dst)[584]) {
+#pragma unroll
+    for (u32 kr = warp; kr < 16u; kr += N_WARPS) {
+        u32 j = t64_pick_id(ids, row, picks, from_list, keys, mt, p_base + kr, p_end);
+        if constexpr (KV_FMT == 1u) {
+            t64_stage_bf16<K_DIM>(kv_ptr, kv_host, pt, mt.slot, j, ctx, sh, lane, dst[kr]);
+        } else if constexpr (KV_FMT == 3u) {
+            t64_stage_int4<K_DIM>(kv_ptr, kv_host, pt, mt.slot, j, ctx, sh, lane,
+                                  reinterpret_cast<u32*>(dst[kr]));
+        } else {
+            t64_stage_fp8<K_DIM>(kv_ptr, kv_host, pt, mt.slot, j, ctx, sh, lane,
+                                 reinterpret_cast<u32*>(dst[kr]));
+        }
+    }
+}
+
+template <bool USE_BF16, u32 HG>
+TESSERA_FN void t64_softmax(tree_mla_tc_smem<HG>& sm, u32 vmask, float scale, u32 tid) {
     u32 sh = tid >> 3u, sp = tid & 7u, shg = sh >> 4u, shl = sh & 15u, c0 = sp << 1u;
     float2 sum0 = *reinterpret_cast<const float2*>(&sm.red[shg][0][shl][c0]);
     float2 sum1 = *reinterpret_cast<const float2*>(&sm.red[shg][0][shl][c0 + 16u]);
@@ -312,12 +330,16 @@ struct Mla64Args {
     u32 y_bf16;
 };
 
-template <u32 KV_FMT, u32 K_DIM, u32 OUT_W>
-TESSERA_FN void tree_mla64_body(const Mla64Args& a, tree_mla64_smem& sm) {
+template <u32 KV_FMT, u32 K_DIM, u32 OUT_W, u32 HG>
+TESSERA_FN void tree_mla_tc_body(const Mla64Args& a, tree_mla_tc_smem<HG>& sm) {
     constexpr bool USE_BF16 = (KV_FMT == 1u || KV_FMT == 3u);
     constexpr u32 K_STEPS = K_DIM >> 6u;
     constexpr u32 NT = OUT_W >> 5u;
     constexpr u32 PART_STRIDE = OUT_W + 2u;
+    constexpr u32 H_BLK = HG * 16u;
+    constexpr u32 N_WARPS = HG * 4u;
+    constexpr u32 N_THREADS = N_WARPS * 32u;
+    constexpr u32 H_SHIFT = (HG == 1u) ? 4u : ((HG == 2u) ? 5u : 6u);
     const void* q_ptr = a.q_ptr;
     const void* kv_ptr = a.kv_ptr;
     const void* kv_host = a.kv_host;
@@ -335,9 +357,9 @@ TESSERA_FN void tree_mla64_body(const Mla64Args& a, tree_mla64_smem& sm) {
     u32 q_bf16 = a.q_bf16, sink_bf16 = a.sink_bf16, y_bf16 = a.y_bf16;
 
     u32 split = blockIdx.x;
-    u32 hgroups = heads >> 6u;
+    u32 hgroups = heads >> H_SHIFT;
     u32 row = blockIdx.y / hgroups;
-    u32 h0 = (blockIdx.y % hgroups) << 6u;
+    u32 h0 = (blockIdx.y % hgroups) << H_SHIFT;
     if (row >= rows || split >= splits) return;
 
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
@@ -352,15 +374,15 @@ TESSERA_FN void tree_mla64_body(const Mla64Args& a, tree_mla64_smem& sm) {
     u32 range_lo = 0u, total = 0u;
     tree_range_bounds(from_list, picks, from, keys, base, range_lo, total);
     if (tid == 0u) {
-        sm.slot = slot;
-        sm.from = from;
-        sm.range_lo = range_lo;
-        sm.base = base;
-        sm.anc_lo = anc_lo;
-        sm.anc_hi = anc_hi;
+        sm.meta.slot = slot;
+        sm.meta.from = from;
+        sm.meta.range_lo = range_lo;
+        sm.meta.base = base;
+        sm.meta.anc_lo = anc_lo;
+        sm.meta.anc_hi = anc_hi;
     }
 
-    if (tid < 64u) {
+    if (tid < H_BLK) {
         sm.m[tid] = tree_neg_inf();
         sm.l[tid] = 0.0f;
         if (sink_mode != 0u && split == 0u) {
@@ -384,17 +406,17 @@ TESSERA_FN void tree_mla64_body(const Mla64Args& a, tree_mla64_smem& sm) {
     if (p_begin >= p_end) {
         if (splits == 1u) {
             u64 ob = u64(row * heads + h0) * u64(OUT_W);
-            for (u32 i = tid; i < 64u * OUT_W; i += TREE_MLA64_THREADS) {
+            for (u32 i = tid; i < H_BLK * OUT_W; i += N_THREADS) {
                 tree_store_f32_or_bf16(out_ptr, ob + u64(i), 0.0f, y_bf16);
             }
         } else {
             float* part = static_cast<float*>(out_ptr);
-            for (u32 i = tid; i < 64u * OUT_W; i += TREE_MLA64_THREADS) {
+            for (u32 i = tid; i < H_BLK * OUT_W; i += N_THREADS) {
                 u32 lh = i / OUT_W, d = i % OUT_W;
                 u64 pb = (u64(row * heads + h0 + lh) * u64(splits) + u64(split)) * u64(PART_STRIDE);
                 part[pb + u64(d)] = 0.0f;
             }
-            if (tid < 64u) {
+            if (tid < H_BLK) {
                 u64 pb =
                     (u64(row * heads + h0 + tid) * u64(splits) + u64(split)) * u64(PART_STRIDE);
                 part[pb + u64(OUT_W)] = sm.m[tid];
@@ -422,51 +444,42 @@ TESSERA_FN void tree_mla64_body(const Mla64Args& a, tree_mla64_smem& sm) {
     for (u32 nt = 0u; nt < NT; nt++) o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.0f;
 
     if constexpr (KV_FMT == 1u) {
-        u32 j0 = t64_pick_id(ids, row, picks, from_list, keys, sm, p_begin + warp, p_end);
-        t64_stage_bf16<K_DIM>(kv_ptr, kv_host, page_table, sm.slot, j0, context, page_shift, lane,
-                              sm.kv[0][warp]);
+        t64_stage_half<1u, K_DIM, N_WARPS>(kv_ptr, kv_host, ids, page_table, row, picks, from_list,
+                                           keys, sm.meta, p_begin, p_end, context, page_shift, warp,
+                                           lane, sm.kv[0]);
         t64_cp_commit();
     }
 
     for (u32 p0 = p_begin; p0 < p_end; p0 += 32u) {
         bool has_hi = (p0 + 16u < p_end), has_next = (p0 + 32u < p_end);
         if (tid < 32u) {
-            bool ok = t64_pick_id(ids, row, picks, from_list, keys, sm, p0 + tid, p_end)
+            bool ok = t64_pick_id(ids, row, picks, from_list, keys, sm.meta, p0 + tid, p_end)
                       != 0xFFFFFFFFu;
             u32 bm = __ballot_sync(0xFFFFFFFFu, ok);
-            if (tid == 0u) sm.valid_mask = bm;
+            if (tid == 0u) sm.meta.valid_mask = bm;
         }
         if constexpr (KV_FMT == 1u) {
             if (has_hi) {
-                u32 j1 = t64_pick_id(ids, row, picks, from_list, keys, sm, p0 + 16u + warp, p_end);
-                t64_stage_bf16<K_DIM>(kv_ptr, kv_host, page_table, sm.slot, j1, context, page_shift,
-                                      lane, sm.kv[1][warp]);
+                t64_stage_half<1u, K_DIM, N_WARPS>(kv_ptr, kv_host, ids, page_table, row, picks,
+                                                   from_list, keys, sm.meta, p0 + 16u, p_end,
+                                                   context, page_shift, warp, lane, sm.kv[1]);
                 t64_cp_commit();
                 t64_cp_wait1();
             } else {
                 t64_cp_wait0();
             }
-        } else if constexpr (KV_FMT == 3u) {
-            u32 j0 = t64_pick_id(ids, row, picks, from_list, keys, sm, p0 + warp, p_end);
-            t64_stage_int4<K_DIM>(kv_ptr, kv_host, page_table, sm.slot, j0, context, page_shift,
-                                  lane, reinterpret_cast<u32*>(sm.kv[0][warp]));
-            if (has_hi) {
-                u32 j1 = t64_pick_id(ids, row, picks, from_list, keys, sm, p0 + 16u + warp, p_end);
-                t64_stage_int4<K_DIM>(kv_ptr, kv_host, page_table, sm.slot, j1, context, page_shift,
-                                      lane, reinterpret_cast<u32*>(sm.kv[1][warp]));
-            }
         } else {
-            u32 j0 = t64_pick_id(ids, row, picks, from_list, keys, sm, p0 + warp, p_end);
-            t64_stage_fp8<K_DIM>(kv_ptr, kv_host, page_table, sm.slot, j0, context, page_shift,
-                                 lane, reinterpret_cast<u32*>(sm.kv[0][warp]));
+            t64_stage_half<KV_FMT, K_DIM, N_WARPS>(kv_ptr, kv_host, ids, page_table, row, picks,
+                                                   from_list, keys, sm.meta, p0, p_end, context,
+                                                   page_shift, warp, lane, sm.kv[0]);
             if (has_hi) {
-                u32 j1 = t64_pick_id(ids, row, picks, from_list, keys, sm, p0 + 16u + warp, p_end);
-                t64_stage_fp8<K_DIM>(kv_ptr, kv_host, page_table, sm.slot, j1, context, page_shift,
-                                     lane, reinterpret_cast<u32*>(sm.kv[1][warp]));
+                t64_stage_half<KV_FMT, K_DIM, N_WARPS>(kv_ptr, kv_host, ids, page_table, row, picks,
+                                                       from_list, keys, sm.meta, p0 + 16u, p_end,
+                                                       context, page_shift, warp, lane, sm.kv[1]);
             }
         }
         prim::block_sync();
-        u32 vmask = sm.valid_mask;
+        u32 vmask = sm.meta.valid_mask;
         if (vmask == 0u) {
             if constexpr (KV_FMT == 1u) {
                 if (has_hi) t64_cp_wait0();
@@ -474,10 +487,9 @@ TESSERA_FN void tree_mla64_body(const Mla64Args& a, tree_mla64_smem& sm) {
             if (has_next) {
                 prim::block_sync();
                 if constexpr (KV_FMT == 1u) {
-                    u32 nj0 = t64_pick_id(ids, row, picks, from_list, keys, sm, p0 + 32u + warp,
-                                          p_end);
-                    t64_stage_bf16<K_DIM>(kv_ptr, kv_host, page_table, sm.slot, nj0, context,
-                                          page_shift, lane, sm.kv[0][warp]);
+                    t64_stage_half<1u, K_DIM, N_WARPS>(kv_ptr, kv_host, ids, page_table, row, picks,
+                                                       from_list, keys, sm.meta, p0 + 32u, p_end,
+                                                       context, page_shift, warp, lane, sm.kv[0]);
                     t64_cp_commit();
                 }
             }
@@ -496,7 +508,7 @@ TESSERA_FN void tree_mla64_body(const Mla64Args& a, tree_mla64_smem& sm) {
                                              g, t);
         }
         prim::block_sync();
-        t64_softmax<USE_BF16>(sm, vmask, scale, tid);
+        t64_softmax<USE_BF16, HG>(sm, vmask, scale, tid);
         prim::block_sync();
         float c0 = sm.corr[(hg << 4u) + g], c1 = sm.corr[(hg << 4u) + g + 8u];
 #pragma unroll
@@ -509,10 +521,9 @@ TESSERA_FN void tree_mla64_body(const Mla64Args& a, tree_mla64_smem& sm) {
         if constexpr (KV_FMT == 1u) {
             if (has_next) {
                 prim::block_sync();
-                u32 nj0 = t64_pick_id(ids, row, picks, from_list, keys, sm, p0 + 32u + warp,
-                                      p_end);
-                t64_stage_bf16<K_DIM>(kv_ptr, kv_host, page_table, sm.slot, nj0, context,
-                                      page_shift, lane, sm.kv[0][warp]);
+                t64_stage_half<1u, K_DIM, N_WARPS>(kv_ptr, kv_host, ids, page_table, row, picks,
+                                                   from_list, keys, sm.meta, p0 + 32u, p_end,
+                                                   context, page_shift, warp, lane, sm.kv[0]);
                 t64_cp_commit();
             }
         }
@@ -524,7 +535,7 @@ TESSERA_FN void tree_mla64_body(const Mla64Args& a, tree_mla64_smem& sm) {
 
     u32 d_base = wl * (NT * 8u);
 
-    u32 out_h0 = (blockIdx.y % (heads >> 6u)) << 6u;
+    u32 out_h0 = (blockIdx.y % (heads >> H_SHIFT)) << H_SHIFT;
     if (splits == 1u) {
 #pragma unroll
         for (u32 hi = 0u; hi < 2u; hi++) {
@@ -554,7 +565,7 @@ TESSERA_FN void tree_mla64_body(const Mla64Args& a, tree_mla64_smem& sm) {
                 part[pb + u64(dc + 1u)] = o[nt][hi * 2u + 1u];
             }
         }
-        if (tid < 64u) {
+        if (tid < H_BLK) {
             u64 pb = (u64(row * heads + out_h0 + tid) * u64(splits) + u64(blockIdx.x)) *
                      u64(PART_STRIDE);
             part[pb + u64(OUT_W)] = sm.m[tid];
@@ -567,8 +578,8 @@ TESSERA_FN void tree_mla64_body(const Mla64Args& a, tree_mla64_smem& sm) {
 
 }  // namespace
 
-#define DEFINE_TREE_MLA64(NAME, FMT, KDIM, OUTW)                                                  \
-    extern "C" __global__ __launch_bounds__(TREE_MLA64_THREADS, TREE_MLA64_MIN_BLOCKS) void       \
+#define DEFINE_TREE_MLA_TC(NAME, FMT, KDIM, OUTW, HG, THREADS, MINBLK)                            \
+    extern "C" __global__ __launch_bounds__(THREADS, MINBLK) void                                 \
     NAME(const void* q, const void* kv, const void* kv_host, const u32* ids, const u32* slots,    \
          const u32* positions, const void* sinks, const u32* tree_meta, void* out, float scale,   \
          u32 rows, u32 keys, u32 context, u32 heads, u32 picks, u32 from_list, u32 back_win,      \
@@ -579,25 +590,30 @@ TESSERA_FN void tree_mla64_body(const Mla64Args& a, tree_mla64_smem& sm) {
         (void)heads; (void)picks; (void)from_list; (void)back_win; (void)splits;                  \
         (void)page_table; (void)page_shift; (void)sink_mode; (void)q_bf16; (void)sink_bf16;       \
         (void)y_bf16;                                                                             \
-        IF_SM80_CALL(FMT, KDIM, OUTW);                                                            \
+        IF_SM80_CALL(FMT, KDIM, OUTW, HG);                                                        \
     }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-#define IF_SM80_CALL(FMT, KDIM, OUTW)                                                             \
+#define IF_SM80_CALL(FMT, KDIM, OUTW, HG)                                                         \
     extern __shared__ u8 raw_smem[];                                                              \
     Mla64Args args = {q, kv, kv_host, ids, slots, positions, sinks, tree_meta, out, scale, rows,  \
                       keys, context, heads, picks, from_list, back_win, splits, page_table,       \
                       page_shift, sink_mode, q_bf16, sink_bf16, y_bf16};                          \
-    tree_mla64_body<FMT, KDIM, OUTW>(args, *reinterpret_cast<tree_mla64_smem*>(raw_smem))
+    tree_mla_tc_body<FMT, KDIM, OUTW, HG>(args, *reinterpret_cast<tree_mla_tc_smem<HG>*>(raw_smem))
 #else
-#define IF_SM80_CALL(FMT, KDIM, OUTW) do {} while (0)
+#define IF_SM80_CALL(FMT, KDIM, OUTW, HG) do {} while (0)
 #endif
 
-DEFINE_TREE_MLA64(tree_mla64_attend_fp8_v512, 0u, 576u, 512u)
-DEFINE_TREE_MLA64(tree_mla64_attend_bf16_v512, 1u, 576u, 512u)
-DEFINE_TREE_MLA64(tree_mla64_attend_int4_v512, 3u, 576u, 512u)
-DEFINE_TREE_MLA64(tree_mla64_attend_fp8_l512, 0u, 512u, 512u)
-DEFINE_TREE_MLA64(tree_mla64_attend_bf16_l512, 1u, 512u, 512u)
-DEFINE_TREE_MLA64(tree_mla64_attend_int4_l512, 3u, 512u, 512u)
+#define DEFINE_TREE_MLA_GROUP(PFX, HG, THREADS, MINBLK)                                           \
+    DEFINE_TREE_MLA_TC(PFX##_fp8_v512, 0u, 576u, 512u, HG, THREADS, MINBLK)                       \
+    DEFINE_TREE_MLA_TC(PFX##_bf16_v512, 1u, 576u, 512u, HG, THREADS, MINBLK)                      \
+    DEFINE_TREE_MLA_TC(PFX##_int4_v512, 3u, 576u, 512u, HG, THREADS, MINBLK)                      \
+    DEFINE_TREE_MLA_TC(PFX##_fp8_l512, 0u, 512u, 512u, HG, THREADS, MINBLK)                       \
+    DEFINE_TREE_MLA_TC(PFX##_bf16_l512, 1u, 512u, 512u, HG, THREADS, MINBLK)                      \
+    DEFINE_TREE_MLA_TC(PFX##_int4_l512, 3u, 512u, 512u, HG, THREADS, MINBLK)
+
+DEFINE_TREE_MLA_GROUP(tree_mla16_attend, 1u, TREE_MLA16_THREADS, TREE_MLA16_MIN_BLOCKS)
+DEFINE_TREE_MLA_GROUP(tree_mla32_attend, 2u, TREE_MLA32_THREADS, TREE_MLA32_MIN_BLOCKS)
+DEFINE_TREE_MLA_GROUP(tree_mla64_attend, 4u, TREE_MLA64_THREADS, TREE_MLA64_MIN_BLOCKS)
 
 #endif

@@ -256,16 +256,20 @@ fn check_mla_compact(
     assert!(d1 <= tol && d2 <= tol, "diff {d1}, {d2} > {tol}");
 }
 
-fn check_mla64(
+fn check_mla_tc(
     settings: &Settings,
+    (heads, k_dim): (usize, usize),
     kv_form: &'static dyn Stored,
     io_form: &'static dyn Stored,
-    k_dim: usize,
     prefix: usize,
     paged: bool,
     picked: Option<usize>,
 ) {
-    let heads = 64usize;
+    let want_kernel = match heads {
+        16 => "cuda_tree_mla16_attend",
+        32 => "cuda_tree_mla32_attend",
+        _ => "cuda_tree_mla64_attend",
+    };
     let parents: &[i32] = &[-1, 0, 0, 1, 1, 2, 3, 4];
     let m = parents.len();
     let ctx_max = (prefix + m + 16) as u64;
@@ -298,8 +302,8 @@ fn check_mla64(
     if settings.gpu() == Some(Backend::Cuda) {
         let names: Vec<_> = p_tree.steps.iter().map(|s| s.kernel.name()).collect();
         assert!(
-            names.contains(&"cuda_tree_mla64_attend"),
-            "expected cuda_tree_mla64_attend for {} (io={}), got {names:?}",
+            names.contains(&want_kernel),
+            "expected {want_kernel} for {} (io={}), got {names:?}",
             kv_form.name(),
             io_form.name()
         );
@@ -628,13 +632,34 @@ fn tree_attn_parity() {
             check_mla_compact(&settings, F32_FORM, 576, true, false);
             check_mla_compact(&settings, FP8_FORM, 576, true, true);
             check_mla_compact(&settings, INT4_FORM, 576, true, true);
-            check_mla64(&settings, BF16_FORM, F32_FORM, 576, 64, false, None);
-            check_mla64(&settings, BF16_FORM, BF16_FORM, 576, 288, true, None);
-            check_mla64(&settings, FP8_FORM, F32_FORM, 576, 96, true, Some(64));
-            check_mla64(&settings, INT4_FORM, F32_FORM, 576, 64, false, None);
-            check_mla64(&settings, INT4_FORM, F32_FORM, 576, 288, false, None);
-            check_mla64(&settings, INT4_FORM, BF16_FORM, 576, 288, true, Some(64));
-            check_mla64(&settings, INT4_FORM, F32_FORM, 512, 64, false, None);
+            check_mla_tc(&settings, (16, 576), FP8_FORM, BF16_FORM, 288, true, None);
+            check_mla_tc(&settings, (16, 576), BF16_FORM, F32_FORM, 64, false, None);
+            check_mla_tc(
+                &settings,
+                (16, 576),
+                INT4_FORM,
+                BF16_FORM,
+                288,
+                true,
+                Some(64),
+            );
+            check_mla_tc(&settings, (32, 576), FP8_FORM, BF16_FORM, 288, true, None);
+            check_mla_tc(&settings, (32, 576), INT4_FORM, F32_FORM, 64, false, None);
+            check_mla_tc(&settings, (64, 576), BF16_FORM, F32_FORM, 64, false, None);
+            check_mla_tc(&settings, (64, 576), BF16_FORM, BF16_FORM, 288, true, None);
+            check_mla_tc(&settings, (64, 576), FP8_FORM, F32_FORM, 96, true, Some(64));
+            check_mla_tc(&settings, (64, 576), INT4_FORM, F32_FORM, 64, false, None);
+            check_mla_tc(&settings, (64, 576), INT4_FORM, F32_FORM, 288, false, None);
+            check_mla_tc(
+                &settings,
+                (64, 576),
+                INT4_FORM,
+                BF16_FORM,
+                288,
+                true,
+                Some(64),
+            );
+            check_mla_tc(&settings, (64, 512), INT4_FORM, F32_FORM, 64, false, None);
         }
         check_gqa_indexer(&settings);
     }

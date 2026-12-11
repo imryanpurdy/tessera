@@ -10,6 +10,10 @@ tessera_lower::knob_table! {
     kernel "cuda_tree_attn" as TreeAttnTune;
     mla_split_wave = 0, knob 0..=512;
     mla_split_wave = 192, chip "sm_121";
+    mla16_split_wave = 0, knob 0..=256;
+    mla16_split_wave = 96, chip "sm_121";
+    mla32_split_wave = 0, knob 0..=256;
+    mla32_split_wave = 48, chip "sm_121";
     mla64_split_wave = 0, knob 0..=256;
     mla64_split_wave = 48, chip "sm_121";
     gqa_split_wave = 0, knob 0..=1024;
@@ -21,6 +25,8 @@ tessera_lower::knob_table! {
     mla64_min_keys = 256, chip "sm_121";
     mla_min_blocks, knob 1..=6, unset;
     mla_min_blocks = 4, chip "sm_121";
+    mla16_min_blocks, knob 1..=2, unset;
+    mla16_min_blocks = 2, chip "sm_121";
     gqa_min_blocks, knob 1..=12, unset;
     gqa_min_blocks = 12, chip "sm_121";
 }
