@@ -1,16 +1,12 @@
 //! DFlash speculative bundle: tapped target plus cached drafter.
 
 use crate::dflash_ple::DraftWeights;
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use tessera_bundle_core::arch::spot;
-use tessera_bundle_core::family::read_kfly_sidecar;
 use tessera_bundle_core::names::Rule;
 use tessera_bundle_core::repack::{self, Repack};
 use tessera_bundle_core::{Bundle, Overrides, Weights, load_tapped, offer, offer_for};
-use tessera_bundle_dense::family::qwen4_exp;
 use tessera_checkpoint::{File, Offer, RawSpan, Slice, Stored, exlr8};
 use tessera_engine::Bf16;
 use tessera_engine::block::{INT4_G32, Q8_0};
@@ -18,8 +14,6 @@ use tessera_engine::dflash::{
     Config, DraftQuant, MixAsk, TargetSpec, stepper, stepper_host_embed, stepper_rotated,
     stepper_rotated_host_embed,
 };
-use tessera_engine::hf::{HIDDEN, LAYERS, TIED, VOCAB};
-use tessera_engine::keys::At;
 use tessera_engine::mxfp8::widen_f16;
 use tessera_engine::{Graph, Norm, PathSeg, Pins, PleConfig, Steps};
 
@@ -78,9 +72,17 @@ pub struct DFlash {
     pub taps: Vec<u64>,
     /// Verified target vocabulary shard override, if any.
     pub target_vocab: Option<PathBuf>,
+    /// Optional draft-to-target token remap table (`draft_vocab_size < vocab_size`).
+    pub d2t: Option<Vec<u32>>,
 }
 
-use crate::dflash_ple::{is_embed, is_embed_norm, is_head, is_stacked_bridge, take_part};
+use crate::dflash_ple::{
+    D2tHead, is_embed, is_embed_norm, is_head, is_stacked_bridge, take_part, target_melds,
+    target_spec,
+};
+pub(crate) use crate::dflash_ple::{
+    draft_context, has_norms, resolve_baked_dir, shared_rules, target_mixes,
+};
 
 /// Drafter slices supplemented by target embed, embed_norm, and output head.
 pub(crate) struct Overlay<'a> {
@@ -90,14 +92,24 @@ pub(crate) struct Overlay<'a> {
     primary_names: HashSet<String>,
     /// Virtual 2D layer slices carved from 3D stacked bridge weights.
     stacked: HashMap<String, (String, usize, usize)>,
+    head_d2t: Option<D2tHead<'a>>,
 }
 
 impl<'a> Overlay<'a> {
     pub fn new(primary: &'a dyn Offer, fallback: &'a dyn Offer) -> Self {
+        Self::with_d2t(primary, fallback, None)
+    }
+
+    pub fn with_d2t(
+        primary: &'a dyn Offer,
+        fallback: &'a dyn Offer,
+        d2t: Option<&'a [u32]>,
+    ) -> Self {
         let primary_slices = primary.slices();
         let mut slices = Vec::with_capacity(primary_slices.len() + 3);
         let mut primary_names = HashSet::with_capacity(primary_slices.len());
         let mut stacked = HashMap::new();
+        let mut head_d2t = None;
         let (mut has_embed, mut has_head, mut has_embed_norm) = (false, false, false);
         for s in primary_slices {
             primary_names.insert(s.name.clone());
@@ -121,11 +133,24 @@ impl<'a> Overlay<'a> {
             }
         }
         if !has_embed || !has_head || !has_embed_norm {
-            for s in fallback.slices() {
-                let take = (!has_embed && is_embed(&s.name))
-                    || (!has_head && is_head(&s.name))
+            for mut s in fallback.slices() {
+                if primary_names.contains(&s.name) {
+                    continue;
+                }
+                let need_head = !has_head && is_head(&s.name);
+                let take = need_head
+                    || (!has_embed && is_embed(&s.name))
                     || (!has_embed_norm && is_embed_norm(&s.name));
-                if take && !primary_names.contains(&s.name) {
+                if take {
+                    if need_head
+                        && head_d2t.is_none()
+                        && let Some(ids) = d2t
+                        && s.shape.len() == 2
+                        && s.shape[0] > ids.len()
+                    {
+                        head_d2t = Some(D2tHead::new(s.name.clone(), s.shape[0], ids));
+                        s.shape[0] = ids.len();
+                    }
                     slices.push(s);
                 }
             }
@@ -136,6 +161,7 @@ impl<'a> Overlay<'a> {
             slices,
             primary_names,
             stacked,
+            head_d2t,
         }
     }
 
@@ -145,6 +171,10 @@ impl<'a> Overlay<'a> {
             false => self.fallback,
         }
     }
+
+    fn d2t(&self, name: &str) -> Option<&D2tHead<'a>> {
+        self.head_d2t.as_ref().filter(|h| h.matches(name))
+    }
 }
 
 impl Offer for Overlay<'_> {
@@ -152,9 +182,11 @@ impl Offer for Overlay<'_> {
         self.slices.clone()
     }
     fn floats(&self, name: &str) -> std::result::Result<Vec<f32>, tessera_checkpoint::Error> {
-        if let Some((parent, i, count)) = self.stacked.get(name) {
-            let all = self.primary.floats(parent)?;
-            return Ok(take_part(&all, *i, *count));
+        if let Some((p, i, n)) = self.stacked.get(name) {
+            return Ok(take_part(&self.primary.floats(p)?, *i, *n));
+        }
+        if let Some(h) = self.d2t(name) {
+            return h.floats(self.fallback);
         }
         self.source(name).floats(name)
     }
@@ -168,12 +200,17 @@ impl Offer for Overlay<'_> {
                 "{name} cannot be read in float rows"
             )));
         }
+        if let Some(h) = self.d2t(name) {
+            return h.float_rows(self.fallback, rows);
+        }
         self.source(name).float_rows(name, rows)
     }
     fn packed(&self, name: &str) -> std::result::Result<Vec<u8>, tessera_checkpoint::Error> {
-        if let Some((parent, i, count)) = self.stacked.get(name) {
-            let all = self.primary.packed(parent)?;
-            return Ok(take_part(&all, *i, *count));
+        if let Some((p, i, n)) = self.stacked.get(name) {
+            return Ok(take_part(&self.primary.packed(p)?, *i, *n));
+        }
+        if let Some(h) = self.d2t(name) {
+            return h.packed(self.fallback);
         }
         self.source(name).packed(name)
     }
@@ -182,7 +219,10 @@ impl Offer for Overlay<'_> {
         name: &str,
         rows: (usize, usize),
     ) -> std::result::Result<Vec<u8>, tessera_checkpoint::Error> {
-        self.source(name).packed_rows(name, rows)
+        match self.d2t(name) {
+            Some(h) => h.packed_rows(self.fallback, rows),
+            None => self.source(name).packed_rows(name, rows),
+        }
     }
     fn packed_axis(
         &self,
@@ -193,7 +233,10 @@ impl Offer for Overlay<'_> {
         if self.stacked.contains_key(name) {
             return self.packed(name);
         }
-        self.source(name).packed_axis(name, axis, range)
+        match self.d2t(name) {
+            Some(h) => h.packed_axis(self.fallback, axis, range),
+            None => self.source(name).packed_axis(name, axis, range),
+        }
     }
     fn packed_axes(
         &self,
@@ -204,13 +247,16 @@ impl Offer for Overlay<'_> {
         if self.stacked.contains_key(name) {
             return self.packed(name);
         }
-        self.source(name).packed_axes(name, axis0, inner)
+        match self.d2t(name) {
+            Some(h) => h.packed_axes(self.fallback, axis0, inner),
+            None => self.source(name).packed_axes(name, axis0, inner),
+        }
     }
     fn raw_span(
         &self,
         name: &str,
     ) -> std::result::Result<Option<RawSpan>, tessera_checkpoint::Error> {
-        match self.stacked.contains_key(name) {
+        match self.stacked.contains_key(name) || self.d2t(name).is_some() {
             true => Ok(None),
             false => self.source(name).raw_span(name),
         }
@@ -229,63 +275,6 @@ impl Offer for Overlay<'_> {
     fn max_readers(&self) -> usize {
         self.primary.max_readers().min(self.fallback.max_readers())
     }
-}
-
-/// Weight-name rules for target-shared embed, head, and embed_norm slices.
-pub(crate) fn shared_rules(slices: &[Slice]) -> Vec<Rule> {
-    let mut rules = Vec::new();
-    let (mut embed, mut head, mut enorm) = (false, false, false);
-    for s in slices {
-        let stem = s.name.strip_suffix(".weight").unwrap_or(&s.name);
-        if !head
-            && is_head(&s.name)
-            && (stem == "unembed" || stem.ends_with(".unembed") || stem == "output")
-        {
-            rules.push(("head".into(), stem.into()));
-            head = true;
-        } else if !embed
-            && is_embed(&s.name)
-            && (stem.ends_with(".embed") || stem == "tok_embeddings")
-        {
-            rules.push(("embed".into(), stem.into()));
-            embed = true;
-        } else if !enorm && is_embed_norm(&s.name) {
-            rules.push(("embed_norm".into(), stem.into()));
-            enorm = true;
-        }
-    }
-    rules
-}
-
-/// Whether the drafter checkpoint carries per-head Q/K norms.
-pub(crate) fn has_norms(slices: &[Slice]) -> bool {
-    slices
-        .iter()
-        .any(|s| s.name.contains("q_norm") || s.name.contains("q.norm"))
-}
-
-/// Reads the target's shared dimensions from `dir/config.json`.
-fn target_spec(dir: &Path, overrides: &Overrides) -> Result<TargetSpec> {
-    let at = At::top_or_text();
-    overrides.config(dir, |k| TargetSpec {
-        vocab: k.read(&at, VOCAB),
-        hidden: k.read(&at, HIDDEN),
-        layers: k.read(&at, LAYERS),
-        tied: k.read_or(&at, TIED, false),
-    })
-}
-
-/// Whether the target exports next-layer mix taps, as Qwen4 does.
-pub(crate) fn target_mixes(dir: &Path, overrides: &Overrides) -> Result<bool> {
-    let json = overrides.merged("config.json", &dir.join("config.json"))?;
-    Ok(matches!(spot(&json).map(|a| a.name), Ok("qwen4_exp")))
-}
-
-/// Whether a Qwen4 target's KFly sidecar melds any of `layers`.
-fn target_melds(dir: &Path, layers: &[u64], depth: u64) -> Result<bool> {
-    let sidecar = read_kfly_sidecar(dir, qwen4_exp::KFLY_MELD_TAPS)?;
-    let melds = |t: &u64| *t < depth && layers.contains(t);
-    Ok(sidecar.is_some_and(|sc| sc.tap_layers.iter().any(melds)))
 }
 
 /// Weight-name rules for DFlash2, KFly, and DSpark extra modules.
@@ -852,16 +841,6 @@ fn melded_config(
     crate::df2p::read_synth_config(MELDED_FILE, json, target, at)
 }
 
-/// Resolves a nested `drafter/` subdirectory.
-pub(crate) fn resolve_baked_dir<'a>(target: &Path, draft: &'a Path) -> Cow<'a, Path> {
-    let b = draft.join("drafter");
-    let has_sub = exlr8::is_release(&b) || b.join("config.json").is_file();
-    match has_sub && (draft == target || !draft.join("config.json").is_file()) {
-        true => Cow::Owned(b),
-        false => Cow::Borrowed(draft),
-    }
-}
-
 /// Loads a tapped target model and its DFlash drafter.
 pub fn load(
     [target_dir, draft_dir]: [&Path; 2],
@@ -925,6 +904,12 @@ pub fn load(
     let melded = implied && target_melds(target_dir, &config.target_layers, spec.layers)?;
     config.settle_taps(spec.layers, mixes, melded)?;
     let tap_layers = config.tap_layers();
+    let d2t = config
+        .draft_vocab
+        .map(|dv| {
+            crate::dflash_ple::read_d2t(draft_dir, draft_offer.as_ref(), dv, config.stack.vocab)
+        })
+        .transpose()?;
     let target = load_tapped(
         target_dir,
         [slots, context],
@@ -935,7 +920,7 @@ pub fn load(
         &tap_layers,
     )
     .map_err(|e| tessera_bundle_core::names::context(e, "target", None))?;
-    let combined = Overlay::new(draft_offer.as_ref(), target_offer.as_ref());
+    let combined = Overlay::with_d2t(draft_offer.as_ref(), target_offer.as_ref(), d2t.as_deref());
     let mut rules = extra_rules(&config, &draft_slices);
     rules.extend(shared_rules(&combined.slices()));
     let ple = crate::dflash_ple::host_embed(&config, overrides, user, &combined, &rules)?;
@@ -973,6 +958,7 @@ pub fn load(
         rules,
         pins: draft_pins.clone(),
         map: None,
+        d2t: d2t.clone(),
     }));
     Ok(DFlash {
         target,
@@ -987,13 +973,6 @@ pub fn load(
         causal: config.causal,
         taps: tap_layers,
         target_vocab,
+        d2t,
     })
-}
-
-/// Drafter KV capacity for sliding-window models.
-pub(crate) fn draft_context(context: u64, sliding_window: Option<u64>) -> u64 {
-    match sliding_window {
-        Some(w) => context.min(w.saturating_add(32_768).next_power_of_two()),
-        None => context,
-    }
 }

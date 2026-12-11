@@ -284,3 +284,66 @@ fn drafter_embed_parity() {
         }
     }
 }
+
+#[test]
+fn d2t_selector_runs() {
+    use tessera_engine_hooks::gumbel::{GumbelKey, decode_logits, decode_logits_mapped};
+    let mut sc = tessera_engine_hooks::sample::Sampling::default();
+    (sc.temperature, sc.top_p, sc.seed) = (0.9, 0.95, Some(77));
+    let key = GumbelKey {
+        sampling: sc,
+        think_phase: None,
+        seed: 77,
+        pos: 5,
+        draft_temp_cap: None,
+    };
+    let (d2t, s) = ([2u32, 5, 7], [1.4f32, 2.3, 1.9, 0.8, 1.2, 2.5]);
+    let mut full = vec![-1e9f32; 20];
+    for r in 0..2 {
+        for (j, &t) in d2t.iter().enumerate() {
+            full[r * 10 + t as usize] = s[r * 3 + j];
+        }
+    }
+    let m = decode_logits_mapped(&s, None, None, (2, false), &[Some(key)], Some(&d2t)).unwrap();
+    let f = decode_logits(&full, None, None, (2, false), &[Some(key)]).unwrap();
+    let g = decode_logits_mapped(&s, Some(&[1, 2]), None, (2, false), &[None], Some(&d2t)).unwrap();
+    assert_eq!((&m[0].0, &g[0].0), (&f[0].0, &vec![5, 7]));
+    assert!(decode_logits_mapped(&s, None, None, (2, false), &[None], Some(&[0, 1])).is_none());
+    let mut cfg = tessera_models::dflash::Config::toy(&spec(64, 32, 2, false), 4, 63, 1, 16);
+    (cfg.stack.head_dim, cfg.kv_heads, cfg.stack.ffn, cfg.tied) = (16, 2, 32, false);
+    cfg.draft_vocab = Some(16);
+    cfg.selector = Some(tessera_models::dflash::SelectorConfig {
+        rank: 8,
+        top_k: 4,
+        svd_rank: None,
+    });
+    let mut dr = loaded(
+        &tessera_models::dflash::stepper::<()>(&cfg),
+        32,
+        4,
+        13,
+        &Settings::default(),
+    );
+    let map: Vec<u32> = (0..16).map(|i| i * 3 + 1).collect();
+    dr.set_d2t(map.clone()).unwrap();
+    let (w, wants) = (dr.tap_width(), dr.draft_wants());
+    let taps = vec![0.1f32; 4 * w];
+    for anc in [4u32, 60u32] {
+        let out = dr
+            .run_taps(
+                0,
+                anc,
+                4,
+                0,
+                tessera_engine_hooks::TapsIn::Host(&taps),
+                wants,
+            )
+            .unwrap();
+        let (toks, lp) = dr.read_draft(&out).unwrap();
+        assert!(
+            toks.len() == 3
+                && lp.is_some_and(|v| v.len() == 3)
+                && toks.iter().all(|t| map.contains(t))
+        );
+    }
+}

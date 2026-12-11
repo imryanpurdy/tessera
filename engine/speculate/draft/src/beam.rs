@@ -90,10 +90,11 @@ impl Drafter {
         let (Some(id_s), Some(val_s)) = (at(out.ids_out), at(out.vals_out)) else {
             return Ok(Vec::new());
         };
-        let (ids, vals) = (
+        let (mut ids, vals) = (
             self.core.runner.ids(id_s)?,
             floats(&mut *self.core.runner, val_s)?,
         );
+        self.d2t.remap(&mut ids);
         Ok(out.parse_top1(&ids, &vals))
     }
 
@@ -164,28 +165,35 @@ impl Drafter {
             self.draft_k,
         );
         let ple = self.ple.fill(self.comm.as_mut(), &inp.toks, total)?;
+        let anchors = self
+            .d2t
+            .anchors(inp.toks.chunks_exact(self.block).map(|c| c[0]))?;
         let t = |v| Some(Tensor::u32(vec![total], v));
         let (p, s) = (inp.pos, inp.slots);
-        let feeds = [
+        let mut feeds = Vec::with_capacity(8);
+        feeds.extend([
             t(inp.toks),
             t(p.clone()),
             t(s.clone()),
             t(p.clone()),
             t(p),
             t(s),
-            ple,
-        ];
+        ]);
+        if let Some(pl) = ple {
+            feeds.push(Some(pl));
+        }
+        if let Some(a) = anchors {
+            feeds.push(Some(a));
+        }
         let sizes = cached_sizes(dims.2, context_bucket(inp.max_end, dims.3), picks);
-        let nf = 6 + usize::from(feeds[6].is_some());
-        let out = self
-            .core
-            .exec_entry(1, &feeds[..nf], &[], &sizes, wants, true)?;
+        let out = self.core.exec_entry(1, &feeds, &[], &sizes, wants, true)?;
         self.beam.note_launch(picks);
         let role = |r| self.slot_in(1, wants, &out, |_, o| o == r);
-        let ids = self
+        let mut ids = self
             .core
             .runner
             .ids(role(Role::Tokens).ok_or(Error::Rows)?)?;
+        self.d2t.remap(&mut ids);
         let probs = role(Role::Taps)
             .map(|s| floats(&mut *self.core.runner, s))
             .transpose()?;

@@ -8,6 +8,7 @@ use tessera_trace::hf::*;
 use tessera_trace::{Dim, DimName};
 
 pub(super) const VALID_VOCAB: DimName = DimName::named("ValidVocab");
+pub(super) const DRAFT_VOCAB: DimName = DimName::named("DraftVocab");
 pub(super) const KFLY_TAP_FFN: DimName = DimName::named("KflyTapFfn");
 
 /// Dynamic grouped causal convolution dimensions for DFlash2 layers.
@@ -279,6 +280,8 @@ pub struct Config {
     pub logit_softcap: Option<f32>,
     pub softcap_after_correction: bool,
     pub valid_vocab: Option<u64>,
+    /// Optional focused output head vocabulary size (`< vocab`), remapped via `d2t`.
+    pub draft_vocab: Option<u64>,
     pub embed_norm: bool,
     /// On-load quantization mode for eligible BF16 linear weights.
     pub quant: DraftQuant,
@@ -342,14 +345,19 @@ impl Config {
                 ),
             );
         }
-        if let Some(dv) = k.or::<Option<u64>>(&["draft_vocab_size"], None)
-            && dv != vocab
-        {
-            k.misfit(
-                "draft_vocab_size",
-                format!("draft_vocab_size {dv} does not match vocab_size {vocab}"),
-            );
-        }
+        let draft_vocab = k
+            .or::<Option<u64>>(&["draft_vocab_size"], None)
+            .and_then(|dv| {
+                if dv == 0 || dv > vocab {
+                    k.misfit(
+                        "draft_vocab_size",
+                        format!("draft_vocab_size {dv} outside 1..={vocab}"),
+                    );
+                    None
+                } else {
+                    (dv < vocab).then_some(dv)
+                }
+            });
         let block_size = k.or(&["block_size", "dflash_config.block_size"], 16u64);
         let mask_token: u32 = k.need(&["dflash_config.mask_token_id", "mask_token_id"]);
         let total_target = k
@@ -526,6 +534,24 @@ impl Config {
                     (v < vocab).then_some(v)
                 }
             });
+        if draft_vocab.is_some() {
+            if tied {
+                k.misfit(
+                    "draft_vocab_size",
+                    "focused draft_vocab_size requires untied embeddings",
+                );
+            }
+            if valid_vocab.is_some()
+                || tiered_head.is_some()
+                || bridge.is_some()
+                || markov.is_some()
+            {
+                k.misfit(
+                    "draft_vocab_size",
+                    "focused draft_vocab_size cannot combine with valid_vocab, tiered_head, bridge, or markov",
+                );
+            }
+        }
         let embed_norm: bool = k.or(&["dflash_config.embed_norm"], false);
         let kfly_ad_norm_up: bool = k.or(&["dflash_config.kfly_adapter_norm_up"], false);
         let target_vocab = TargetVocab::read(k);
@@ -570,6 +596,7 @@ impl Config {
             logit_softcap,
             softcap_after_correction,
             valid_vocab,
+            draft_vocab,
             embed_norm,
             quant,
             kfly_tap_ffn: None,
@@ -675,6 +702,9 @@ impl Config {
         ]);
         if let Some(vv) = self.valid_vocab {
             dims.push(Dim::fixed(VALID_VOCAB, vv));
+        }
+        if let Some(dv) = self.draft_vocab {
+            dims.push(Dim::fixed(DRAFT_VOCAB, dv));
         }
         if let Some(kf) = self.kfly_tap_ffn {
             dims.push(Dim::fixed(KFLY_TAP_FFN, kf));

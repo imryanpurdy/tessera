@@ -1,10 +1,10 @@
 //! DFlash drafter: cached runner, plans and draft reads.
 
-use crate::launch::{ttt_note_launch, ttt_read_batch};
+use crate::launch::{D2tMap, ttt_note_launch, ttt_read_batch};
 use std::cell::RefCell;
 use std::rc::Rc;
 use tessera_engine_comm::Transport;
-use tessera_engine_hooks::gumbel::{GumbelKey, conf_lps, decode_lattice, decode_logits};
+use tessera_engine_hooks::gumbel::{GumbelKey, conf_lps, decode_lattice, decode_logits_mapped};
 use tessera_engine_hooks::{
     Error, Lanes, Place, PleStore, TapsIn, context_bucket, open_rank, resolve_engine, stored_device,
 };
@@ -334,6 +334,7 @@ pub struct Drafter {
     pub ttt: TttState,
     pub(crate) beam: BeamState,
     pub(crate) overlap: crate::overlap::OverlapState,
+    pub(crate) d2t: D2tMap,
 }
 
 draft_methods!(Drafter, full);
@@ -516,6 +517,7 @@ impl Drafter {
         let ple = PleState::new(&core.graph, &core.device)?;
         let ttt = TttState::new(ttt_cfg, ttt_out, has_markov, core.slots);
         let beam = BeamState::new(beam_cfg, beam_out, has_cached);
+        let d2t = D2tMap::new(&core.graph);
         Ok(Self {
             core,
             block,
@@ -540,12 +542,18 @@ impl Drafter {
             ttt,
             beam,
             overlap: crate::overlap::OverlapState::default(),
+            d2t,
         })
     }
 
     /// Sets whether draft block queries attend causally within the block.
     pub fn set_causal(&mut self, causal: bool) {
         self.causal = causal;
+    }
+
+    /// Attaches a draft-to-target vocabulary remap table (`[draft_vocab_size]`).
+    pub fn set_d2t(&mut self, d2t: Vec<u32>) -> Result<(), Error> {
+        self.d2t.set(d2t, &self.core.graph)
     }
 
     /// Validates and attaches a host PLE store for `Role::Ple` graphs.
@@ -760,8 +768,13 @@ impl Drafter {
     ) -> Result<Vec<DraftOut>, Error> {
         let (n, count) = (self.draft_k, keys.len());
         if !keys.iter().any(Option::is_some)
-            && let Some(res) =
-                ttt_read_batch(&mut self.ttt, &mut *self.core.runner, outputs, n, count)?
+            && let Some(res) = ttt_read_batch(
+                &mut self.ttt,
+                &mut *self.core.runner,
+                outputs,
+                (n, count),
+                self.d2t.table(),
+            )?
         {
             return Ok(res);
         }
@@ -770,7 +783,8 @@ impl Drafter {
                 .slot_by_role(outputs, Role::Candidates)
                 .ok_or(Error::Rows)?;
             let s_slot = self.slot_by_role(outputs, Role::Taps).ok_or(Error::Rows)?;
-            let cands = self.core.runner.ids(c_slot)?;
+            let mut cands = self.core.runner.ids(c_slot)?;
+            self.d2t.remap(&mut cands);
             let raw = self.core.runner.read(s_slot)?;
             let scores = raw.floats().map_err(tessera_run::Error::from)?;
             return Ok(decode_lattice(&cands, scores, n, k, keys));
@@ -792,28 +806,32 @@ impl Drafter {
             };
             let raw = self.core.runner.read(l_slot)?;
             let logits = raw.floats().map_err(tessera_run::Error::from)?;
-            let mut out = decode_logits(
+            let mut out = decode_logits_mapped(
                 logits,
                 toks.as_deref(),
                 probs.as_deref(),
                 (n, self.has_markov),
                 keys,
+                self.d2t.table(),
             )
             .ok_or(Error::Rows)?;
-            self.ttt.rerank_mixed(
-                &mut out,
-                logits,
-                toks.as_deref(),
-                probs.as_deref(),
-                n,
-                keys.iter().map(Option::is_some),
-            );
+            if self.d2t.table().is_none() {
+                self.ttt.rerank_mixed(
+                    &mut out,
+                    logits,
+                    toks.as_deref(),
+                    probs.as_deref(),
+                    n,
+                    keys.iter().map(Option::is_some),
+                );
+            }
             return Ok(out);
         }
         let t_slot = self
             .slot_by_role(outputs, Role::Tokens)
             .ok_or(Error::Rows)?;
-        let ids = self.core.runner.ids(t_slot)?;
+        let mut ids = self.core.runner.ids(t_slot)?;
+        self.d2t.remap(&mut ids);
         Ok((0..count)
             .map(|i| {
                 (
@@ -903,8 +921,9 @@ impl Drafter {
         let ple = self
             .ple
             .fill(self.comm.as_mut(), &block_tokens, total_blk)?;
-        let n_feeds = 7 + usize::from(ple.is_some());
-        let feeds = [
+        let anchors = self.d2t.anchors(jobs.iter().map(|j| j.anchor))?;
+        let mut feeds = Vec::with_capacity(9);
+        feeds.extend([
             Some(Tensor::u32(vec![total_blk], block_tokens)),
             Some(Tensor::u32(vec![total_blk], block_pos)),
             Some(Tensor::u32(vec![total_blk], block_slots)),
@@ -912,8 +931,13 @@ impl Drafter {
             tap_tensor,
             Some(Tensor::u32(vec![kv_len], kv_pos)),
             Some(Tensor::u32(vec![kv_len], kv_slots)),
-            ple,
-        ];
+        ]);
+        if let Some(p) = ple {
+            feeds.push(Some(p));
+        }
+        if let Some(a) = anchors {
+            feeds.push(Some(a));
+        }
         let sizes = [
             (Seqs, self.core.slots as u64),
             (Rows, filled as u64),
@@ -921,9 +945,7 @@ impl Drafter {
             (Segments, jobs.len() as u64),
             (Picks, jobs.len() as u64),
         ];
-        let slots = self
-            .core
-            .exec_tap(&feeds[..n_feeds], &d2d, &sizes, wants, true)?;
+        let slots = self.core.exec_tap(&feeds, &d2d, &sizes, wants, true)?;
         self.last_entry = 0;
         self.last_wants = wants;
         if self.ttt.active() {

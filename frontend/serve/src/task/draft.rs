@@ -358,6 +358,9 @@ pub(super) fn open_drafter(
             .map_err(|e| e.to_string())
         })?;
         drafter.set_causal(pair.causal);
+        if let Some(d2t) = &pair.d2t {
+            drafter.set_d2t(d2t.clone()).map_err(|e| e.to_string())?;
+        }
         if let Some(store) = open_ple(pair.ple.as_ref(), &drafter.device())? {
             drafter.set_ple(store).map_err(|e| e.to_string())?;
         }

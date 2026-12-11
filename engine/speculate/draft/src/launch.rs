@@ -1,11 +1,80 @@
 //! Tap packing and TTT helpers for drafter launches.
 
 use crate::speculate::D2dCopy;
+use std::collections::HashMap;
 use tessera_engine_hooks::Error;
-use tessera_graph::{Graph, Role};
+use tessera_graph::{DimName, Graph, Role};
 use tessera_interp::Tensor;
 use tessera_lower::Slot;
 use tessera_run::{Error as RunError, Run};
+
+/// Focused-vocab draft-to-target remap table and reverse anchor lookup.
+#[derive(Default)]
+pub(crate) struct D2tMap {
+    d2t: Option<Vec<u32>>,
+    t2d: Option<HashMap<u32, u32>>,
+    want_anchors: bool,
+}
+
+impl D2tMap {
+    pub(crate) fn new(graph: &Graph) -> Self {
+        let want_anchors = graph
+            .entries
+            .first()
+            .is_some_and(|e| e.inputs.iter().any(|p| p.role == Role::Picks));
+        Self {
+            d2t: None,
+            t2d: None,
+            want_anchors,
+        }
+    }
+
+    pub(crate) fn set(&mut self, d2t: Vec<u32>, graph: &Graph) -> Result<(), Error> {
+        let want = graph
+            .dims
+            .iter()
+            .find(|d| d.name == DimName::named("DraftVocab"))
+            .map(|d| d.size.max() as usize);
+        if want.is_some_and(|w| d2t.len() != w) || d2t.is_empty() {
+            return Err(Error::Rows);
+        }
+        self.t2d = self.want_anchors.then(|| {
+            d2t.iter()
+                .enumerate()
+                .map(|(d, &t)| (t, d as u32))
+                .collect()
+        });
+        self.d2t = Some(d2t);
+        Ok(())
+    }
+
+    pub(crate) fn table(&self) -> Option<&[u32]> {
+        self.d2t.as_deref()
+    }
+
+    pub(crate) fn remap(&self, ids: &mut [u32]) {
+        if let Some(map) = &self.d2t {
+            for id in ids {
+                *id = map[*id as usize];
+            }
+        }
+    }
+
+    pub(crate) fn anchors(
+        &self,
+        targets: impl Iterator<Item = u32>,
+    ) -> Result<Option<Tensor>, Error> {
+        if !self.want_anchors {
+            return Ok(None);
+        }
+        let oov = self.d2t.as_ref().ok_or(Error::Rows)?.len() as u32;
+        let t2d = self.t2d.as_ref().ok_or(Error::Rows)?;
+        let ids: Vec<u32> = targets
+            .map(|t| t2d.get(&t).copied().unwrap_or(oov))
+            .collect();
+        Ok(Some(Tensor::u32(vec![ids.len()], ids)))
+    }
+}
 
 pub(crate) fn pack_tap_jobs(
     jobs: &[crate::speculate::TapJob<'_>],
@@ -93,14 +162,24 @@ pub(crate) fn ttt_read_batch(
     ttt: &mut tessera_models::dflash_ttt::TttState,
     runner: &mut dyn Run,
     outputs: &[Slot],
-    n: usize,
-    count: usize,
+    (n, count): (usize, usize),
+    d2t: Option<&[u32]>,
 ) -> Result<Option<Vec<crate::speculate::DraftOut>>, Error> {
     let Some(o) = ttt.output_order() else {
         return Ok(None);
     };
-    let base = o.base.map(|b| runner.ids(outputs[b])).transpose()?;
-    let (ids, raw) = (runner.ids(outputs[o.ids])?, runner.read(outputs[o.vals])?);
+    let mut base = o.base.map(|b| runner.ids(outputs[b])).transpose()?;
+    let (mut ids, raw) = (runner.ids(outputs[o.ids])?, runner.read(outputs[o.vals])?);
+    if let Some(map) = d2t {
+        for id in &mut ids {
+            *id = map[*id as usize];
+        }
+        if let Some(ref mut b) = base {
+            for id in b {
+                *id = map[*id as usize];
+            }
+        }
+    }
     let vals = raw.floats().map_err(RunError::from)?;
     let conf = o
         .conf

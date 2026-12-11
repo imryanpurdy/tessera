@@ -233,4 +233,29 @@ fn kfly_reads_config() {
     ] {
         assert!(parse(&top.replace(a, b), &spec).is_err());
     }
+    let fspec = TargetSpec {
+        vocab: 128,
+        hidden: 16,
+        layers: 2,
+        tied: false,
+    };
+    let dv = r#"{"block_size":4,"hidden_size":16,"intermediate_size":32,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":8,"num_hidden_layers":2,"rms_norm_eps":1e-6,"rope_theta":1e6,"tie_word_embeddings":false,"draft_vocab_size":32,"dflash_config":{"mask_token_id":0,"target_layer_ids":[0,1]}}"#;
+    let dcfg = parse(dv, &fspec).unwrap();
+    assert_eq!(dcfg.draft_vocab, Some(32));
+    let dvs = dv.replace(
+        r#""target_layer_ids":[0,1]"#,
+        r#""selector_rank":8,"selector_top_k":4,"target_layer_ids":[0,1]"#,
+    );
+    let dscfg = parse(&dvs, &fspec).unwrap();
+    assert_eq!(dscfg.draft_vocab, Some(32));
+    assert_eq!(dscfg.selector.map(|s| (s.rank, s.top_k)), Some((8, 4)));
+    assert_eq!(
+        parse(&dv.replace("32,", "128,"), &fspec)
+            .unwrap()
+            .draft_vocab,
+        None
+    );
+    for (a, b) in [("32,", "0,"), ("32,", "129,"), ("false,", "true,")] {
+        assert!(parse(&dv.replace(a, b), &fspec).is_err());
+    }
 }

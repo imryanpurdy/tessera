@@ -351,7 +351,7 @@ impl File {
         self.entries.get(name).map(|e| e.shape.as_slice())
     }
 
-    pub(crate) fn dtype(&self, name: &str) -> Option<&str> {
+    pub fn dtype(&self, name: &str) -> Option<&str> {
         self.entries.get(name).map(|e| e.dtype.as_str())
     }
 

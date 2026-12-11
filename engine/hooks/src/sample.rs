@@ -542,6 +542,16 @@ impl Weights {
         self.target(unit) < on.map(|c| fixed(c.1, self.scale)).sum::<u64>()
     }
 
+    /// Remaps candidate ids through `map`.
+    pub fn remap(self, map: &[u32]) -> Self {
+        let cands = self
+            .cands
+            .into_iter()
+            .map(|(id, w)| (map[id as usize], w))
+            .collect();
+        Self::ordered(cands, self.scale)
+    }
+
     /// Permutation-invariant Gumbel-Max draw for `(seed, pos)`.
     pub fn draw_gumbel(&self, seed: u64, pos: u64) -> u32 {
         draw_cands(&self.cands, self.scale, seed, pos)

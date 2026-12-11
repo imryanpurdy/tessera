@@ -305,16 +305,22 @@ impl Drafter {
         let ple = self
             .ple
             .fill(self.comm.as_mut(), &block_tokens, self.block)?;
-        let n_feeds = 6 + usize::from(ple.is_some());
-        let feeds = [
+        let anchors = self.d2t.anchors(std::iter::once(anchor))?;
+        let mut feeds = Vec::with_capacity(8);
+        feeds.extend([
             Some(Tensor::u32(vec![self.block], block_tokens)),
             Some(Tensor::u32(vec![self.block], block_pos.clone())),
             Some(Tensor::u32(vec![self.block], block_slots.clone())),
             Some(Tensor::u32(vec![self.block], attend_pos)),
             Some(Tensor::u32(vec![self.block], block_pos)),
             Some(Tensor::u32(vec![self.block], block_slots)),
-            ple,
-        ];
+        ]);
+        if let Some(p) = ple {
+            feeds.push(Some(p));
+        }
+        if let Some(a) = anchors {
+            feeds.push(Some(a));
+        }
         let sizes = [
             (Seqs, self.core.slots as u64),
             (
@@ -324,9 +330,7 @@ impl Drafter {
             (Segments, 1),
             (Picks, 1),
         ];
-        let slots = self
-            .core
-            .exec_entry(1, &feeds[..n_feeds], &[], &sizes, wants, true)?;
+        let slots = self.core.exec_entry(1, &feeds, &[], &sizes, wants, true)?;
         self.last_entry = 1;
         self.last_wants = wants;
         Ok(slots)
