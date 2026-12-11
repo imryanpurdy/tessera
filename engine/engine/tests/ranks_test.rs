@@ -342,6 +342,8 @@ fn stage_owned_budget() {
     let g = mla::stepper::<mla::RotatedMoe>(&cfg);
     let mut r = Recipe::default();
     r.shape.set("ranks:own_rows", 4).unwrap();
+    // Staging probes lower each row bucket up to the batch.
+    r.shape.set("batch:rows", 4).unwrap();
     // Sequential single-thread open of two ranks must not block.
     let open = |context, memory| {
         let guard = sizer::sizing();
