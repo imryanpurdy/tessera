@@ -67,7 +67,7 @@ TESSERA_FN void prefill_epi_st4(
     prefill_st_cs4(out + off, make_float4(vals[0], vals[1], vals[2], vals[3]));
 }
 
-template <u32 NI, u32 MI, u32 STRIDE, u32 PASS_ROWS, u32 DR_STEP, u32 OUT_MODE, bool SPLIT>
+template <u32 NI, u32 MI, u32 STRIDE, u32 PASS_ROWS, u32 DR_STEP, u32 OUT_MODE, bool SPLIT, u32 PASSES = 2u>
 TESSERA_FN void prefill_store_2pass(
     float (*out_sm)[STRIDE],
     const float acc[NI][MI][4],
@@ -96,10 +96,11 @@ TESSERA_FN void prefill_store_2pass(
         }
     }
 #pragma unroll 1
-    for (u32 pass = 0u; pass < 2u; pass++) {
+    for (u32 pass = 0u; pass < PASSES; pass++) {
         prim::block_sync();
-        if ((wm >> 1u) == pass) {
-            u32 ro = (wm & 1u) * (MI << 3u);
+        bool mine = (PASSES == 2u) ? ((wm >> 1u) == pass) : (wm == pass);
+        if (mine) {
+            u32 ro = (PASSES == 2u) ? ((wm & 1u) * (MI << 3u)) : 0u;
 #pragma unroll
             for (u32 ni = 0u; ni < NI; ni++) {
                 u32 c0 = n_base + (ni << 4u) + g, c1 = c0 + 8u;

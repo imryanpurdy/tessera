@@ -110,7 +110,8 @@ fn check_guards() {
     );
     assert_eq!(names(&low_2048(Epi::Plain, DType::Bf16, &sm90)), SK);
 
-    let small_smem = cuda_plat("sm_121", "NVIDIA GB10", 48 * 1024);
+    let mut small_smem = cuda_plat("sm_121", "NVIDIA GB10", 32 * 1024);
+    small_smem.limits.group_bytes = 32 * 1024;
     let mut no_fp16 = cuda_plat("sm_61", "NVIDIA P40", 99 * 1024);
     if let Some(row) = no_fp16.row.as_mut() {
         row.fp16_tile = None;
@@ -212,11 +213,15 @@ fn bf16_knobs() {
     let l0 = |s: &tessera_lower::Step| step_text(s).lines().next().unwrap_or("");
     let p0 = run(260, 256, 512, &[]);
     let p1 = run(260, 256, 512, &["evict=0", "red_min_blocks=6"]);
-    assert!(p0.steps.len() == 2 && p0.steps.iter().all(|s| !l0(s).contains("CBF_")));
+    assert_eq!(p0.steps.len(), 2);
+    assert_eq!(l0(&p0.steps[0]), "#define CBF_STAGES 2");
+    assert!(!l0(&p0.steps[1]).contains("CBF_"));
     assert_eq!(
         (l0(&p1.steps[0]), l0(&p1.steps[1])),
         ("#define CBF_EVICT 0", "#define CBF_RED_MIN_BLK 6")
     );
+    let p3 = run(260, 256, 512, &["stages=3"]);
+    assert_eq!(p3.steps[0].kernel.needs().dynamic_shared, 73_728);
     assert!(
         p0.steps
             .iter()
