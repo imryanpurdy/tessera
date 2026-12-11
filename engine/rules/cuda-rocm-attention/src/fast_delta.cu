@@ -14,6 +14,10 @@ constexpr u32 FAST_DELTA_WY_THREADS = 128u;
 #if !defined(FAST_DELTA_REC_BLK)
 #define FAST_DELTA_REC_BLK FAST_DELTA_WY_BLK
 #endif
+#if !defined(FAST_DELTA_REC_V)
+#define FAST_DELTA_REC_V 32
+#endif
+constexpr u32 REC_V = u32(FAST_DELTA_REC_V), REC_NC = REC_V / 8u, REC_RED_ROWS = (REC_V == 32u) ? 16u : 32u;
 #if !defined(FAST_DELTA_DEC_WARPS)
 #define FAST_DELTA_DEC_WARPS 2
 #endif
@@ -74,12 +78,12 @@ TESSERA_FN void delta_load_buf(const float* src, u16 s_buf[32][128], u32 tid) {
     #pragma unroll
     for (u32 i = 0u; i < 4u; i++) out[tid + i * 128u] = __ldg(in + tid + i * 128u);
 }
-TESSERA_FN void delta_warp_red(float d0, float d1, float s_red[4][16][32], u32 warp, u32 rg, u32 vc) {
+TESSERA_FN void delta_warp_red(float d0, float d1, float s_red[4][REC_RED_ROWS][REC_V], u32 warp, u32 rg, u32 vc) {
     for (u32 off = 4u; off < 32u; off <<= 1u) { d0 += __shfl_xor_sync(0xFFFFFFFFu, d0, off); d1 += __shfl_xor_sync(0xFFFFFFFFu, d1, off); }
     if (rg == 0u) { s_red[warp][0][vc] += d0; s_red[warp][0][vc + 1u] += d1; }
 }
 TESSERA_FN void delta_emit_row(
-    void* out, float s_last_out[32], u32 r0, u32 t, u32 c_len, u32 heads, u32 h, u32 width,
+    void* out, float s_last_out[REC_V], u32 r0, u32 t, u32 c_len, u32 heads, u32 h, u32 width,
     u32 v_off, u32 lv, float a0, float a1, float scale, u32 o_bf16, bool o_f2) {
     if (t >= c_len) return;
     u64 ob = (u64(r0 + t) * u64(heads) + h) * u64(width);
@@ -89,14 +93,14 @@ TESSERA_FN void delta_emit_row(
     if (t + 1u == c_len) { s_last_out[lv] = y0; s_last_out[lv + 1u] = y1; }
 }
 TESSERA_FN void delta_init_sreg(
-    float s_reg[2][4][4], u32& loaded, u32 pos, u32 prev, const float* state,
+    float s_reg[2][REC_NC][4], u32& loaded, u32 pos, u32 prev, const float* state,
     u64 state_base, u32 k_base, u32 rg, u32 v_off, u32 col, u32 key_width, u32 width) {
     bool zero = (loaded == 0u) ? (pos == 0u) : (pos == 0u && prev != 0u);
     bool load = (loaded == 0u) && (pos != 0u);
     loaded = 1u;
     if (zero) {
         #pragma unroll
-        for (u32 mr = 0u; mr < 2u; mr++) for (u32 nc = 0u; nc < 4u; nc++) s_reg[mr][nc][0] = s_reg[mr][nc][1] = s_reg[mr][nc][2] = s_reg[mr][nc][3] = 0.0f;
+        for (u32 mr = 0u; mr < 2u; mr++) for (u32 nc = 0u; nc < REC_NC; nc++) s_reg[mr][nc][0] = s_reg[mr][nc][1] = s_reg[mr][nc][2] = s_reg[mr][nc][3] = 0.0f;
         return;
     }
     if (!load) return;
@@ -106,7 +110,7 @@ TESSERA_FN void delta_init_sreg(
         u32 kr0 = k_base + mr * 16u + rg, kr8 = kr0 + 8u;
         u64 r0 = state_base + u64(kr0) * u64(width), r8 = state_base + u64(kr8) * u64(width);
         #pragma unroll
-        for (u32 nc = 0u; nc < 4u; nc++) {
+        for (u32 nc = 0u; nc < REC_NC; nc++) {
             u32 vc0 = v_off + nc * 8u + col, vc1 = vc0 + 1u;
             if (st_f2 && vc1 < width) {
                 float2 f0 = (kr0 < key_width) ? __ldcs(reinterpret_cast<const float2*>(state + r0 + vc0)) : make_float2(0.0f, 0.0f);
@@ -325,36 +329,41 @@ TESSERA_FN void delta_inv_t(const float s_A[31][32], float s_T[32][32], u32 tid,
     s_T[24u + r16][c16] = (24u + r16 < c_len) ? y1 : 0.0f;
     prim::block_sync();
 }
-TESSERA_FN u32 delta_red_sw(u32 row, u32 col) { return col ^ ((row & 3u) << 3u) ^ ((row >> 2u) & 1u); }
-TESSERA_FN void delta_tile_32x32(
-    const u16 s_buf[32][128], const u16 s_sb[4][32][36], float s_red[4][16][32],
-    float s_qs[32][32], u16 s_ut_t[32][36], u32 tid, u32 warp, u32 rg, u32 col, u32 k_base, u32 c_len, bool is_ws) {
+TESSERA_FN u32 delta_red_sw(u32 row, u32 col) { return col ^ ((REC_V == 32u ? (row & 3u) : ((row >> 1u) & 1u)) << 3u) ^ ((row >> 2u) & 1u); }
+TESSERA_FN void delta_tile_half(
+    const u16 s_buf[32][128], const u16 s_sb[4][REC_V][36], float s_red[4][REC_RED_ROWS][REC_V],
+    u32 warp, u32 rg, u32 col, u32 k_base, u32 t_base, u32 red_base) {
+    float acc[REC_NC][4] = {};
     #pragma unroll
-    for (u32 half = 0u; half < 2u; half++) {
-        u32 t_base = half * 16u;
-        float acc[4][4];
+    for (u32 ks = 0u; ks < 2u; ks++) {
+        u32 dk = ks * 16u, k0 = k_base + dk + col, t0 = t_base + rg;
+        u32 a[4] = {delta_u32(&s_buf[t0][k0]), delta_u32(&s_buf[t0 + 8u][k0]), delta_u32(&s_buf[t0][k0 + 8u]), delta_u32(&s_buf[t0 + 8u][k0 + 8u])};
         #pragma unroll
-        for (u32 nc = 0u; nc < 4u; nc++) acc[nc][0] = acc[nc][1] = acc[nc][2] = acc[nc][3] = 0.0f;
-        #pragma unroll
-        for (u32 ks = 0u; ks < 2u; ks++) {
-            u32 dk = ks * 16u, k0 = k_base + dk + col, t0 = t_base + rg;
-            u32 a[4] = {delta_u32(&s_buf[t0][k0]), delta_u32(&s_buf[t0 + 8u][k0]), delta_u32(&s_buf[t0][k0 + 8u]), delta_u32(&s_buf[t0 + 8u][k0 + 8u])};
-            #pragma unroll
-            for (u32 nc = 0u; nc < 4u; nc++) {
-                const u16* bp = &s_sb[warp][nc * 8u + rg][dk + col];
-                u32 b[2] = {delta_u32(bp), delta_u32(bp + 8u)};
-                delta_mma_bf16(acc[nc], a, b);
-            }
+        for (u32 nc = 0u; nc < REC_NC; nc++) {
+            const u16* bp = &s_sb[warp][nc * 8u + rg][dk + col];
+            u32 b[2] = {delta_u32(bp), delta_u32(bp + 8u)};
+            delta_mma_bf16(acc[nc], a, b);
         }
-        #pragma unroll
-        for (u32 nc = 0u; nc < 4u; nc++) {
-            u32 sw0 = delta_red_sw(rg, nc * 8u + col), sw1 = sw0 ^ 1u;
-            s_red[warp][rg][sw0] = acc[nc][0]; s_red[warp][rg][sw1] = acc[nc][1];
-            s_red[warp][rg + 8u][sw0] = acc[nc][2]; s_red[warp][rg + 8u][sw1] = acc[nc][3];
-        }
+    }
+    #pragma unroll
+    for (u32 nc = 0u; nc < REC_NC; nc++) {
+        u32 r0 = red_base + rg, sw0 = delta_red_sw(r0, nc * 8u + col), sw1 = sw0 ^ 1u;
+        s_red[warp][r0][sw0] = acc[nc][0]; s_red[warp][r0][sw1] = acc[nc][1];
+        s_red[warp][r0 + 8u][sw0] = acc[nc][2]; s_red[warp][r0 + 8u][sw1] = acc[nc][3];
+    }
+}
+TESSERA_FN void delta_tile_32x32(
+    const u16 s_buf[32][128], const u16 s_sb[4][REC_V][36], float s_red[4][REC_RED_ROWS][REC_V],
+    float s_qs[32][REC_V], u16 s_ut_t[REC_V][36], u32 tid, u32 warp, u32 rg, u32 col, u32 k_base, u32 c_len, bool is_ws) {
+    constexpr u32 NPASS = (REC_V == 32u) ? 2u : 1u, VSH = (REC_V == 32u) ? 5u : 4u;
+    #pragma unroll
+    for (u32 pass = 0u; pass < NPASS; pass++) {
+        u32 t_base = pass * 16u;
+        delta_tile_half(s_buf, s_sb, s_red, warp, rg, col, k_base, t_base, 0u);
+        if constexpr (REC_V == 16u) delta_tile_half(s_buf, s_sb, s_red, warp, rg, col, k_base, 16u, 16u);
         prim::block_sync();
         for (u32 i = tid; i < 512u; i += 128u) {
-            u32 tr = i >> 5u, vc = i & 31u, t = t_base + tr, sw = delta_red_sw(tr, vc);
+            u32 tr = i >> VSH, vc = i & (REC_V - 1u), t = t_base + tr, sw = delta_red_sw(tr, vc);
             float val = s_red[0][tr][sw] + s_red[1][tr][sw] + s_red[2][tr][sw] + s_red[3][tr][sw];
             if (is_ws) s_ut_t[vc][t] = (t < c_len) ? delta_f2mma(s_qs[t][vc] - val) : u16(0u); else s_qs[t][vc] = val;
         }
@@ -787,7 +796,7 @@ extern "C" __global__ __launch_bounds__(FAST_DELTA_WY_THREADS, FAST_DELTA_REC_BL
     u32 seqs, u32 rows, u32 heads, u32 kv_heads, u32 key_width, u32 width,
     u32 decay_stride, u32 decay_step, u32 bf16_mask) {
     TESSERA_PDL();
-    u32 v_tile = blockIdx.x, sh = blockIdx.y, v_off = v_tile * 32u;
+    u32 v_tile = blockIdx.x, sh = blockIdx.y, v_off = v_tile * REC_V;
     if (sh >= seqs * heads || v_off >= width) return;
     u32 s = sh / heads, h = sh % heads, kh = h / (heads / kv_heads);
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, rg = lane >> 2u, col = (lane & 3u) << 1u, k_base = warp * 32u;
@@ -795,11 +804,11 @@ extern "C" __global__ __launch_bounds__(FAST_DELTA_WY_THREADS, FAST_DELTA_REC_BL
     u32 d_bf16 = (bf16_mask >> 3u) & 1u, r_bf16 = (bf16_mask >> 4u) & 1u, o_bf16 = (bf16_mask >> 5u) & 1u;
     bool o_f2 = ((width & 1u) == 0u) && delta_aligned(out, o_bf16 ? 3ull : 7ull);
     // 32,128 B static shared memory fits 3 CTAs/SM.
-    __shared__ alignas(16) union { u16 buf[32][128]; struct { float q[128], k[128], g[128], v[32]; } seq; } s_u;
-    __shared__ alignas(16) union { u16 sb[4][32][36]; struct { u16 p[32][32]; float g_last[128]; } post; } s_m;
-    __shared__ u16 s_ut_t[32][36];
-    __shared__ float s_red[4][16][32], s_qs[32][32], s_last_out[32];
-    float s_reg[2][4][4];
+    __shared__ alignas(16) union { u16 buf[32][128]; struct { float q[128], k[128], g[128], v[REC_V]; } seq; } s_u;
+    __shared__ alignas(16) union { u16 sb[4][REC_V][36]; struct { u16 p[32][32]; float g_last[128]; } post; } s_m;
+    __shared__ u16 s_ut_t[REC_V][36];
+    __shared__ float s_red[4][REC_RED_ROWS][REC_V], s_qs[32][REC_V], s_last_out[REC_V];
+    float s_reg[2][REC_NC][4];
     u64 state_base = u64(sh) * u64(key_width) * u64(width);
     u32 loaded = 0u, prev = 0u, n_chunks = (rows + 31u) >> 5u;
     for (u32 c = 0u; c < n_chunks; c++) {
@@ -824,10 +833,10 @@ extern "C" __global__ __launch_bounds__(FAST_DELTA_WY_THREADS, FAST_DELTA_REC_BL
                         s_u.seq.q[tid] = delta_load_f(q, qk_base + tid, q_bf16); s_u.seq.k[tid] = delta_load_f(k, qk_base + tid, k_bf16);
                         s_u.seq.g[tid] = __expf(delta_load_f(decay, d_base + u64(tid * decay_step), d_bf16));
                     }
-                    if (tid < 32u) s_u.seq.v[tid] = (v_off + tid < width) ? delta_load_f(v, o_base + v_off + tid, v_bf16) : 0.0f;
+                    if (tid < REC_V) s_u.seq.v[tid] = (v_off + tid < width) ? delta_load_f(v, o_base + v_off + tid, v_bf16) : 0.0f;
                     float r_val = delta_load_f(rate, row_h, r_bf16);
                     prim::block_sync();
-                    if (lane < 32u) s_red[warp][0][lane] = 0.0f;
+                    if (lane < REC_V) s_red[warp][0][lane] = 0.0f;
                     __syncwarp();
                     #pragma unroll
                     for (u32 mr = 0u; mr < 2u; mr++) {
@@ -835,15 +844,15 @@ extern "C" __global__ __launch_bounds__(FAST_DELTA_WY_THREADS, FAST_DELTA_REC_BL
                         float g0 = (kr0 < key_width) ? s_u.seq.g[kr0] : 0.0f, g8 = (kr8 < key_width) ? s_u.seq.g[kr8] : 0.0f;
                         float k0 = (kr0 < key_width) ? s_u.seq.k[kr0] : 0.0f, k8 = (kr8 < key_width) ? s_u.seq.k[kr8] : 0.0f;
                         #pragma unroll
-                        for (u32 nc = 0u; nc < 4u; nc++) {
+                        for (u32 nc = 0u; nc < REC_NC; nc++) {
                             s_reg[mr][nc][0] *= g0; s_reg[mr][nc][1] *= g0; s_reg[mr][nc][2] *= g8; s_reg[mr][nc][3] *= g8;
                             delta_warp_red(s_reg[mr][nc][0] * k0 + s_reg[mr][nc][2] * k8, s_reg[mr][nc][1] * k0 + s_reg[mr][nc][3] * k8, s_red, warp, rg, nc * 8u + col);
                         }
                     }
                     prim::block_sync();
-                    if (tid < 32u) s_u.seq.v[tid] = (s_u.seq.v[tid] - (s_red[0][0][tid] + s_red[1][0][tid] + s_red[2][0][tid] + s_red[3][0][tid])) * r_val;
+                    if (tid < REC_V) s_u.seq.v[tid] = (s_u.seq.v[tid] - (s_red[0][0][tid] + s_red[1][0][tid] + s_red[2][0][tid] + s_red[3][0][tid])) * r_val;
                     prim::block_sync();
-                    if (lane < 32u) s_red[warp][0][lane] = 0.0f;
+                    if (lane < REC_V) s_red[warp][0][lane] = 0.0f;
                     __syncwarp();
                     #pragma unroll
                     for (u32 mr = 0u; mr < 2u; mr++) {
@@ -851,7 +860,7 @@ extern "C" __global__ __launch_bounds__(FAST_DELTA_WY_THREADS, FAST_DELTA_REC_BL
                         float k0 = (kr0 < key_width) ? s_u.seq.k[kr0] : 0.0f, k8 = (kr8 < key_width) ? s_u.seq.k[kr8] : 0.0f;
                         float q0 = (kr0 < key_width) ? s_u.seq.q[kr0] : 0.0f, q8 = (kr8 < key_width) ? s_u.seq.q[kr8] : 0.0f;
                         #pragma unroll
-                        for (u32 nc = 0u; nc < 4u; nc++) {
+                        for (u32 nc = 0u; nc < REC_NC; nc++) {
                             float dv0 = s_u.seq.v[nc * 8u + col], dv1 = s_u.seq.v[nc * 8u + col + 1u];
                             s_reg[mr][nc][0] = fmaf(k0, dv0, s_reg[mr][nc][0]); s_reg[mr][nc][1] = fmaf(k0, dv1, s_reg[mr][nc][1]);
                             s_reg[mr][nc][2] = fmaf(k8, dv0, s_reg[mr][nc][2]); s_reg[mr][nc][3] = fmaf(k8, dv1, s_reg[mr][nc][3]);
@@ -859,20 +868,21 @@ extern "C" __global__ __launch_bounds__(FAST_DELTA_WY_THREADS, FAST_DELTA_REC_BL
                         }
                     }
                     prim::block_sync();
-                    if (tid < 32u) s_last_out[tid] = (s_red[0][0][tid] + s_red[1][0][tid] + s_red[2][0][tid] + s_red[3][0][tid]) * scale;
+                    if (tid < REC_V) s_last_out[tid] = (s_red[0][0][tid] + s_red[1][0][tid] + s_red[2][0][tid] + s_red[3][0][tid]) * scale;
                     prev = pos; prim::block_sync();
                 }
-                if (tid < 32u && (v_off + tid) < width) delta_store_f(out, o_base + v_off + tid, s_last_out[tid], o_bf16);
+                if (tid < REC_V && (v_off + tid) < width) delta_store_f(out, o_base + v_off + tid, s_last_out[tid], o_bf16);
             }
             continue;
         }
         delta_init_sreg(s_reg, loaded, c_pos0, prev, state, state_base, k_base, rg, v_off, col, key_width, width);
         delta_load_buf(src + OFF_W, s_u.buf, tid);
         const uint2* u_in = reinterpret_cast<const uint2*>(src + OFF_U);
+        constexpr u32 U_ITERS = (REC_V == 32u) ? 2u : 1u, U_SH = (REC_V == 32u) ? 3u : 2u, U_MK = (1u << U_SH) - 1u;
         #pragma unroll
-        for (u32 i = 0u; i < 2u; i++) {
-            u32 idx = tid + i * 128u, t = idx >> 3u, vp = (idx & 7u) << 2u;
-            uint2 pk = __ldg(u_in + t * 32u + (v_off >> 2u) + (idx & 7u));
+        for (u32 i = 0u; i < U_ITERS; i++) {
+            u32 idx = tid + i * 128u, t = idx >> U_SH, vp = (idx & U_MK) << 2u;
+            uint2 pk = __ldg(u_in + t * 32u + (v_off >> 2u) + (idx & U_MK));
             s_qs[t][vp] = delta_mma2f(u16(pk.x & 0xFFFFu)); s_qs[t][vp + 1u] = delta_mma2f(u16(pk.x >> 16u));
             s_qs[t][vp + 2u] = delta_mma2f(u16(pk.y & 0xFFFFu)); s_qs[t][vp + 3u] = delta_mma2f(u16(pk.y >> 16u));
         }
@@ -880,7 +890,7 @@ extern "C" __global__ __launch_bounds__(FAST_DELTA_WY_THREADS, FAST_DELTA_REC_BL
         for (u32 mr = 0u; mr < 2u; mr++) {
             u32 kr0 = mr * 16u + rg, kr8 = kr0 + 8u;
             #pragma unroll
-            for (u32 nc = 0u; nc < 4u; nc++) {
+            for (u32 nc = 0u; nc < REC_NC; nc++) {
                 u32 vc0 = nc * 8u + col, vc1 = vc0 + 1u;
                 s_m.sb[warp][vc0][kr0] = delta_f2mma(s_reg[mr][nc][0]); s_m.sb[warp][vc1][kr0] = delta_f2mma(s_reg[mr][nc][1]);
                 s_m.sb[warp][vc0][kr8] = delta_f2mma(s_reg[mr][nc][2]); s_m.sb[warp][vc1][kr8] = delta_f2mma(s_reg[mr][nc][3]);
@@ -896,10 +906,11 @@ extern "C" __global__ __launch_bounds__(FAST_DELTA_WY_THREADS, FAST_DELTA_REC_BL
         s_m.post.g_last[tid] = __ldg(src + OFF_GLAST + tid);
         delta_load_buf(src + OFF_KUPD, s_u.buf, tid);
         prim::block_sync();
-        u32 t_off = (warp >> 1u) * 16u, v_half = (warp & 1u) * 16u;
-        float oa[2][4];
+        constexpr u32 C2_NC = REC_NC / 2u;
+        u32 t_off = (warp >> 1u) * 16u, v_half = (warp & 1u) * (REC_V / 2u);
+        float oa[C2_NC][4];
         #pragma unroll
-        for (u32 nc = 0u; nc < 2u; nc++) {
+        for (u32 nc = 0u; nc < C2_NC; nc++) {
             u32 vc0 = v_half + nc * 8u + col;
             oa[nc][0] = s_qs[t_off + rg][vc0]; oa[nc][1] = s_qs[t_off + rg][vc0 + 1u];
             oa[nc][2] = s_qs[t_off + rg + 8u][vc0]; oa[nc][3] = s_qs[t_off + rg + 8u][vc0 + 1u];
@@ -909,14 +920,14 @@ extern "C" __global__ __launch_bounds__(FAST_DELTA_WY_THREADS, FAST_DELTA_REC_BL
             u32 m0 = ks * 16u + col, t0 = t_off + rg;
             u32 a[4] = {delta_u32(&s_m.post.p[t0][m0]), delta_u32(&s_m.post.p[t0 + 8u][m0]), delta_u32(&s_m.post.p[t0][m0 + 8u]), delta_u32(&s_m.post.p[t0 + 8u][m0 + 8u])};
             #pragma unroll
-            for (u32 nc = 0u; nc < 2u; nc++) {
+            for (u32 nc = 0u; nc < C2_NC; nc++) {
                 const u16* bp = &s_ut_t[v_half + nc * 8u + rg][m0];
                 u32 b[2] = {delta_u32(bp), delta_u32(bp + 8u)};
                 delta_mma_bf16(oa[nc], a, b);
             }
         }
         #pragma unroll
-        for (u32 nc = 0u; nc < 2u; nc++) {
+        for (u32 nc = 0u; nc < C2_NC; nc++) {
             u32 lv = v_half + nc * 8u + col, t0 = t_off + rg;
             delta_emit_row(out, s_last_out, r0, t0, c_len, heads, h, width, v_off, lv, oa[nc][0], oa[nc][1], scale, o_bf16, o_f2);
             delta_emit_row(out, s_last_out, r0, t0 + 8u, c_len, heads, h, width, v_off, lv, oa[nc][2], oa[nc][3], scale, o_bf16, o_f2);
@@ -927,7 +938,7 @@ extern "C" __global__ __launch_bounds__(FAST_DELTA_WY_THREADS, FAST_DELTA_REC_BL
             u32 km = k_base + mr * 16u;
             float g0 = s_m.post.g_last[km + rg], g8 = s_m.post.g_last[km + rg + 8u];
             #pragma unroll
-            for (u32 nc = 0u; nc < 4u; nc++) {
+            for (u32 nc = 0u; nc < REC_NC; nc++) {
                 s_reg[mr][nc][0] *= g0; s_reg[mr][nc][1] *= g0; s_reg[mr][nc][2] *= g8; s_reg[mr][nc][3] *= g8;
             }
             #pragma unroll
@@ -935,7 +946,7 @@ extern "C" __global__ __launch_bounds__(FAST_DELTA_WY_THREADS, FAST_DELTA_REC_BL
                 u32 t0 = ks * 16u + col, k0 = km + rg;
                 u32 a[4] = {delta_u32(&s_kt[k0][t0]), delta_u32(&s_kt[k0 + 8u][t0]), delta_u32(&s_kt[k0][t0 + 8u]), delta_u32(&s_kt[k0 + 8u][t0 + 8u])};
                 #pragma unroll
-                for (u32 nc = 0u; nc < 4u; nc++) {
+                for (u32 nc = 0u; nc < REC_NC; nc++) {
                     const u16* bp = &s_ut_t[nc * 8u + rg][t0];
                     u32 b[2] = {delta_u32(bp), delta_u32(bp + 8u)};
                     delta_mma_bf16(s_reg[mr][nc], a, b);
@@ -951,7 +962,7 @@ extern "C" __global__ __launch_bounds__(FAST_DELTA_WY_THREADS, FAST_DELTA_REC_BL
         u32 kr0 = k_base + mr * 16u + rg, kr8 = kr0 + 8u;
         u64 r0 = state_base + u64(kr0) * u64(width), r8 = state_base + u64(kr8) * u64(width);
         #pragma unroll
-        for (u32 nc = 0u; nc < 4u; nc++) {
+        for (u32 nc = 0u; nc < REC_NC; nc++) {
             u32 vc0 = v_off + nc * 8u + col, vc1 = vc0 + 1u;
             if (kp_f2 && vc1 < width) {
                 if (kr0 < key_width) __stcs(reinterpret_cast<float2*>(keep + r0 + vc0), make_float2(s_reg[mr][nc][0], s_reg[mr][nc][1]));
