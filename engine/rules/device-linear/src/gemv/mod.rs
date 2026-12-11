@@ -26,6 +26,7 @@ tessera_registry::knob_table! {
     narrow_warps = 4, knob 1..=16;
     prefetch, knob 0..=1, unset;
     load_hint, knob 0..=2, unset;
+    load_hint = 1, chip "sm_121";
     unroll, knob 1..=8, unset;
 }
 

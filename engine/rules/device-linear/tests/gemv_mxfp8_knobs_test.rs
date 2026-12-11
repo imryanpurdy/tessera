@@ -22,7 +22,7 @@ fn mxfp8_dev(platform: Platform) -> Device {
         .pinned(Pins::default().pin("w", named("mxfp8").unwrap()))
 }
 fn cuda_platform() -> Platform {
-    let mut p = cuda_plat("sm_121a", 48, 273e9, 99 * 1024);
+    let mut p = cuda_plat("sm_121", 48, 273e9, 99 * 1024);
     p.row.as_mut().unwrap().mxfp8_tile = None;
     p.name = "NVIDIA GB10".into();
     p
@@ -41,9 +41,10 @@ fn mxfp8_knobs_lower() {
         pre.to_owned()
     };
     let p_def = gemv(&g_wide, &dev, "tessera_gemv_mxfp8", grid(3072 / 8, 256));
-    for name in ["WARPS", "PREFETCH", "LOAD", "UNROLL"] {
+    for name in ["WARPS", "PREFETCH", "UNROLL"] {
         assert!(!p_def.contains(&format!("GEMV_MXFP8_{name}")), "{p_def}");
     }
+    assert!(p_def.contains("#define GEMV_MXFP8_LOAD 1"), "{p_def}");
     let specs = "warps=4 narrow_max_n=1024 narrow_warps=2 prefetch=0 load_hint=1 unroll=4";
     for spec in specs.split(' ').chain(["min_blocks=4"]) {
         dev.knobs.parse(&format!("fast_gemv_mxfp8:{spec}")).unwrap();
