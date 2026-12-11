@@ -70,14 +70,21 @@ TESSERA_FN float pbf16_e8m0(u32 eb) {
 
 TESSERA_FN u64 pbf16_evict_pol() {
     u64 pol = 0ull;
-#if PBF16_DEC_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if PBF16_DEC_EVICT == 1 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
 #endif
     return pol;
 }
 
 TESSERA_FN uint4 pbf16_ld4(const u8* ptr, u64 pol) {
-#if PBF16_DEC_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if PBF16_DEC_EVICT == 2
+    (void)pol;
+    uint4 out;
+    asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+        : "l"(ptr));
+    return out;
+#elif PBF16_DEC_EVICT == 1 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint4 out;
     asm("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
         : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)

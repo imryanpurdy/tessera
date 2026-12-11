@@ -23,9 +23,9 @@ tessera_registry::knob_table! {
     min_blocks = 4, knob 1..=8;
     mix_min_blocks, knob 1..=8, unset;
     mix_min_blocks = 2, chip "sm_121";
-    evict, knob 0..=1, unset;
+    evict, knob 0..=2, unset;
     rn = 1, chip "sm_121";
-    evict = 1, chip "sm_121";
+    evict = 2, chip "sm_121";
 }
 
 fn plain_bf16(form: &dyn Stored) -> Option<bool> {
