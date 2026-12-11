@@ -699,6 +699,256 @@ fn tree_indexer_tc_parity() {
     }
 }
 
+fn build_gqa_tc_graph(
+    seqs: u64,
+    ctx: u64,
+    [h, kvh, d]: [u64; 3],
+    picks: Option<u64>,
+    smode: usize,
+) -> Graph {
+    let m = Model::new(vec![
+        Dim::fixed(Seqs, seqs),
+        Dim::bounded(Context, ctx),
+        Dim::bounded(Rows, ctx),
+    ]);
+    let (kk, vk) = (m.kept(ty(kv4(kvh, d), F32)), m.kept(ty(kv4(kvh, d), F32)));
+    let mut ports = vec![
+        pt(Role::Tokens, r3(h, d), F32),
+        pt(Role::Tokens, r3(kvh, d), F32),
+        pt(Role::Tokens, r3(kvh, d), F32),
+        pt(Role::Slots, r1(), U32),
+        pt(Role::Positions, r1(), U32),
+        pt(Role::Allowed, r2(3), U32),
+    ];
+    let sk = (smode > 0).then(|| {
+        let dims = if smode == 2 { r2(h) } else { vec![h.into()] };
+        ports.push(pt(Role::Tokens, dims, F32));
+        ports.len() - 1
+    });
+    let pk_i = picks.map(|pk| {
+        ports.push(pt(Role::Keys, r2(pk), U32));
+        ports.len() - 1
+    });
+    let ins = m.entry_many(Step, &ports);
+    let (ka, va) = (
+        ins[1].append(&kk, [&ins[3], &ins[4]]),
+        ins[2].append(&vk, [&ins[3], &ins[4]]),
+    );
+    let att = m.attend_tree_rows(
+        Mask::Causal,
+        1.0 / (d as f32).sqrt(),
+        [&ins[0], &ka, &va],
+        [&ins[3], &ins[4]],
+        [pk_i.map(|i| &ins[i]), sk.map(|i| &ins[i])],
+        &ins[5],
+    );
+    m.finish([(Role::Logits, &att)])
+}
+
+#[test]
+fn tree_gqa_tc_parity() {
+    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+        return;
+    };
+    let gp = build_gqa_tc_graph(1, 32, [8, 2, 64], None, 0);
+    let p0 = lower(
+        &gp,
+        0,
+        &[(Rows, 1), (Context, 1)],
+        &Device::guess(&settings),
+    )
+    .unwrap();
+    let plat = open(p0, &settings).unwrap().platform();
+    if plat.bf16_tile().is_none() {
+        return;
+    }
+    let parents: &[i32] = &[-1, 0, 0, 1, 1, 2, 2, 3, 4, 5, 6, 7];
+    let mut cases: Vec<([usize; 7], &'static dyn Stored, &str, &str)> = vec![
+        (
+            [16, 2, 64, 64, 11, 1, 0],
+            BF16_FORM,
+            "",
+            "tree_gqa_tc_bf16_d64",
+        ),
+        (
+            [32, 4, 128, 288, 10, 2, 1],
+            BF16_FORM,
+            "",
+            "tree_gqa_tc_bf16_d128",
+        ),
+        (
+            [32, 4, 128, 288, 8, 1, 1],
+            FP8_FORM,
+            "cuda_tree_attn:gqa_mx8=0",
+            "tree_gqa_tc_fp8_d128",
+        ),
+        (
+            [16, 2, 256, 288, 8, 1, 1],
+            BF16_FORM,
+            "",
+            "tree_gqa_tc_bf16_d256",
+        ),
+        (
+            [16, 2, 256, 288, 8, 0, 0],
+            FP8_FORM,
+            "cuda_tree_attn:gqa_mx8=0",
+            "tree_gqa_tc_fp8_d256",
+        ),
+    ];
+    if plat.mxfp8_tile().is_some() {
+        cases.extend([
+            (
+                [8, 8, 64, 288, 12, 0, 1],
+                FP8_FORM,
+                "",
+                "tree_gqa_tc_fp8_d64",
+            ),
+            (
+                [32, 4, 128, 288, 8, 1, 1],
+                FP8_FORM,
+                "",
+                "tree_gqa_tc_fp8_d128",
+            ),
+            (
+                [16, 2, 128, 96, 8, 0, 65],
+                FP8_FORM,
+                "",
+                "tree_gqa_tc_fp8_d128",
+            ),
+            (
+                [16, 2, 256, 288, 8, 0, 0],
+                FP8_FORM,
+                "",
+                "tree_gqa_tc_fp8_d256",
+            ),
+        ]);
+    }
+    for ([h, kvh, d, pre_n, m, sm, fl], kv_f, knob, want) in cases {
+        let (paged, picks) = (fl & 1 != 0, (fl > 1).then_some(fl & !1));
+        let g = build_gqa_tc_graph(
+            1,
+            (pre_n + m + 16) as u64,
+            [h as u64, kvh as u64, d as u64],
+            picks.map(|p| p as u64),
+            sm,
+        );
+        let mut pins = Pins::all(if sm == 0 { F32_FORM } else { BF16_FORM });
+        pins.kept = kv_f;
+        let mut dtc = Device::default().on(plat.clone()).pinned(pins);
+        if paged {
+            dtc.kept = &kept::PAGED16;
+        }
+        let mut dsc = dtc.clone();
+        if !knob.is_empty() {
+            dtc.knobs.parse(knob).unwrap();
+        }
+        dsc.knobs.parse("cuda_tree_attn:gqa_tc=0").unwrap();
+        let (rn, cn) = (pre_n as u64, (pre_n + m) as u64);
+        let p0 = lower(&g, 0, &[(Rows, rn), (Context, rn)], &dtc).unwrap();
+        let p1 = lower(&g, 0, &[(Rows, m as u64), (Context, cn)], &dtc).unwrap();
+        let ps = lower(&g, 0, &[(Rows, m as u64), (Context, cn)], &dsc).unwrap();
+        let st = p1
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == "cuda_tree_gqa_attend")
+            .unwrap();
+        let tessera_lower::Source::Fixed { entry, .. } = st.kernel.source() else {
+            panic!()
+        };
+        assert_eq!(entry, want);
+        let mk = |r: usize, pos: Vec<u32>, meta: Vec<u32>, hi: usize, sd: u64| {
+            let mut xs = vec![
+                Tensor::f32(vec![r, h, d], det(r * h * d, sd)),
+                Tensor::f32(vec![r, kvh, d], det(r * kvh * d, sd + 1)),
+                Tensor::f32(vec![r, kvh, d], det(r * kvh * d, sd + 2)),
+                Tensor::u32(vec![r], vec![0; r]),
+                Tensor::u32(vec![r], pos),
+                Tensor::u32(vec![r, 3], meta),
+            ];
+            if sm > 0 {
+                let sdim = if sm == 2 { vec![r, h] } else { vec![h] };
+                xs.push(Tensor::f32(
+                    sdim,
+                    det(if sm == 2 { r * h } else { h }, sd + 3),
+                ));
+            }
+            if let Some(pk) = picks {
+                let ids = (0..r).flat_map(|_| (0..pk).map(move |j| ((j * 3) % hi) as u32));
+                xs.push(Tensor::u32(vec![r, pk], ids.collect()));
+            }
+            xs
+        };
+        let pm = (0..pre_n as u32).flat_map(|i| [i + 1, 0, 0]).collect();
+        let x0 = mk(pre_n, (0..pre_n as u32).collect(), pm, pre_n, 41);
+        let x1 = mk(
+            m,
+            (0..m as u32).map(|i| pre_n as u32 + i).collect(),
+            tree_meta(pre_n as u32, &parents[..m]),
+            pre_n + m,
+            47,
+        );
+        let got = run_seq(&settings, &[&p0, &p1], &[&x0, &x1], paged);
+        let exp = run_seq(&settings, &[&p0, &ps], &[&x0, &x1], paged);
+        assert!(
+            max_diff(got[1][0].floats().unwrap(), exp[1][0].floats().unwrap())
+                <= if kv_f.name() == "bf16" { 1e-2 } else { 5e-2 }
+        );
+    }
+    let gms = build_gqa_tc_graph(2, 64, [16, 4, 128], None, 1);
+    let pos0: Vec<u32> = (0..8).chain(0..8).collect();
+    let mk_ms = |r: usize, sl: Vec<u32>, pos: Vec<u32>, mt: Vec<u32>, sd: u64| {
+        [
+            Tensor::f32(vec![r, 16, 128], det(r * 2048, sd)),
+            Tensor::f32(vec![r, 4, 128], det(r * 512, sd + 1)),
+            Tensor::f32(vec![r, 4, 128], det(r * 512, sd + 2)),
+            Tensor::u32(vec![r], sl),
+            Tensor::u32(vec![r], pos),
+            Tensor::u32(vec![r, 3], mt),
+            Tensor::f32(vec![16], det(16, sd + 3)),
+        ]
+    };
+    let s0 = [0; 8].into_iter().chain([1; 8]).collect();
+    let m0 = pos0.iter().flat_map(|&p| [p + 1, 0, 0]).collect();
+    let pre = mk_ms(16, s0, pos0, m0, 71);
+    let m1 = vec![8, 1, 0, 8, 1, 0, 8, 3, 0, 8, 3, 0, 8, 7, 0, 8, 5, 0];
+    let dec = mk_ms(6, vec![0, 1, 0, 1, 1, 0], vec![8, 8, 9, 9, 10, 10], m1, 75);
+    for kv_f in [BF16_FORM, FP8_FORM] {
+        let mut pins = Pins::all(BF16_FORM);
+        pins.kept = kv_f;
+        let dtc = Device::default().on(plat.clone()).pinned(pins);
+        let mut dsc = dtc.clone();
+        dsc.knobs.parse("cuda_tree_attn:gqa_tc=0").unwrap();
+        let p0 = lower(&gms, 0, &[(Rows, 16), (Context, 8)], &dtc).unwrap();
+        let p1 = lower(&gms, 0, &[(Rows, 6), (Context, 12)], &dtc).unwrap();
+        let ps = lower(&gms, 0, &[(Rows, 6), (Context, 12)], &dsc).unwrap();
+        let got = run_seq(&settings, &[&p0, &p1], &[&pre, &dec], false);
+        let exp = run_seq(&settings, &[&p0, &ps], &[&pre, &dec], false);
+        let tol = if kv_f.name() == "bf16" { 1e-2 } else { 5e-2 };
+        assert!(max_diff(got[1][0].floats().unwrap(), exp[1][0].floats().unwrap()) <= tol);
+    }
+    let mut pins = Pins::all(BF16_FORM);
+    pins.kept = BF16_FORM;
+    let mut dmb = Device::default().on(plat).pinned(pins);
+    dmb.knobs
+        .parse("cuda_tree_attn:gqa_tc_min_blocks=3")
+        .unwrap();
+    let pmb = lower(&gp, 0, &[(Rows, 8), (Context, 32)], &dmb).unwrap();
+    let st = pmb
+        .steps
+        .iter()
+        .find(|s| s.kernel.name() == "cuda_tree_gqa_attend")
+        .unwrap();
+    let tessera_lower::Source::Fixed { text, entry } = st.kernel.source() else {
+        panic!()
+    };
+    assert_eq!(entry, "tree_gqa_tc_bf16_d64");
+    assert!(
+        text.0
+            .iter()
+            .any(|s| s.contains("#define TREE_GQA_TC_MIN_BLOCKS 3"))
+    );
+}
+
 #[test]
 fn tree_attn_parity() {
     for settings in runs() {

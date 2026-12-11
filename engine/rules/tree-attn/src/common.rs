@@ -30,6 +30,14 @@ tessera_lower::knob_table! {
     mla_mx8 = 1, knob 0..=1;
     gqa_min_blocks, knob 1..=12, unset;
     gqa_min_blocks = 12, chip "sm_121";
+    gqa_tc = 1, knob 0..=1;
+    gqa_mx8 = 1, knob 0..=1;
+    gqa_tc_split_wave = 0, knob 0..=512;
+    gqa_tc_split_wave = 96, chip "sm_121";
+    gqa_tc_min_keys = 128, knob 16..=512;
+    gqa_tc_min_keys = 256, chip "sm_121";
+    gqa_tc_min_blocks, knob 1..=6, unset;
+    gqa_tc_min_blocks = 2, chip "sm_121";
 }
 
 pub(crate) fn tree_tune<'a>(tree: &'a Tree<'_>, rows: usize) -> TreeAttnTune<'a> {
