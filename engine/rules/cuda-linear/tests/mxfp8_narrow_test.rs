@@ -240,7 +240,7 @@ fn narrow_knobs() {
     let gb10 = dev.clone().on(narrow_plat("sm_121", None, 48, 273e9));
     let p121 = lower(&proj_graph(&[256], 2048, 0), 0, &[(Rows, 1)], &gb10).unwrap();
     let p120 = lower(&proj_graph(&[256], 2048, 0), 0, &[(Rows, 1)], &dev).unwrap();
-    assert!(step_text(&p121.steps[0]).contains("#define MN_LOAD 2\n"));
+    assert!(step_text(&p121.steps[0]).contains("#define MN_LOAD 1\n"));
     assert!(step_text(&p120.steps[0]).contains("#define MN_LOAD 0\n"));
 }
 

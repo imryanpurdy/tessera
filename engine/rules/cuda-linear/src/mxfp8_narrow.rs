@@ -44,7 +44,7 @@ tessera_registry::knob_table! {
 }
 
 fn load_hint_for(hint: Option<usize>, chip: &str) -> usize {
-    hint.unwrap_or(if chip.starts_with("sm_121") { 2 } else { 0 })
+    hint.unwrap_or(if chip.starts_with("sm_121") { 1 } else { 0 })
 }
 
 /// Narrow (`count == 1`) or multi-output (`count == 2..=3`) MXFP8 GEMV.
