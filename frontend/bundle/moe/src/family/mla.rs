@@ -341,6 +341,10 @@ impl Stream for Release {
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         numbered(&self.graph, &*self.offer, &[&self.rules], shares, take)
     }
+
+    fn decoded_float(&self) -> Vec<bool> {
+        tessera_bundle_core::names::decoded_float(&self.graph, &*self.offer, &[&self.rules])
+    }
 }
 
 /// `dir` as safetensors, or exlr8 with experts at `width`.

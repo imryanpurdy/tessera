@@ -5,6 +5,7 @@ pub mod family;
 pub mod names;
 #[cfg(test)]
 mod names_test;
+mod overlay;
 #[cfg(test)]
 mod overrides_test;
 pub mod parts;
@@ -18,9 +19,10 @@ mod stream_test;
 pub mod testing;
 
 pub use arch::architectures;
-pub use repack::{apply_overlays, overlays_touch_embed, prepare_bundle, repack_head};
+pub use overlay::{apply_overlays, overlays_touch_embed};
+pub use repack::{prepare_bundle, repack_head};
 use stream::RawData;
-pub use stream::{Loaded, Pager};
+pub use stream::{Loaded, Pager, streamed};
 pub use tessera_overlay::{LoraSpec, OverlayConfig};
 
 use names::Rule;
@@ -69,6 +71,10 @@ pub trait Stream: Send + Sync {
     /// Underlying checkpoint offer, when streamed from one.
     fn offer(&self) -> Option<&dyn Offer> {
         None
+    }
+    /// Graph weights decoded from quantized slices.
+    fn decoded_float(&self) -> Vec<bool> {
+        Vec::new()
     }
 }
 
@@ -828,49 +834,6 @@ pub fn load_tapped(
     let vision = arch.vision.map(|v| v(&ask)).transpose()?.flatten();
     let audio = arch.audio.map(|a| a(&ask)).transpose()?.flatten();
     dressed(dir, built, Some(json), ple, vision, audio, overrides)
-}
-
-/// Weights streamed one tensor at a time from an `Offer`.
-struct Staged {
-    graph: Graph,
-    offer: Box<dyn Offer>,
-    rules: Vec<Rule>,
-}
-
-impl Stream for Staged {
-    fn stream(
-        &self,
-        shares: &dyn Fn(u32) -> Option<WeightShare>,
-        take: &mut dyn FnMut(u32, Weight) -> Result<(), Failure>,
-    ) -> Result<(), Failure> {
-        numbered(
-            &self.graph,
-            self.offer.as_ref(),
-            &[&self.rules],
-            shares,
-            take,
-        )
-    }
-
-    fn offer(&self) -> Option<&dyn Offer> {
-        Some(self.offer.as_ref())
-    }
-}
-
-/// Streams `graph`'s weights from `offer` with `rules`.
-pub fn streamed(
-    graph: Graph,
-    offer: Box<dyn Offer>,
-    layers: u64,
-    rules: Vec<Rule>,
-) -> Result<arch::Built, Box<dyn Error + Send + Sync>> {
-    let pins = pins(&graph, offer.as_ref(), layers, &[&rules])?;
-    let stream = Staged {
-        graph: graph.clone(),
-        offer,
-        rules,
-    };
-    Ok((graph, Weights::Streamed(Box::new(stream)), pins))
 }
 
 /// `graph`'s weights streamed from `ask`'s folder, `rules` first.

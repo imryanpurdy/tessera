@@ -283,6 +283,10 @@ impl Stream for Streamed {
     fn offer(&self) -> Option<&dyn Offer> {
         Some(self.offer.as_ref())
     }
+
+    fn decoded_float(&self) -> Vec<bool> {
+        crate::names::decoded_float(&self.graph, &*self.offer, &[&self.rules])
+    }
 }
 
 /// Parses `config.json` through `Keys` and checks reads.

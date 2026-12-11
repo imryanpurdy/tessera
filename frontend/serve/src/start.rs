@@ -257,11 +257,15 @@ impl Options {
                 }
             }
             "--head-dtype" => {
-                let form = tessera_engine::form::named(&value)?;
-                if (!form.packs() && form.name() != "ec_mxfp8") || form.name() == "int4" {
-                    return None;
+                if value == "native" {
+                    self.head_dtype = Some("native".into());
+                } else {
+                    let form = tessera_engine::form::named(&value)?;
+                    if (!form.packs() && form.name() != "ec_mxfp8") || form.name() == "int4" {
+                        return None;
+                    }
+                    self.head_dtype = Some(form.name().into());
                 }
-                self.head_dtype = Some(form.name().into());
             }
             "--shape" => self.shapes.parse(&value).ok()?,
             "--dtype" => self.dtypes.push(tessera_engine::Dtype::parse(&value).ok()?),

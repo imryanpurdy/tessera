@@ -461,6 +461,12 @@ impl Offer for SplitQkvOffer {
     fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
         self.inner.mixed_widths(name)
     }
+    fn is_decoded_float(&self, name: &str) -> bool {
+        match self.parts.get(name) {
+            Some(p) => self.inner.is_decoded_float(&p.src),
+            None => self.inner.is_decoded_float(name),
+        }
+    }
     fn floats(&self, name: &str) -> Read<Vec<f32>> {
         let Some(p) = self.parts.get(name) else {
             return self.inner.floats(name);

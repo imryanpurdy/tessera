@@ -1,13 +1,13 @@
 //! Generic Pins-driven load-time weight repacking for streamed bundles.
 
 use crate::names::Rule;
-use crate::{Bundle, Failure, Stream, Weights, numbered};
+use crate::{Bundle, Failure, Stream, apply_overlays, numbered};
 use tessera_checkpoint::Offer;
-use tessera_engine::form::{BF16_FORM, Load, named};
+use tessera_engine::form::{Load, named};
 use tessera_engine::mxfp8::{pack_f32_row, pack_mxfp8_scalar, pack_u16_row, widen_f16};
 use tessera_engine::{
     DimExpr, E4M3, EpPart, Graph, MoeShard, Outer, Parts, PathSeg, Pins, Placement, Reads, Weight,
-    WeightShare, shard_mode,
+    shard_mode,
 };
 
 /// Target form and 2D matrix alignment for load-time repacking.
@@ -155,6 +155,10 @@ impl Stream for Streamed {
     fn offer(&self) -> Option<&dyn Offer> {
         Some(self.offer.as_ref())
     }
+
+    fn decoded_float(&self) -> Vec<bool> {
+        crate::names::decoded_float(&self.graph, &*self.offer, &[&self.rules])
+    }
 }
 
 fn repack_at(
@@ -210,6 +214,10 @@ impl Stream for RepackStream {
 
     fn offer(&self) -> Option<&dyn Offer> {
         self.inner.offer()
+    }
+
+    fn decoded_float(&self) -> Vec<bool> {
+        self.inner.decoded_float()
     }
 }
 
@@ -571,7 +579,7 @@ fn repack_matching(
     Ok(bundle)
 }
 
-/// Repacks float 2D weights, giving `head` precedence over `weight`.
+/// Repacks float weights, keeping native floats in quantized checkpoints.
 pub(crate) fn repack_weights(
     bundle: crate::Bundle,
     weight: Option<&str>,
@@ -579,24 +587,41 @@ pub(crate) fn repack_weights(
     parts: &Parts,
     moe: MoeShard,
 ) -> Result<crate::Bundle, Failure> {
-    if weight.is_none() && head.is_none() {
+    let keep_head = head == Some("native");
+    if weight.is_none() && (head.is_none() || keep_head) {
         return Ok(bundle);
     }
     let weight = weight.map(weight_repack).transpose()?;
     let fallback = weight
         .filter(|w| w.form.name() == "ec_mxfp8")
         .and_then(|_| Repack::body("mxfp8"));
-    let head = head.map(head_repack).transpose()?;
+    let head = match head {
+        None | Some("native") => None,
+        Some(form) => Some(head_repack(form)?),
+    };
     let matmuls = weight.map(|_| bundle.graph.matmul_weights());
+    let decoded = bundle
+        .weights
+        .stream_ref()
+        .map(Stream::decoded_float)
+        .unwrap_or_default();
+    let only_decoded = decoded.iter().any(|&q| q);
+    let can_weight = |idx: usize| {
+        matmuls.as_ref().is_some_and(|m| m[idx])
+            && (!only_decoded || decoded.get(idx).copied().unwrap_or(false))
+    };
     repack_matching(bundle, parts, moe, |idx, path| {
         if is_head(path) {
+            if keep_head {
+                return [None, None];
+            }
             if let Some(h) = head {
                 return [Some(h), None];
             }
-            let ok = matmuls.as_ref().is_some_and(|m| m[idx]);
+            let ok = can_weight(idx);
             return [weight.filter(|_| ok), fallback.filter(|_| ok)];
         }
-        let ok = matmuls.as_ref().is_some_and(|m| m[idx]) && !keep_float(path);
+        let ok = can_weight(idx) && !keep_float(path);
         [weight.filter(|_| ok), fallback.filter(|_| ok)]
     })
 }
@@ -880,100 +905,6 @@ fn repack_2d(
     out
 }
 
-struct OverlayStream {
-    inner: Box<dyn Stream>,
-    orig_count: usize,
-    plan: tessera_overlay::Plan,
-}
-
-impl Stream for OverlayStream {
-    fn stream(
-        &self,
-        shares: &dyn Fn(u32) -> Option<WeightShare>,
-        take: &mut dyn FnMut(u32, Weight) -> Result<(), Failure>,
-    ) -> Result<(), Failure> {
-        let adj = |at: u32| {
-            (!self.plan.needs_whole(at as usize))
-                .then(|| shares(at))
-                .flatten()
-        };
-        self.inner.stream(&adj, &mut |at, w| {
-            let w = self.plan.stream_weight(at as usize, w, shares(at))?;
-            take(at, w)
-        })?;
-        self.plan.stream_extra(self.orig_count, shares, take)
-    }
-
-    fn i64s(&self, name: &str) -> Result<Vec<i64>, Failure> {
-        self.inner.i64s(name)
-    }
-
-    fn offer(&self) -> Option<&dyn Offer> {
-        self.inner.offer()
-    }
-}
-
-/// Whether any overlay targets the root `embed` weight.
-pub fn overlays_touch_embed(specs: &[tessera_overlay::OverlaySpec]) -> bool {
-    specs.iter().any(|spec| {
-        let Ok(file) = tessera_overlay::OverlayFile::open(spec) else {
-            return false;
-        };
-        let pat = spec.tensor.as_deref();
-        let single_explicit = file.entries().len() == 1 && pat.is_some_and(|t| !t.contains('*'));
-        file.entries().iter().any(|e| match pat {
-            None => crate::names::is_embed_stem(&e.stem),
-            Some(p) => {
-                (crate::names::is_embed_stem(&e.stem) && tessera_overlay::glob_match(p, "embed"))
-                    || (single_explicit && crate::names::is_embed_stem(p))
-            }
-        })
-    })
-}
-
-/// Applies `specs` to `bundle` by float merge or graph rewrite.
-pub fn apply_overlays(
-    mut bundle: Bundle,
-    specs: &[tessera_overlay::OverlaySpec],
-) -> Result<Bundle, Failure> {
-    if specs.is_empty() {
-        return Ok(bundle);
-    }
-    if bundle.ple.is_some()
-        && crate::names::match_weight(&bundle.graph, "embed").is_none()
-        && overlays_touch_embed(specs)
-    {
-        return Err("overlay targets host-backed `embed`; reload with --no-host-embed".into());
-    }
-    let orig_count = bundle.graph.weights.len();
-    let pins = bundle.pins.unwrap_or_else(|| Pins::all(BF16_FORM));
-    let planned = tessera_overlay::plan(&bundle.graph, pins, specs, |stem| {
-        if let Some(idx) = crate::names::match_weight(&bundle.graph, stem) {
-            return vec![(idx, tessera_overlay::merge::SliceOp::Full)];
-        }
-        tessera_overlay::flux2_targets(stem)
-            .into_iter()
-            .filter_map(|(t, op)| crate::names::match_weight(&bundle.graph, &t).map(|i| (i, op)))
-            .collect()
-    })?;
-    if !planned.graph_ops.is_empty() {
-        bundle.graph = tessera_engine::apply_overlays(&bundle.graph, &planned.graph_ops)?;
-    }
-    bundle.pins = Some(planned.pins.clone());
-    bundle.weights = match bundle.weights {
-        Weights::Held(mut held) => {
-            planned.apply_held(&mut held)?;
-            Weights::Held(held)
-        }
-        Weights::Streamed(inner) => Weights::Streamed(Box::new(OverlayStream {
-            inner,
-            orig_count,
-            plan: planned,
-        })),
-    };
-    Ok(bundle)
-}
-
 /// Applies overlays and optional weight dtype repacking.
 pub fn prepare_bundle(
     bundle: Bundle,
@@ -983,7 +914,7 @@ pub fn prepare_bundle(
     parts: &Parts,
     moe: MoeShard,
 ) -> Result<Bundle, Failure> {
-    if weight_dtype.is_none() && head_dtype.is_none() {
+    if weight_dtype.is_none() && (head_dtype.is_none() || head_dtype == Some("native")) {
         return apply_overlays(bundle, &overlays);
     }
     let (pre, post): (Vec<_>, Vec<_>) = overlays

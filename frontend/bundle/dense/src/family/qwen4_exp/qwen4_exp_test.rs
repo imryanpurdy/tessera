@@ -28,6 +28,9 @@ impl Offer for StubOffer {
     fn slices(&self) -> Vec<Slice> {
         self.slices.clone()
     }
+    fn is_decoded_float(&self, name: &str) -> bool {
+        name == FUSED
+    }
     fn floats(&self, name: &str) -> Result<Vec<f32>, CpError> {
         assert_eq!(name, FUSED);
         Ok(self.floats.clone())
@@ -66,6 +69,7 @@ fn nvfp4_fallback_slices() {
     assert_eq!(packed.len(), 40);
     let exp = block::NVFP4.unpack_all(&packed);
     let off = stub_offer(&block::NVFP4, vals, packed, None);
+    assert!(off.is_decoded_float(Q) && off.is_decoded_float(K) && !off.is_decoded_float("other"));
     let (qb, kb, vb) = (
         off.packed(Q).unwrap(),
         off.packed(K).unwrap(),

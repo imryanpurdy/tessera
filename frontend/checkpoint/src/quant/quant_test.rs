@@ -113,7 +113,6 @@ fn pairs_quant_forms() {
     let scales = [0.5f32, 2.0, 1.5, 0.25];
     let fp8_scales = floats(&scales);
     let norm = bf16_bytes(&[1.0, 2.0, 3.0, 4.0]);
-
     let cfg = r#"{"quantization_config":{"quant_method":"compressed-tensors"}}"#;
     let dir = stage_dir(
         "mixed",
@@ -134,7 +133,6 @@ fn pairs_quant_forms() {
             spec("l0.norm.weight", "BF16", &[4], norm.clone()),
         ],
     );
-
     let offer = crate::open(&dir, None).unwrap();
     let slices = offer.slices();
     let find = |n: &str| slices.iter().find(|s| s.name == n).unwrap().clone();
@@ -147,7 +145,6 @@ fn pairs_quant_forms() {
     assert_eq!(find("l0.norm.weight").stored, Stored::BF16);
     assert_eq!(find("l0.k_proj.weight").shape, vec![4, 64]);
     assert_eq!(find("l0.v_proj.weight").shape, vec![4, 64]);
-
     verify_block_pair(&*offer, "l0.q_proj.weight", &mxfp8_want, 2 * 33, 0);
     verify_block_pair(&*offer, "l0.k_proj.weight", &mxfp4_want, 2 * 17, 0);
     verify_block_pair(&*offer, "l0.v_proj.weight", &nvfp4_want, 4 * 9, 4);
@@ -155,13 +152,11 @@ fn pairs_quant_forms() {
         offer.floats("l0.o_proj.weight").unwrap(),
         block::NVFP4.unpack_all(&nvfp4_want)
     );
-
     let col_share = offer.packed_axis("l0.q_proj.weight", 1, (32, 32)).unwrap();
     let want_col = block::MXFP8
         .share(&mxfp8_want, [4, 64, 1], [32, 32])
         .unwrap();
     assert_eq!(col_share, want_col);
-
     let got_fp8 = offer.floats("l0.gate_proj.weight").unwrap();
     let want_fp8: Vec<f32> = (0..16)
         .map(|i| f32::from(E4M3(fp8_codes[i])) * scales[(i / 4 / 2) * 2 + (i % 4) / 2])
@@ -173,7 +168,16 @@ fn pairs_quant_forms() {
     );
     assert!(offer.filed("l0.norm.weight").is_some());
     assert_eq!(offer.packed("l0.norm.weight").unwrap(), norm);
-
+    let df = |n| offer.is_decoded_float(n);
+    assert_eq!(
+        (
+            df("l0.gate_proj.weight"),
+            df("l0.q_proj.weight"),
+            df("l0.v_proj.weight"),
+            df("l0.norm.weight")
+        ),
+        (true, false, false, false)
+    );
     // Direct `Quant::new` with explicit `Scheme::Fp8`.
     let shards = Shards::from_files(vec![File::open(&dir.join("model.safetensors")).unwrap()]);
     let fp8_only = Quant::new(
@@ -183,7 +187,6 @@ fn pairs_quant_forms() {
         },
     );
     assert_eq!(fp8_only.floats("l0.gate_proj.weight").unwrap(), want_fp8);
-
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -204,7 +207,6 @@ fn pairs_split_gguf_blocks() {
             spec("l0.k_proj.weight.sc", "F16", &[4, 2], q8_s),
         ],
     );
-
     let offer = crate::open(&dir, None).unwrap();
     let slices = offer.slices();
     let find = |n: &str| slices.iter().find(|s| s.name == n).unwrap().clone();
@@ -218,7 +220,6 @@ fn pairs_split_gguf_blocks() {
         offer.floats("l0.q_proj.weight").unwrap(),
         block::Q4_0.unpack_all(&q4_want)
     );
-
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -352,7 +353,6 @@ fn check_packed_axes() {
     let dir = stage_dir("packed_axes_bf16", None, &[gate_up, down]);
     let offer = crate::open(&dir.join("model.safetensors"), None).unwrap();
     let axes = |n: &str, outer, inner| offer.packed_axes(&format!("m.experts.{n}"), outer, inner);
-
     // Gate: EP experts 1..3, TP rows 1..3.
     let gate_2d = axes("gate_proj.weight", (1, 2), (1, 1, 2)).unwrap();
     let mut want_gate = Vec::new();
@@ -363,7 +363,6 @@ fn check_packed_axes() {
         }
     }
     assert_eq!(gate_2d, bf16_bytes(&want_gate));
-
     // Up: EP experts 2..4, TP rows 2..4.
     let up_2d = axes("up_proj.weight", (2, 2), (1, 2, 2)).unwrap();
     let mut want_up = Vec::new();
@@ -374,7 +373,6 @@ fn check_packed_axes() {
         }
     }
     assert_eq!(up_2d, bf16_bytes(&want_up));
-
     // Down: EP experts 1..3, TP cols 4..12.
     let down_2d = axes("down_proj.weight", (1, 2), (2, 4, 8)).unwrap();
     let mut want_down = Vec::new();
@@ -385,12 +383,10 @@ fn check_packed_axes() {
         }
     }
     assert_eq!(down_2d, bf16_bytes(&want_down));
-
     // Out-of-bounds axis0 or inner axis fails cleanly.
     assert!(axes("gate_proj.weight", (3, 2), (1, 0, 2)).is_err());
     assert!(axes("down_proj.weight", (0, 2), (2, 12, 8)).is_err());
     std::fs::remove_dir_all(dir).unwrap();
-
     // NVFP4 fused 3D experts with per-expert heads.
     let e0: Vec<f32> = (0..128).map(|i| (i as f32 - 40.0) * 0.03).collect();
     let e1: Vec<f32> = (0..128).map(|i| (i as f32 - 80.0) * 0.07).collect();
@@ -401,22 +397,18 @@ fn check_packed_axes() {
     let nv = crate::open(&nv_dir.join("model.safetensors"), None).unwrap();
     let want_e1 = block::NVFP4.unpack_all(&block::NVFP4.pack(&e1));
     let axes = |n: &str, outer, inner| nv.packed_axes(&format!("m.experts.{n}"), outer, inner);
-
     // Gate: expert 1, row 1..2.
     let g_cut = axes("gate_proj.weight", (1, 1), (1, 1, 1)).unwrap();
     assert_eq!(block::NVFP4.unpack_all(&g_cut), want_e1[32..64]);
-
     // Down: expert 1, block-aligned cols 16..32.
     let d_cut = axes("down_proj.weight", (1, 1), (2, 16, 16)).unwrap();
     let want_d: Vec<f32> = (0..4)
         .flat_map(|r| want_e1[r * 32 + 16..(r + 1) * 32].iter().copied())
         .collect();
     assert_eq!(block::NVFP4.unpack_all(&d_cut), want_d);
-
     // Unaligned NVFP4 inner slice returns whole bytes.
     let unaligned = axes("down_proj.weight", (1, 1), (2, 4, 8)).unwrap();
     assert_eq!(unaligned, nv.packed("m.experts.down_proj.weight").unwrap());
-
     std::fs::remove_dir_all(nv_dir).unwrap();
 }
 
@@ -433,7 +425,6 @@ fn check_exlr8_mtp_3d() {
         .join("exlr8_mtp_fused_3d_dir");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("dense")).unwrap();
-
     // Base EXLR8 vocab and dense shards with `model.language_model.` prefix.
     let emb: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0];
     let norm: Vec<f32> = vec![0.5, 1.5];
@@ -445,7 +436,6 @@ fn check_exlr8_mtp_3d() {
         &norm,
     );
     write_st(&dir.join("dense/exlr8-dense.safetensors"), &[ln]);
-
     // Standalone MTP shard with fused `gate_up_proj` and bare `down_proj`.
     let fc: Vec<f32> = vec![10.0, 20.0, 30.0, 40.0];
     let gate_up: Vec<f32> = (0..16).map(|i| (i + 1) as f32).collect();
@@ -460,7 +450,6 @@ fn check_exlr8_mtp_3d() {
             spec(&dn, "BF16", &[2, 2, 2], bf16_bytes(&down)),
         ],
     );
-
     let off = crate::open(&dir, None).unwrap();
     let names: Vec<String> = off.slices().into_iter().map(|s| s.name).collect();
     let has = |n: &str| names.iter().any(|k| k == n);
@@ -471,7 +460,6 @@ fn check_exlr8_mtp_3d() {
     assert!(has(&format!("{ex}down_proj.weight")));
     assert!(!has(&gu));
     assert!(!has(&dn));
-
     // Split gate (rows 0..2) and up (rows 2..4).
     let fl = |n: &str| off.floats(n).unwrap();
     let gate_w = format!("{ex}gate_proj.weight");
@@ -481,10 +469,8 @@ fn check_exlr8_mtp_3d() {
     assert_eq!(fl(&format!("{ex}down_proj.weight")), down);
     assert_eq!(fl("mtp.fc_hidden.weight"), fc);
     assert_eq!(fl(emb_name), emb);
-
     // Sliced packed reads route cleanly through the Quant overlay.
     let e1_gate = off.packed_axes(&gate_w, (1, 1), (1, 1, 1)).unwrap();
     assert_eq!(e1_gate, bf16_bytes(&[11.0, 12.0]));
-
     std::fs::remove_dir_all(dir).unwrap();
 }

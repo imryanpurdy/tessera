@@ -46,8 +46,10 @@ fn flags_pick_entries() {
     for bad in ["bogus", "int4"] {
         assert!(o.flag("--head-dtype", bad.into()).is_none());
     }
-    let _ = ["ec_mxfp8", "int4_g32"].map(|d| o.flag("--head-dtype", d.into()).unwrap());
+    let _ = ["native", "ec_mxfp8", "int4_g32"].map(|d| o.flag("--head-dtype", d.into()).unwrap());
     assert_eq!(o.head_dtype.as_deref(), Some("int4_g32"));
+    o.flag("--head-dtype", "native".into()).unwrap();
+    assert_eq!(o.head_dtype.as_deref(), Some("native"));
     let base = Pins::all(BF16_FORM).pin("*.down", BF16_FORM);
     let pinned = |pins| {
         Some(Recipe {

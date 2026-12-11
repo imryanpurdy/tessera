@@ -139,11 +139,15 @@ fn args() -> Option<Args> {
             "--vectors" => args.vectors = Some(value.into()),
             "--forward" => args.forward = Some(value.into()),
             "--head-dtype" => {
-                let form = tessera_engine::form::named(&value)?;
-                if (!form.packs() && form.name() != "ec_mxfp8") || form.name() == "int4" {
-                    return None;
+                if value == "native" {
+                    args.head_dtype = Some("native".into());
+                } else {
+                    let form = tessera_engine::form::named(&value)?;
+                    if (!form.packs() && form.name() != "ec_mxfp8") || form.name() == "int4" {
+                        return None;
+                    }
+                    args.head_dtype = Some(form.name().into());
                 }
-                args.head_dtype = Some(form.name().into());
             }
             _ => return None,
         }
