@@ -602,13 +602,10 @@ TESSERA_FN void decode_words(u32 a, u32 b, const word_map& wm, u32 frag[4]) {
         frag[1] = NARROW ? narrow_f16x2_e4m3_sw<false>(d2) : d2;
         frag[3] = NARROW ? narrow_f16x2_e4m3_sw<false>(d3) : d3;
 #else
-        u32 sp = s0 - (4u - K);
-        u32 hi = shf_l(b, a, sp);
-        u32 lo = b << sp;
-        frag[0] = decode_state<BOOK>(word_at<12u>(hi, lo, 0u));
-        frag[2] = decode_state<BOOK>(word_at<12u>(hi, lo, 2u * K));
-        frag[1] = decode_state<BOOK>(word_at<12u>(hi, lo, 4u * K));
-        frag[3] = decode_state<BOOK>(word_at<12u>(hi, lo, 6u * K));
+        u32 sp = s0 - (4u - K), hi = shf_l(b, a, (K == 4u) ? 20u : sp), lo = (K == 4u) ? 0u : (b << sp);
+        auto st = [&](u32 n) { return (K == 4u) ? ((n == 0u) ? (hi >> 12u) : (n == 8u) ? ((hi >> 4u) & 0xFFFFFu) : (n == 16u) ? ((b >> 8u) & 0xFFFFFu) : (b & 0xFFFFFu)) : word_at<12u>(hi, lo, n); };
+        frag[0] = decode_state<BOOK>(st(0u)); frag[2] = decode_state<BOOK>(st(2u * K));
+        frag[1] = decode_state<BOOK>(st(4u * K)); frag[3] = decode_state<BOOK>(st(6u * K));
 #endif
     } else {
         u32 st[8];
@@ -667,17 +664,14 @@ TESSERA_FN void decode_tile_k2(const u32* tw, const word_map& wm, u32 frag[4]) {
     } else if constexpr (e4m3_pair(BOOK) || BOOK == BOOK_PMUL1X_F16) {
         u32 a = tw[wm.i0];
         u32 b = tw[wm.i1];
-        u32 hi = shf_l(b, a, wm.sh);
-        u32 lo = b << wm.sh;
-        if constexpr (K2 == 9u) lo = shf_l(tw[(wm.i1 + 1u) % (4u * K2)], b, wm.sh);
         auto dec = [](u32 st) {
             if constexpr (BOOK == BOOK_PMUL1X_F16) return decode_pmul1x_f16_int_f16x2(st);
             else return decode_state<BOOK>(st);
         };
-        frag[0] = dec(word_at<12u>(hi, lo, 0u));
-        frag[2] = dec(word_at<12u>(hi, lo, K2));
-        frag[1] = dec(word_at<12u>(hi, lo, 2u * K2));
-        frag[3] = dec(word_at<12u>(hi, lo, 3u * K2));
+        u32 hi = shf_l(b, a, (K2 == 8u) ? 20u : wm.sh);
+        u32 lo = (K2 == 8u) ? 0u : ((K2 == 9u) ? shf_l(tw[(wm.i1 + 1u) % (4u * K2)], b, wm.sh) : (b << wm.sh));
+        auto st = [&](u32 n) { return (K2 == 8u) ? ((n == 0u) ? (hi >> 12u) : (n == 8u) ? ((hi >> 4u) & 0xFFFFFu) : (n == 16u) ? ((b >> 8u) & 0xFFFFFu) : (b & 0xFFFFFu)) : word_at<12u>(hi, lo, n); };
+        frag[0] = dec(st(0u)); frag[2] = dec(st(K2)); frag[1] = dec(st(2u * K2)); frag[3] = dec(st(3u * K2));
     } else {
         decode_tile<K2 / 2u, BOOK>(tw, wm, frag);
     }
