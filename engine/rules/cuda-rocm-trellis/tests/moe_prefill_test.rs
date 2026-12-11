@@ -25,13 +25,8 @@ fn synth_device(fname: &str, bf16: bool, compute: Compute) -> (Platform, Device)
     (plat.clone(), moe_dev(&plat, compute, fname, bf16))
 }
 fn gb10_plat() -> Platform {
-    gpu_platform(
-        ["cuda", "sm_121", "NVIDIA GB10"],
-        48,
-        273e9,
-        [48 << 10, 99 << 10],
-        true,
-    )
+    let sm = [48 << 10, 99 << 10];
+    gpu_platform(["cuda", "sm_121", "NVIDIA GB10"], 48, 273e9, sm, true)
 }
 fn plat86(base: &Platform) -> Platform {
     let mut p = base.clone();
@@ -42,14 +37,9 @@ fn plat86(base: &Platform) -> Platform {
     p
 }
 fn spec_dims(experts: usize, top_k: usize, hidden: usize, ffn: usize, out_dim: usize) -> MoeSpec {
-    MoeSpec {
-        experts,
-        top_k,
-        hidden,
-        ffn,
-        out_dim,
-        ..MoeSpec::default()
-    }
+    let mut s = MoeSpec::default();
+    (s.experts, s.top_k, s.hidden, s.ffn, s.out_dim) = (experts, top_k, hidden, ffn, out_dim);
+    s
 }
 /// Parses `ks`. Bare knobs go to `picked_trellis_moe_prefill`.
 fn set_knobs<'a>(d: &mut Device, ks: impl IntoIterator<Item = &'a str>) {
@@ -57,7 +47,7 @@ fn set_knobs<'a>(d: &mut Device, ks: impl IntoIterator<Item = &'a str>) {
         let full = if k.contains(':') {
             k.into()
         } else {
-            format!("picked_trellis_moe_prefill:{k}")
+            format!("{MOE_PF}:{k}")
         };
         d.knobs.parse(&full).unwrap();
     }
@@ -365,11 +355,12 @@ fn pf_knobs_route() {
     let mut sp = MoeSpec::default();
     (sp.experts, sp.top_k) = (32, 4);
     let (_, d_sp) = synth_device("trellis_k1p5_pmul1x_f16", true, Compute::Bf16);
-    let p_sp = low(&moe_graph(sp, None), 256, &d_sp);
-    chk(
-        &p_sp,
-        "pf_fc1_k2:PF_BM 32;pf_fc1_k2:PF_FC1_BLK 3;pf_dn2_k2:PF_DOWN_BLK 3",
-    );
+    let g_sp = moe_graph(sp, None);
+    let sp32 = "pf_fc1_k2:PF_BM 32;pf_fc1_k2:PF_FC1_BLK 3;pf_dn2_k2:PF_DOWN_BLK 3";
+    let sp64 = "pf_fc1_k2:!PF_BM;pf_fc1_k2:!PF_FC1_BLK;pf_dn2_k2:!PF_DOWN_BLK";
+    for (r, spec) in [(128, sp32), (256, sp64)] {
+        chk(&low(&g_sp, r, &d_sp), spec);
+    }
     // Check unset knobs and prefill evict/dn1_min_blocks routing.
     let k3 = "trellis_k3_pmcgx";
     for plat in [synth_device(k3, true, Compute::Bf16).0, gb10_plat()] {
@@ -724,17 +715,19 @@ fn pf_fuse_and_swizzle() {
     assert_entries("auto_kimi", &p_auto, &["pf_fc1f2_k2", "pf_dn2_k2"]);
     assert!(!entries(&p_auto, |_| true).contains(&"pf_prep2_f16"));
     let p120 = sm120("NVIDIA RTX PRO 6000", 188, 1792e9);
-    for (tag, rows, ks, want) in [
-        ("sm120_f16_fuse_lo", 48, &[][..], &["pf_fc1f2_k2"][..]),
-        ("sm120_f16_fuse_hi", 64, &[], &["pf_prep2_f16", "pf_fc1_k2"]),
-        (
-            "sm120_f16_fuse_uncap",
-            64,
-            &["fuse_f16_max_rpe=0"],
-            &["pf_fc1f2_k2"],
-        ),
+    let f0 = "fuse_f16_max_rpe=0";
+    for (tag, rows, k, want, bm32) in [
+        ("sm120_f16_fuse_lo", 48, "", "pf_fc1f2_k2", true),
+        ("sm120_f16_fuse_hi", 64, "", "pf_prep2_f16 pf_fc1_k2", false),
+        ("sm120_f16_fuse_uncap", 64, f0, "pf_fc1f2_k2", true),
     ] {
-        assert_entries(tag, &pk(&p120, &kimi, k1p5, rows, ks), want);
+        let (ks, ws): (Vec<_>, Vec<_>) = (
+            k.split_whitespace().collect(),
+            want.split_whitespace().collect(),
+        );
+        let p = pk(&p120, &kimi, k1p5, rows, &ks);
+        assert_entries(tag, &p, &ws);
+        assert_eq!(has_def(&p, ws[0], "#define PF_BM 32"), bm32, "{tag}");
     }
     let huge = mk(1024, 3072, 1024);
     let huge_mx8 = moe_graph(spec_dims(64, 8, 1024, 3072, 1024), None);
@@ -810,37 +803,40 @@ fn pf_fuse_and_swizzle() {
 fn pf_cuda_fcast_sync() {
     let Some(ctx) = live_gpu() else { return };
     // High-CTA fused_cast stress across both single-OB and dual-OB launches.
-    let (mut spec, rows) = (spec_dims(128, 8, 256, 256, 512), 96usize);
+    let (mut spec, rows, fname) = (
+        spec_dims(128, 8, 256, 256, 512),
+        96usize,
+        "trellis_k4_pmul1x",
+    );
     (spec.signs_in, spec.signs_out) = (false, false);
-    let g = moe_graph(spec, None);
-    let fname = "trellis_k4_pmul1x";
-    let mut rng = Noise(0xFCA5_7001);
-    let picks: Vec<u32> = (0..rows * spec.top_k)
+    let (g, mut rng) = (moe_graph(spec, None), Noise(0xFCA5_7001));
+    let picks = (0..rows * spec.top_k)
         .map(|i| ((i * 17 + i / spec.top_k * 5) % spec.experts) as u32)
         .collect();
-    let wts = vec![0.125f32; rows * spec.top_k];
     let x_t = fill_f32(vec![rows, spec.hidden], 0.5, &mut rng);
     let p_t = Tensor::u32(vec![rows, spec.top_k], picks);
-    let w_t = Tensor::f32(vec![rows, spec.top_k], wts);
+    let w_t = Tensor::f32(vec![rows, spec.top_k], vec![0.125f32; rows * spec.top_k]);
     let (loads, ref_w) = pf_weights(spec, fname, false, &mut rng);
     let take = |mut v: Vec<Tensor>| v.remove(0).floats().unwrap().to_vec();
     let want = take(run(&g, &ref_w, 0, &[x_t.clone(), p_t.clone(), w_t.clone()]).unwrap());
-    for bf16_io in [true, false] {
-        for dual in [0u8, 1] {
-            let mut dev = moe_dev(&ctx.1, Compute::Bf16, fname, bf16_io);
-            let ks = format!("ordered=0 fused_cast=1 bm=16 down_swizzle=2 dual_ob={dual}");
-            set_knobs(&mut dev, ks.split_whitespace());
-            let plan = low(&g, rows as u64, &dev);
-            assert!(has_rule(&plan, MOE_PF));
-            let mut runner = open(plan, &ctx.0).unwrap();
-            for (i, w) in (0u32..).zip(&loads) {
-                runner.load_weight(i, w).unwrap();
-            }
-            for iter in 0..40 {
-                let got = take(runner.run(&[x_t.view(), p_t.view(), w_t.view()]).unwrap());
-                let tag = format!("fcast_b{}_d{dual}_it{iter}", u8::from(bf16_io));
-                assert_parity(&tag, &got, &want, 0.99);
-            }
+    for (bf16_io, dual) in [(true, 0u8), (true, 1), (false, 0), (false, 1)] {
+        let mut dev = moe_dev(&ctx.1, Compute::Bf16, fname, bf16_io);
+        let ks = format!("ordered=0 fused_cast=1 bm=16 down_swizzle=2 dual_ob={dual}");
+        set_knobs(&mut dev, ks.split_whitespace());
+        let plan = low(&g, rows as u64, &dev);
+        assert!(has_rule(&plan, MOE_PF));
+        let mut runner = open(plan, &ctx.0).unwrap();
+        for (i, w) in (0u32..).zip(&loads) {
+            runner.load_weight(i, w).unwrap();
+        }
+        for iter in 0..40 {
+            let got = take(runner.run(&[x_t.view(), p_t.view(), w_t.view()]).unwrap());
+            assert_parity(
+                &format!("fcast_b{}_d{dual}_it{iter}", u8::from(bf16_io)),
+                &got,
+                &want,
+                0.99,
+            );
         }
     }
 }

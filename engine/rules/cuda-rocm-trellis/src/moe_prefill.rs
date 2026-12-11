@@ -772,7 +772,13 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let can_fuse = has_fast && m.gk2 != 0 && m.gk2 <= 8 && m.gk2 == m.uk2 && m.gbook == m.ubook;
     let ffn_ok = (256..=512).contains(&m.gate.n);
     let x_bytes = (m.total_rows / m.gate.repeat) * m.gate.k * elem(m.x_bf16);
-    let bm_lim = 32 + 16 * usize::from(can_fuse && ffn_ok);
+    let base_lim = 32 + 16 * usize::from(can_fuse && ffn_ok);
+    let f16_hi = tune.fuse_f16_max_rpe();
+    let bm_lim = if f16_hi > 0 {
+        base_lim.min(f16_hi)
+    } else {
+        base_lim
+    };
     let hi = ex.saturating_mul(tune.fuse_max_rpe());
     let mx8_f2 = mx8
         && can_fuse
@@ -862,7 +868,6 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let fuse_ok = (m.gate.n <= 512 || wide_fuse) && x_bytes <= (16 << 20) && pre_bytes >= (4 << 20);
     let max_fuse = 1 + u8::from(can_dual_c);
     let auto_ways = if bm == 16 && mx8 { 1 } else { max_fuse };
-    let f16_hi = tune.fuse_f16_max_rpe();
     let rpe_ok = if mx8 {
         m.total_rows <= hi
     } else {
