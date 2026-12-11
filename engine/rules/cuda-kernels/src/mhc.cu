@@ -7,6 +7,19 @@ using namespace tessera;
 
 #if defined(TESSERA_CUDA)
 
+#if !defined(MHC_SINKHORN_THREADS)
+#define MHC_SINKHORN_THREADS 128u
+#define MHC_MIX_THREADS 256u
+#define MHC_POST_THREADS 64u
+#define MHC_PRE_THREADS 512u
+#endif
+#if !defined(MHC_FAST_PRE)
+#define MHC_FAST_PRE 1
+#endif
+#if !defined(MHC_PRE_SLOTS)
+#define MHC_PRE_SLOTS 2u
+#endif
+
 #if defined(MHC_SINKHORN_MIN_BLOCKS)
 #define MHC_SINKHORN_BOUNDS __launch_bounds__(MHC_SINKHORN_THREADS, MHC_SINKHORN_MIN_BLOCKS)
 #else
@@ -15,7 +28,11 @@ using namespace tessera;
 #if defined(MHC_MIX_MIN_BLOCKS)
 #define MHC_MIX_BOUNDS __launch_bounds__(MHC_MIX_THREADS, MHC_MIX_MIN_BLOCKS)
 #define MHC_POST_BOUNDS __launch_bounds__(MHC_POST_THREADS, MHC_MIX_MIN_BLOCKS)
+#if MHC_PRE_SLOTS > 1
+#define MHC_PRE_BOUNDS __launch_bounds__(MHC_PRE_THREADS, (MHC_MIX_MIN_BLOCKS > 2 ? 2 : MHC_MIX_MIN_BLOCKS))
+#else
 #define MHC_PRE_BOUNDS __launch_bounds__(MHC_PRE_THREADS, (MHC_MIX_MIN_BLOCKS > 3 ? 3 : MHC_MIX_MIN_BLOCKS))
+#endif
 #else
 #define MHC_MIX_BOUNDS __launch_bounds__(MHC_MIX_THREADS)
 #define MHC_POST_BOUNDS __launch_bounds__(MHC_POST_THREADS)
@@ -183,11 +200,32 @@ extern "C" __global__ MHC_MIX_BOUNDS void tessera_mhc_scale_bias(
 extern "C" __global__ MHC_MIX_BOUNDS void tessera_mhc_pre_mix(
     const void* hyper, const void* scaled, void* out, u32 rows, u32 dim, float hc_eps, u32 stride, u32 mask) {
     TESSERA_PDL();
+    u32 hb = mask & 1u, sb_f = (mask >> 1u) & 1u, ob = (mask >> 3u) & 1u;
+#if MHC_FAST_PRE
+    if ((hb & ob) != 0u && (dim & 7u) == 0u) {
+        u32 d8_cnt = dim >> 3u;
+        u64 idx = u64(blockIdx.x) * 256ull + u64(threadIdx.x);
+        if (idx >= u64(rows) * u64(d8_cnt)) return;
+        u32 row = u32(idx / d8_cnt), d8 = u32(idx - u64(row) * d8_cnt) << 3u;
+        u64 sb = u64(row) * u64(stride);
+        float p0 = mhc_sig(mhc_load_f(scaled, sb + 0u, sb_f)) + hc_eps;
+        float p1 = mhc_sig(mhc_load_f(scaled, sb + 1u, sb_f)) + hc_eps;
+        float p2 = mhc_sig(mhc_load_f(scaled, sb + 2u, sb_f)) + hc_eps;
+        float p3 = mhc_sig(mhc_load_f(scaled, sb + 3u, sb_f)) + hc_eps;
+        const u16* hp = static_cast<const u16*>(hyper) + u64(row) * 4ull * u64(dim) + u64(d8);
+        uint4 h0 = *reinterpret_cast<const uint4*>(hp), h1 = *reinterpret_cast<const uint4*>(hp + dim);
+        uint4 h2 = *reinterpret_cast<const uint4*>(hp + 2ull * dim), h3 = *reinterpret_cast<const uint4*>(hp + 3ull * dim);
+        float4 vl = mhc_lin4(mhc_u2_f4(h0.x, h0.y), mhc_u2_f4(h1.x, h1.y), mhc_u2_f4(h2.x, h2.y), mhc_u2_f4(h3.x, h3.y), p0, p1, p2, p3);
+        float4 vh = mhc_lin4(mhc_u2_f4(h0.z, h0.w), mhc_u2_f4(h1.z, h1.w), mhc_u2_f4(h2.z, h2.w), mhc_u2_f4(h3.z, h3.w), p0, p1, p2, p3);
+        uint2 lo = mhc_f4_u2(vl), hi = mhc_f4_u2(vh);
+        *reinterpret_cast<uint4*>(static_cast<u16*>(out) + u64(row) * u64(dim) + u64(d8)) = make_uint4(lo.x, lo.y, hi.x, hi.y);
+        return;
+    }
+#endif
     u32 d4_cnt = dim >> 2u;
     u64 idx = u64(blockIdx.x) * 256ull + u64(threadIdx.x);
     if (idx >= u64(rows) * u64(d4_cnt)) return;
     u32 row = u32(idx / d4_cnt), d4 = u32(idx - u64(row) * d4_cnt) << 2u;
-    u32 hb = mask & 1u, sb_f = (mask >> 1u) & 1u, ob = (mask >> 3u) & 1u;
     u64 sb = u64(row) * u64(stride);
     float p0 = mhc_sig(mhc_load_f(scaled, sb + 0u, sb_f)) + hc_eps, p1 = mhc_sig(mhc_load_f(scaled, sb + 1u, sb_f)) + hc_eps;
     float p2 = mhc_sig(mhc_load_f(scaled, sb + 2u, sb_f)) + hc_eps, p3 = mhc_sig(mhc_load_f(scaled, sb + 3u, sb_f)) + hc_eps;
@@ -205,47 +243,64 @@ extern "C" __global__ MHC_PRE_BOUNDS void tessera_mhc_pre_norm(
     u32 tid = threadIdx.x, d4_cnt = dim >> 2u;
     u32 hb = mask & 1u, sb_f = (mask >> 1u) & 1u, gb = (mask >> 2u) & 1u, ob = (mask >> 3u) & 1u;
     u64 sb = u64(row) * u64(stride), row_h = u64(row) * 4ull * u64(dim), row_o = u64(row) * u64(dim);
-    float p0 = mhc_sig(mhc_load_f(scaled, sb + 0u, sb_f)) + hc_eps, p1 = mhc_sig(mhc_load_f(scaled, sb + 1u, sb_f)) + hc_eps;
-    float p2 = mhc_sig(mhc_load_f(scaled, sb + 2u, sb_f)) + hc_eps, p3 = mhc_sig(mhc_load_f(scaled, sb + 3u, sb_f)) + hc_eps;
-    __shared__ float sm[16];
+    __shared__ float sm[16], sp[4];
+    if (tid < 4u) sp[tid] = mhc_sig(mhc_load_f(scaled, sb + tid, sb_f)) + hc_eps;
+    __syncthreads();
     float ss = 0.0f;
 
-    if ((hb & gb & ob) != 0u && (dim & 7u) == 0u && dim <= 4096u) {
-        u32 off = tid << 3u;
-        float4 vl = make_float4(0.0f, 0.0f, 0.0f, 0.0f), vh = vl;
-        if (off < dim) {
-            const u16* hp = static_cast<const u16*>(hyper) + row_h + u64(off);
-            uint4 h0 = *reinterpret_cast<const uint4*>(hp), h1 = *reinterpret_cast<const uint4*>(hp + dim);
-            uint4 h2 = *reinterpret_cast<const uint4*>(hp + 2ull * dim), h3 = *reinterpret_cast<const uint4*>(hp + 3ull * dim);
-            vl = mhc_lin4(mhc_u2_f4(h0.x, h0.y), mhc_u2_f4(h1.x, h1.y), mhc_u2_f4(h2.x, h2.y), mhc_u2_f4(h3.x, h3.y), p0, p1, p2, p3);
-            vh = mhc_lin4(mhc_u2_f4(h0.z, h0.w), mhc_u2_f4(h1.z, h1.w), mhc_u2_f4(h2.z, h2.w), mhc_u2_f4(h3.z, h3.w), p0, p1, p2, p3);
-            ss = vl.x*vl.x + vl.y*vl.y + vl.z*vl.z + vl.w*vl.w + vh.x*vh.x + vh.y*vh.y + vh.z*vh.z + vh.w*vh.w;
+    if ((hb & gb & ob) != 0u && (dim & 7u) == 0u && dim <= MHC_PRE_SLOTS * 4096u) {
+        float4 vl[MHC_PRE_SLOTS], vh[MHC_PRE_SLOTS];
+#pragma unroll
+        for (u32 s = 0u; s < MHC_PRE_SLOTS; s++) {
+            u32 off = (s << 12u) + (tid << 3u);
+            if (off < dim) {
+                const u16* hp = static_cast<const u16*>(hyper) + row_h + u64(off);
+                uint4 h0 = *reinterpret_cast<const uint4*>(hp), h1 = *reinterpret_cast<const uint4*>(hp + dim);
+                uint4 h2 = *reinterpret_cast<const uint4*>(hp + 2ull * dim), h3 = *reinterpret_cast<const uint4*>(hp + 3ull * dim);
+                vl[s] = mhc_lin4(mhc_u2_f4(h0.x, h0.y), mhc_u2_f4(h1.x, h1.y), mhc_u2_f4(h2.x, h2.y), mhc_u2_f4(h3.x, h3.y), sp[0], sp[1], sp[2], sp[3]);
+                vh[s] = mhc_lin4(mhc_u2_f4(h0.z, h0.w), mhc_u2_f4(h1.z, h1.w), mhc_u2_f4(h2.z, h2.w), mhc_u2_f4(h3.z, h3.w), sp[0], sp[1], sp[2], sp[3]);
+                ss = fmaf(vl[s].x, vl[s].x, fmaf(vl[s].y, vl[s].y, fmaf(vl[s].z, vl[s].z, fmaf(vl[s].w, vl[s].w, ss))));
+                ss = fmaf(vh[s].x, vh[s].x, fmaf(vh[s].y, vh[s].y, fmaf(vh[s].z, vh[s].z, fmaf(vh[s].w, vh[s].w, ss))));
+            }
         }
         float inv = mhc_block_rsqrt(ss, tid, dim, norm_eps, sm);
-        if (off < dim) {
-            uint4 gu = *reinterpret_cast<const uint4*>(static_cast<const u16*>(gain) + off);
-            float4 gl = mhc_u2_f4(gu.x, gu.y), gh = mhc_u2_f4(gu.z, gu.w);
-            uint2 lo = mhc_f4_u2(make_float4(vl.x*inv*gl.x, vl.y*inv*gl.y, vl.z*inv*gl.z, vl.w*inv*gl.w));
-            uint2 hi = mhc_f4_u2(make_float4(vh.x*inv*gh.x, vh.y*inv*gh.y, vh.z*inv*gh.z, vh.w*inv*gh.w));
-            *reinterpret_cast<uint4*>(static_cast<u16*>(out) + row_o + off) = make_uint4(lo.x, lo.y, hi.x, hi.y);
+#pragma unroll
+        for (u32 s = 0u; s < MHC_PRE_SLOTS; s++) {
+            u32 off = (s << 12u) + (tid << 3u);
+            if (off < dim) {
+                uint4 gu = *reinterpret_cast<const uint4*>(static_cast<const u16*>(gain) + off);
+                float4 gl = mhc_u2_f4(gu.x, gu.y), gh = mhc_u2_f4(gu.z, gu.w);
+                uint2 lo = mhc_f4_u2(make_float4(vl[s].x*inv*gl.x, vl[s].y*inv*gl.y, vl[s].z*inv*gl.z, vl[s].w*inv*gl.w));
+                uint2 hi = mhc_f4_u2(make_float4(vh[s].x*inv*gh.x, vh[s].y*inv*gh.y, vh[s].z*inv*gh.z, vh[s].w*inv*gh.w));
+                *reinterpret_cast<uint4*>(static_cast<u16*>(out) + row_o + off) = make_uint4(lo.x, lo.y, hi.x, hi.y);
+            }
         }
-    } else if (d4_cnt <= 1024u) {
-        float4 c0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), c1 = c0;
-        u32 j0 = tid, j1 = tid + 512u;
-        if (j0 < d4_cnt) { c0 = mhc_mix4(hyper, row_h + u64(j0 << 2u), u64(dim), hb, p0, p1, p2, p3); ss += c0.x*c0.x + c0.y*c0.y + c0.z*c0.z + c0.w*c0.w; }
-        if (j1 < d4_cnt) { c1 = mhc_mix4(hyper, row_h + u64(j1 << 2u), u64(dim), hb, p0, p1, p2, p3); ss += c1.x*c1.x + c1.y*c1.y + c1.z*c1.z + c1.w*c1.w; }
+    } else if (d4_cnt <= MHC_PRE_SLOTS * 1024u) {
+        constexpr u32 F4_SLOTS = MHC_PRE_SLOTS * 2u;
+        float4 c[F4_SLOTS];
+#pragma unroll
+        for (u32 s = 0u; s < F4_SLOTS; s++) {
+            u32 j = tid + (s << 9u);
+            if (j < d4_cnt) {
+                c[s] = mhc_mix4(hyper, row_h + u64(j << 2u), u64(dim), hb, sp[0], sp[1], sp[2], sp[3]);
+                ss = fmaf(c[s].x, c[s].x, fmaf(c[s].y, c[s].y, fmaf(c[s].z, c[s].z, fmaf(c[s].w, c[s].w, ss))));
+            }
+        }
         float inv = mhc_block_rsqrt(ss, tid, dim, norm_eps, sm);
-        if (j0 < d4_cnt) mhc_store_norm4(out, gain, row_o, u64(j0 << 2u), c0, inv, gb, ob);
-        if (j1 < d4_cnt) mhc_store_norm4(out, gain, row_o, u64(j1 << 2u), c1, inv, gb, ob);
+#pragma unroll
+        for (u32 s = 0u; s < F4_SLOTS; s++) {
+            u32 j = tid + (s << 9u);
+            if (j < d4_cnt) mhc_store_norm4(out, gain, row_o, u64(j << 2u), c[s], inv, gb, ob);
+        }
     } else {
         for (u32 j = tid; j < d4_cnt; j += 512u) {
-            float4 v = mhc_mix4(hyper, row_h + u64(j << 2u), u64(dim), hb, p0, p1, p2, p3);
+            float4 v = mhc_mix4(hyper, row_h + u64(j << 2u), u64(dim), hb, sp[0], sp[1], sp[2], sp[3]);
             ss += v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
         }
         float inv = mhc_block_rsqrt(ss, tid, dim, norm_eps, sm);
         for (u32 j = tid; j < d4_cnt; j += 512u) {
             u64 off = u64(j << 2u);
-            mhc_store_norm4(out, gain, row_o, off, mhc_mix4(hyper, row_h + off, u64(dim), hb, p0, p1, p2, p3), inv, gb, ob);
+            mhc_store_norm4(out, gain, row_o, off, mhc_mix4(hyper, row_h + off, u64(dim), hb, sp[0], sp[1], sp[2], sp[3]), inv, gb, ob);
         }
     }
 }

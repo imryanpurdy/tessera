@@ -16,6 +16,8 @@ tessera_lower::knob_table! {
     kernel "mhc" as MhcTune;
     sinkhorn_min_blocks, knob 1..=12, unset;
     mix_min_blocks, knob 1..=5, unset;
+    fast_pre = 1, knob 0..=1;
+    pre_slots = 4, knob 1..=4;
 }
 
 fn bf16_mask(flags: &[bool]) -> u8 {
@@ -93,19 +95,28 @@ struct Mhc {
     port: &'static base::Port,
     tune: Tune,
     min_blocks: Option<usize>,
+    fast_pre: bool,
+    pre_slots: usize,
 }
 
 fn mhc_source(k: &Mhc) -> Source {
-    let base = k.port.source(k.tune, Mhc::ENTRIES[k.kind_idx()]);
+    let mut src = k.port.source(k.tune, Mhc::ENTRIES[k.kind_idx()]);
+    if matches!(k.kind, MhcKind::PreMix(..)) {
+        src = with_cuda_define(src, "MHC_FAST_PRE", usize::from(k.fast_pre));
+        if matches!(k.kind, MhcKind::PreMix(_, _, Some(_), _)) {
+            let slots = if k.fast_pre { k.pre_slots } else { 1 };
+            src = with_cuda_define(src, "MHC_PRE_SLOTS", slots);
+        }
+    }
     let Some(mb) = k.min_blocks else {
-        return base;
+        return src;
     };
     let def = if matches!(k.kind, MhcKind::Sinkhorn(..)) {
         "MHC_SINKHORN_MIN_BLOCKS"
     } else {
         "MHC_MIX_MIN_BLOCKS"
     };
-    with_cuda_define(base, def, mb)
+    with_cuda_define(src, def, mb)
 }
 
 impl Mhc {
@@ -166,6 +177,8 @@ impl Mhc {
             self.bf16,
             self.tune,
             self.min_blocks,
+            self.fast_pre,
+            self.pre_slots,
         );
         match self.kind {
             MhcKind::Sinkhorn(iters, _, stride, off) => load_key((base, iters, stride, off)),
@@ -193,7 +206,13 @@ impl Mhc {
             port,
             tune,
             min_blocks,
+            fast_pre: true,
+            pre_slots: 1,
         }
+    }
+
+    fn pre_mix_vec8(&self, dim: usize) -> bool {
+        self.fast_pre && (self.bf16 & 9) == 9 && dim.is_multiple_of(8)
     }
 }
 
@@ -248,13 +267,15 @@ fn mhc_load(k: &Mhc, _: usize) -> Option<Load> {
             (n.div_ceil(256), 1.0, (n * 2) as f64, (n * 2) as f64, 8.0)
         }
         MhcKind::PreMix(dim, _, None, _) => {
-            (trip.loads, trip.stores, trip.float, trip.width) = (4.0, 1.0, 8.0, 4.0);
+            let v8 = k.pre_mix_vec8(dim);
+            let w = if v8 { 8 } else { 4 };
+            (trip.loads, trip.stores, trip.float, trip.width) = (4.0, 1.0, 8.0, w as f64);
             (
-                (r * (dim / 4)).div_ceil(256).max(1),
+                (r * (dim / w)).div_ceil(256).max(1),
                 1.0,
                 flag_bytes(m, 0, r * 4 * dim),
                 flag_bytes(m, 3, r * dim),
-                16.0,
+                if v8 { 32.0 } else { 16.0 },
             )
         }
         MhcKind::PreMix(dim, _, Some(_), _) => {
@@ -329,7 +350,9 @@ fn mhc_launches(k: &Mhc, step: &Step) -> Vec<Launch> {
                 Arg::value(hc),
                 Arg::count(*st),
             ],
-            (r * (dim / 4)).div_ceil(256).max(1),
+            (r * (*dim / if k.pre_mix_vec8(*dim) { 8 } else { 4 }))
+                .div_ceil(256)
+                .max(1),
         ),
     };
     let mut args: Vec<Arg> = (0..n_rd).map(|i| step.read(i)).collect();
@@ -556,8 +579,11 @@ fn propose_pre_mix(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<
         g_b,
         form_bf16(writable(end.form))?,
     ]);
-    let mb = MhcTune::at(&tree.knobs, plan_target(tree, rows)).mix_min_blocks();
-    let k = Mhc::tuned(
+    let mhc_t = MhcTune::at(&tree.knobs, plan_target(tree, rows));
+    let mb = mhc_t.mix_min_blocks();
+    let fast_pre = mhc_t.fast_pre() != 0;
+    let pre_slots = dim.div_ceil(4096).clamp(1, mhc_t.pre_slots());
+    let mut k = Mhc::tuned(
         tree,
         rows,
         mask,
@@ -565,6 +591,8 @@ fn propose_pre_mix(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<
         MhcKind::PreMix(dim, hc_eps, norm_eps, stride),
         mb,
     );
+    k.fast_pre = fast_pre;
+    k.pre_slots = pre_slots;
     let draft = match norm {
         Some((g, _)) => Draft::new(k, [hyper, scaled, g], rows * dim),
         None => Draft::new(k, [hyper, scaled], rows * dim),
