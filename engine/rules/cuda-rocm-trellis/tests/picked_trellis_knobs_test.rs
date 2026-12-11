@@ -19,7 +19,6 @@ const DIMS: [usize; 4] = [8, 4, 640, 256];
 fn cuda_platform() -> Platform {
     sm120("NVIDIA sm_120", 48, 273e9)
 }
-
 fn dev_with(platform: Platform, form_name: &str, bf16_out: bool, specs: &str) -> Device {
     let mut pins = Pins::default().pin("w", named(form_name).unwrap());
     if bf16_out {
@@ -37,7 +36,6 @@ fn dev_with(platform: Platform, form_name: &str, bf16_out: bool, specs: &str) ->
     dev.knobs = knobs;
     dev
 }
-
 fn preamble(step: &tessera_lower::Step) -> String {
     let Source::Fixed { text, .. } = step.kernel.source() else {
         panic!("expected fixed source");
@@ -45,7 +43,6 @@ fn preamble(step: &tessera_lower::Step) -> String {
     let cuda = text.0.iter().find(|s| s.contains("TESSERA_CUDA")).unwrap();
     cuda.split("#line 1 ").next().unwrap_or("").to_string()
 }
-
 fn ptr_steps(
     plat: &Platform,
     g: &Graph,
@@ -61,7 +58,6 @@ fn ptr_steps(
         .filter(|s| s.rule == "picked_trellis")
         .collect()
 }
-
 #[test]
 fn picked_knobs_lower() {
     let plat = cuda_platform();
@@ -127,7 +123,6 @@ fn picked_knobs_lower() {
         assert_eq!((ptr.len(), entry_of(&ptr[0])), (1, "ptr_k2_gen"), "{form}");
     }
 }
-
 type Spec = (
     &'static str,
     Option<&'static [u32]>,
@@ -136,7 +131,6 @@ type Spec = (
     &'static str,
     &'static str,
 );
-
 fn check_one(plat: &Platform, settings: &Settings, spec: Spec, rng: &mut Noise) {
     let (form, widths, [turned, repeat, bf16_out], [post, side, m_u32], want_entry, specs) = spec;
     let m = m_u32 as u64;
@@ -179,7 +173,6 @@ fn check_one(plat: &Platform, settings: &Settings, spec: Spec, rng: &mut Noise) 
         "{form} turned={turned} post={post} m={m} bf16={bf16_out} specs={specs}: cos={cos} max_abs={diff}"
     );
 }
-
 #[test]
 fn picked_splitk_parity() {
     let Some((settings, plat)) = live_cuda() else {
@@ -191,6 +184,7 @@ fn picked_splitk_parity() {
     let (k4, k2p) = ("trellis_k4_pmcgx", "trellis_k2_pmul1x");
     let (e3, e4) = ("ptr_k3_pmcgx_sk_t", "ptr_k4_pmcgx_sk_t");
     let (e2p, emx, eg) = ("ptr_k2_pmul1x_sk", "ptr_pmcgx_sk_t", "ptr_gen_sk");
+    let (k4m, e4m) = ("trellis_k4", "ptr_k4_mcg_sk");
     let (t, f) = (true, false);
     let sk5 = "split_k=5,evict=0,min_blocks=8,reduce_min_blocks=4";
     let (sk3, sk2) = ("split_k=3,evict=0", "split_k=2,gen_min_blocks=8");
@@ -199,14 +193,7 @@ fn picked_splitk_parity() {
         (k3, None, [t, f, f], [1, 2, 2], e3, "split_k=3"),
         (k3, None, [t, t, t], [0, 1, 1], e3, sk5),
         (k4, None, [t, t, f], [2, 1, 1], e4, "split_k=4"),
-        (
-            "trellis_k4",
-            None,
-            [t, t, f],
-            [0, 1, 1],
-            "ptr_k4_mcg_sk",
-            "split_k=2",
-        ),
+        (k4m, None, [t, t, f], [0, 1, 1], e4m, "split_k=2"),
         (k2p, None, [t, t, f], [0, 1, 1], e2p, "split_k=2"),
         (mx, W, [t, t, t], [0, 1, 1], emx, sk3),
         (mx, W, [f, t, f], [0, 1, 2], eg, sk2),
@@ -216,25 +203,24 @@ fn picked_splitk_parity() {
         check_one(&plat, &settings, spec, &mut rng);
     }
 }
-
 #[test]
 fn picked_auto_split_lower() {
     let sm120 = sm120("NVIDIA RTX PRO 6000 Blackwell", 188, 1792e9);
     let g_up = picked_trellis([256, 8, 8192, 1024], true, true, 0);
     let g_down = picked_trellis([256, 8, 1024, 8192], true, true, 0);
     let run = |p, g, rows, s| ptr_steps(p, g, "trellis_k2_mul1", rows, Compute::Bf16, s);
-    let up_auto = run(&sm120, &g_up, 1, "");
+    for rows in [1, 2] {
+        let up = run(&sm120, &g_up, rows, "");
+        assert_eq!(
+            (up.len(), entry_of(&up[0]), entry_of(&up[1])),
+            (2, "ptr_k2_mul1_sk", "ptr_split_reduce")
+        );
+        assert!(up[0].kernel.sizes()[3] >= 2);
+    }
     assert_eq!(
-        (up_auto.len(), entry_of(&up_auto[0]), entry_of(&up_auto[1])),
-        (2, "ptr_k2_mul1_sk", "ptr_split_reduce")
+        run(&sm120, &g_up, 1, "")[0].kernel.sizes(),
+        vec![8, 1024, 8192, 8]
     );
-    assert_eq!(up_auto[0].kernel.sizes(), vec![8, 1024, 8192, 8]);
-    let up_c2 = run(&sm120, &g_up, 2, "");
-    assert_eq!(
-        (up_c2.len(), entry_of(&up_c2[0]), entry_of(&up_c2[1])),
-        (2, "ptr_k2_mul1_sk", "ptr_split_reduce")
-    );
-    assert!(up_c2[0].kernel.sizes()[3] >= 2);
     let gb10 = cuda_platform();
     for (p, g, rows, s) in [
         (&gb10, &g_up, 2, ""),
@@ -245,7 +231,6 @@ fn picked_auto_split_lower() {
         assert_eq!((got.len(), entry_of(&got[0])), (1, "ptr_k2_mul1_t"));
     }
 }
-
 #[test]
 fn picked_k2_smem_lower() {
     let plat = cuda_platform();
@@ -276,7 +261,6 @@ fn picked_k2_smem_lower() {
         assert_eq!(pre(g, f, rows, sp), (want, smem));
     }
 }
-
 #[test]
 fn picked_book_prefill_parity() {
     let Some((settings, plat)) = live_cuda() else {
@@ -305,7 +289,6 @@ fn picked_book_prefill_parity() {
         }
     }
 }
-
 fn check_prefill(
     plat: &Platform,
     settings: &Settings,
@@ -352,7 +335,6 @@ fn check_prefill(
         "{tag} bm=64 vs 128"
     );
 }
-
 /// `key` at plan rows `rows` hits on `sm_120` alone.
 fn check_scope(
     g: &Graph,
@@ -372,7 +354,6 @@ fn check_scope(
         assert_eq!(f(&low(g, rows, &dev)), hit, "{spec}");
     }
 }
-
 #[test]
 fn picked_scoped_knobs() {
     let base = dev_with(cuda_platform(), "trellis_k3_pmcgx", false, "");
@@ -399,7 +380,6 @@ fn picked_scoped_knobs() {
     let key = "picked_trellis_decode:dual_ob_min_rows=1";
     check_scope(&g_dec, &dec_base, [1, 10], key, &dual);
 }
-
 #[test]
 fn picked_mix_no_rows() {
     let plat = cuda_platform();
@@ -430,7 +410,6 @@ fn picked_mix_no_rows() {
     let miss_chip = lower_mix(&["picked_trellis:pre_bm=128,rows=64..64,chip=sm_121"]);
     assert_eq!(miss_chip, base, "chip miss: {miss_chip}");
 }
-
 #[test]
 fn picked_k2_pf_spec() {
     let g = picked_trellis([128, 8, 2304, 1152], true, true, 0);

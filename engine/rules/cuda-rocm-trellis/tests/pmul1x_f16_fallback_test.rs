@@ -26,12 +26,10 @@ const OUT: usize = DIMS[3];
 fn cuda_sm120() -> Platform {
     sm120("cuda sm_120", 188, 1792e9)
 }
-
 fn rocm_gfx942() -> Platform {
     let ids = ["rocm", "gfx942", "rocm gfx942"];
     gpu_platform(ids, 304, 5300e9, [64 * 1024, 64 * 1024], false)
 }
-
 const FORCE_FP16: &str = "#define DTR_FORCE_FP16 1";
 
 /// Rule, entry and CUDA text of each fixed step.
@@ -44,7 +42,6 @@ fn cuda_texts(plan: &Plan) -> Vec<(&'static str, &'static str, String)> {
     }
     out
 }
-
 fn check_cuda_select(
     g: &tessera_graph::Graph,
     fnames: &[&str],
@@ -80,7 +77,6 @@ fn assert_declined(tag: &str, plan: &Plan, rules: &[&str], prefix: &str) {
         }
     }
 }
-
 /// Exact `fnames` plans decline `rules` and `prefix` entries.
 fn check_declined(
     plat: &Platform,
@@ -93,7 +89,6 @@ fn check_declined(
         assert_declined(&format!("{fname} rows={rows}"), &plan, rules, prefix);
     }
 }
-
 /// A Bf16 device on `plat` with `pins` and `knobs` set.
 fn bf16_dev(plat: &Platform, pins: Pins, knobs: &[(&str, u64)]) -> Device {
     let mut shape = Knobs::default();
@@ -109,7 +104,6 @@ fn bf16_dev(plat: &Platform, pins: Pins, knobs: &[(&str, u64)]) -> Device {
     };
     Device::default().on(plat.clone()).with(&recipe)
 }
-
 /// `x` times `w` transposed. `dims` is rows, in, out.
 fn ref_matmul(x: &[f32], w: &[f32], dims: [usize; 3]) -> Vec<f32> {
     let [m, inp, out] = dims;
@@ -125,7 +119,6 @@ fn ref_matmul(x: &[f32], w: &[f32], dims: [usize; 3]) -> Vec<f32> {
     }
     want
 }
-
 fn make_dense_weight(
     dims: [usize; 2],
     k2: u32,
@@ -142,7 +135,6 @@ fn make_dense_weight(
     let w_f32 = form.unpack_all(&bytes);
     (load, w_f32, Weight::Packed(load, bytes))
 }
-
 /// RmsNorm feeding two summed Matmuls, for fused dense prep.
 fn rms_pair() -> tessera_graph::Graph {
     let mut g = linear(&[Dim::bounded(Rows, 64)], 512, 256);
@@ -166,7 +158,6 @@ fn rms_pair() -> tessera_graph::Graph {
     g.entries[0].outputs[0].node = add_n(Op::Row(Row(vec![Stage::Add])), vec![mm1, mm2], old_mm.ty);
     g
 }
-
 #[test]
 fn dense_pmul1x_cuda_select() {
     let g = linear(&[Dim::bounded(Rows, 64)], 1024, 256);
@@ -191,7 +182,6 @@ fn dense_pmul1x_cuda_select() {
     let rules = ["trellis_mma", "trellis_turned"];
     check_declined(&rocm, &g, &fnames, (1, &rules, "rocm_"));
 }
-
 #[test]
 fn picked_pmul1x_cuda_select() {
     let g = picked_trellis([128, 8, 2304, 1152], true, true, 0);
@@ -210,14 +200,12 @@ fn picked_pmul1x_cuda_select() {
         check_declined(&cuda_sm120(), &g, &k2p5, (m, &rules, "ptr_"));
     }
 }
-
 fn assert_close(tag: &str, got: &[f32], want: &[f32], (max_off, min_cos): (f32, f32)) {
     assert_eq!(got.len(), want.len(), "{tag}");
     assert!(got.iter().all(|v| v.is_finite()), "{tag}: non-finite");
     let (off, cos) = (max_abs_diff(got, want), cosine_f32(got, want));
     assert!(off < max_off && cos > min_cos, "{tag}: off={off} cos={cos}");
 }
-
 #[test]
 fn half_width_codegen_parity() {
     let g = linear(&[Dim::bounded(Rows, 16)], 128, 128);
@@ -268,7 +256,6 @@ fn half_width_codegen_parity() {
         }
     }
 }
-
 fn run_dense_check(
     target: &Settings,
     g: &tessera_graph::Graph,
@@ -292,7 +279,6 @@ fn run_dense_check(
     let got = got[0].floats().unwrap();
     assert_close(load.name(), got, &want, (max_off, min_cos));
 }
-
 #[test]
 fn dense_pmul1x_exact_overflow() {
     let Some((target, _)) = live_cuda() else {
@@ -317,7 +303,6 @@ fn dense_pmul1x_exact_overflow() {
         }
     }
 }
-
 #[test]
 fn dense_pmul1x_cuda_parity() {
     let Some((target, _)) = live_cuda() else {
@@ -397,7 +382,6 @@ fn picked_pmul1x_cuda_parity() {
         }
     }
 }
-
 fn check_picked_prefill(bm: u64) {
     let Some((target, platform)) = live_cuda() else {
         return;
@@ -444,14 +428,12 @@ fn check_picked_prefill(bm: u64) {
         assert_close(fname, &gf, &wf, (max_off, min_cos));
     }
 }
-
 #[test]
 fn picked_prefill_parity() {
     for bm in [64, 128] {
         check_picked_prefill(bm);
     }
 }
-
 #[test]
 fn rotated_scoped_exact_declined() {
     let mut g = turned(&[Dim::bounded(Rows, 64)]);
@@ -474,7 +456,6 @@ fn rotated_scoped_exact_declined() {
         assert_declined(&tag, &low(&g, m, &dev), &["trellis_mma"], "dtr_");
     }
 }
-
 #[test]
 fn picked_prepack_abi_separation() {
     let cuda = cuda_sm120();
@@ -521,7 +502,6 @@ fn picked_prepack_abi_separation() {
         "{mix_fused:?}"
     );
 }
-
 #[test]
 fn dense_prepack_abi_separation() {
     let cuda = cuda_sm120();
@@ -563,7 +543,6 @@ fn dense_prepack_abi_separation() {
         assert!(new.iter().all(|&(e, _)| e != base), "{new:?}");
     }
 }
-
 #[test]
 fn mul1_f16_cuda() {
     let forms = ["k4", "k5", "k6"].map(|k| format!("trellis_{k}_mul1_f16"));
@@ -661,7 +640,6 @@ fn mul1_f16_cuda() {
         }
     }
 }
-
 #[test]
 fn dense_f16_mx8_knob() {
     let cuda = cuda_sm120();

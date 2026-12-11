@@ -1,5 +1,4 @@
 use super::prep_fuse::{prep_fuse_cuda, prep_fuse_rocm};
-use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, F16, Graph, NodeId, Op, PathSeg, Row, Stage, TensorType};
 use tessera_interp::{Tensor, run};
@@ -8,9 +7,8 @@ use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Device, Pins, Site, Weight, lower};
 use tessera_mem::trellis;
-use tessera_rule_cases::testing::trellis::push_weight;
+use tessera_rule_cases::testing::trellis::{live_cuda, push_weight};
 use tessera_run::open;
-use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::with_bf16_x;
 use tessera_testkit::graphs::{linear, push_node};
 use tessera_testkit::x_pair;
@@ -132,22 +130,10 @@ fn fuse_test_graph(kind: u8, k: u64, h: u64) -> Graph {
 
 type FuseCase = (u8, usize, usize, u64, &'static str, bool, bool, bool);
 
-fn check_prep_fuse(backend: Backend, cases: &[FuseCase], min_cos: f32) {
-    if picked() != Some(backend) {
-        return;
-    }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(backend)) else {
+fn check_prep_fuse(cases: &[FuseCase], min_cos: f32) {
+    let Some((settings, platform)) = live_cuda() else {
         return;
     };
-    let rows = [Dim::bounded(Rows, 2048)];
-    let probe = lower(
-        &linear(&rows, 64, 64),
-        0,
-        &[(Rows, 1)],
-        &Device::guess(&settings),
-    )
-    .unwrap();
-    let platform = open(probe, &settings).unwrap().platform();
     let tr_form = named("trellis_k4_rot").unwrap();
     let mut rng = Noise(0xF05E_2B8B);
     for &(kind, k, h, m, expect_prep, absorbs_norm, x_bf16, y_bf16) in cases {
@@ -174,20 +160,11 @@ fn check_prep_fuse(backend: Backend, cases: &[FuseCase], min_cos: f32) {
             prep_count, 1,
             "kind={kind} m={m}: expected 1 {expect_prep} in {names:?}"
         );
-        if absorbs_norm {
-            assert!(
-                names
-                    .iter()
-                    .all(|&n| !n.contains("block_norm") && !n.contains("block_layer")),
-                "kind={kind} m={m}: unfused norm in {names:?}"
-            );
-            assert!(
-                names.iter().all(|&n| {
-                    n != "trellis_prep_f16" && n != "trellis_prep" && n != "rocm_trellis_prep"
-                }),
-                "kind={kind} m={m}: unfused prep in {names:?}"
-            );
-        }
+        let preps = ["trellis_prep_f16", "trellis_prep", "rocm_trellis_prep"];
+        let unfused =
+            |n: &&str| n.contains("block_norm") || n.contains("block_layer") || preps.contains(n);
+        let bad = absorbs_norm && names.iter().any(unfused);
+        assert!(!bad, "kind={kind} m={m}: unfused norm or prep in {names:?}");
         let mut ws = Vec::new();
         let mut packed: Vec<(usize, Weight)> = Vec::new();
         for (i, w) in g.weights.iter().enumerate() {
@@ -246,7 +223,6 @@ fn prep_fuse_entries() {
 #[test]
 fn cuda_fuse_parity() {
     check_prep_fuse(
-        Backend::Cuda,
         &[
             (0, 512, 1024, 47, "trellis_prep_pair", false, false, false),
             (0, 512, 1024, 65, "trellis_prep_pair", false, false, false),
@@ -261,7 +237,6 @@ fn cuda_fuse_parity() {
         0.99999,
     );
     check_prep_fuse(
-        Backend::Cuda,
         &[
             (0, 2048, 1024, 768, "trellis_prep_rms2", true, true, true),
             (1, 2048, 1024, 768, "trellis_prep_ln", true, true, false),

@@ -22,7 +22,6 @@ const DIMS: [usize; 4] = [8, 4, 256, 256];
 fn cuda_platform() -> Platform {
     sm120("NVIDIA sm_120", 188, 1792e9)
 }
-
 fn picked_plan(
     platform: &Platform,
     compute: Compute,
@@ -46,7 +45,6 @@ fn picked_plan(
     }
     plan
 }
-
 fn last_picked(plan: &Plan) -> &'static str {
     entry_of(
         plan.steps
@@ -55,7 +53,6 @@ fn last_picked(plan: &Plan) -> &'static str {
             .unwrap(),
     )
 }
-
 #[test]
 fn cuda_picked_trellis_selection() {
     let cuda = cuda_platform();
@@ -89,7 +86,6 @@ fn cuda_picked_trellis_selection() {
         assert!(!r.has_fallbacks(), "{fname}: {}", r.format(10));
     }
 }
-
 fn picked_softcap_graph(dims: [u64; 4], repeat: bool, post: u32, cap: f32) -> Graph {
     let mut g = picked_trellis(dims, true, repeat, 0);
     let cur = g.entries[0].outputs[0].node;
@@ -128,7 +124,6 @@ fn picked_softcap_graph(dims: [u64; 4], repeat: bool, post: u32, cap: f32) -> Gr
     g.entries[0].outputs[0].node = out;
     g
 }
-
 #[test]
 fn cuda_picked_softcap_selection() {
     let cuda = cuda_platform();
@@ -151,7 +146,6 @@ fn cuda_picked_softcap_selection() {
         }
     }
 }
-
 #[test]
 fn cuda_picked_prefill_selection() {
     let (cuda, k4p) = (cuda_platform(), "trellis_k4_pmul1x");
@@ -189,7 +183,6 @@ fn cuda_picked_prefill_selection() {
         assert!(!r.has_fallbacks(), "{fname} m={m}: {}", r.format(10));
     }
 }
-
 #[test]
 fn cuda_prefill_sm_fallback() {
     let g = picked_trellis([128, 8, 2304, 1152], true, true, 0);
@@ -202,7 +195,6 @@ fn cuda_prefill_sm_fallback() {
         assert_eq!(got, vec!["ptr_group", "ptr_pf4_pmcgx_t"], "arch={arch}");
     }
 }
-
 #[test]
 fn cuda_prefill_exact_override() {
     let cuda = cuda_platform();
@@ -225,7 +217,6 @@ fn cuda_prefill_exact_override() {
         "per-Matmul Exact override inside Bf16 graph must skip picked_trellis_prefill"
     );
 }
-
 fn moe_mix_graph(experts: usize, top_k: usize, mix_axis: u32, bf16_x: bool, bf16_w: bool) -> Graph {
     let spec = MoeSpec {
         bf16_io: bf16_x,
@@ -236,7 +227,6 @@ fn moe_mix_graph(experts: usize, top_k: usize, mix_axis: u32, bf16_x: bool, bf16
     };
     moe_graph(spec, None)
 }
-
 #[test]
 fn cuda_prefill_mix_axis0() {
     let cuda = cuda_platform();
@@ -367,7 +357,6 @@ fn cuda_prefill_mix_axis0() {
     .sqrt();
     assert!(cosine_f32(&got_512, want_v) >= 0.999 && (0.92..=1.08).contains(&ratio));
 }
-
 #[test]
 fn cuda_picked_trellis_parity() {
     let Some((settings, platform)) = live_cuda() else {
@@ -492,7 +481,6 @@ fn cuda_picked_trellis_parity() {
         check(case, &g, 8, Some(want_entry), &mut rng);
     }
 }
-
 #[test]
 fn cuda_picked_group_shared() {
     let (cuda, form) = (cuda_platform(), named("trellis_mix_pmcgx").unwrap());
