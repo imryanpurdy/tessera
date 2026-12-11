@@ -77,3 +77,9 @@ fn narrow_tiles_compile_gate() {
 fn bf16_floor_gap() {
     harness::bf16_floor_gap();
 }
+
+/// Narrow short-K Coop shapes stay on GEMV.
+#[test]
+fn gemv_narrow_coop_lowering() {
+    harness::gemv_narrow_coop_lowering();
+}
