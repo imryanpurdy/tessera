@@ -543,8 +543,8 @@ pub(crate) fn offered(f: &File, shard: &Shard) -> Vec<Slice> {
     }
     // Each matrix's stored parts, then codebook-named codes.
     let parts = [
-        "record", "checksum", "trellis", "rows", "suh", "svh", "fp8", "scale", "q4", "s4", "q2",
-        "s2", "e8m0", "bf16", "fp32",
+        "record", "checksum", "trellis", "rows", "suh", "svh", "fp8", "scale", "q8", "s8", "q4",
+        "s4", "q2", "s2", "e8m0", "bf16", "fp32",
     ];
     let part = |n: &str| {
         n.rsplit_once('.').is_some_and(|(stem, end)| {

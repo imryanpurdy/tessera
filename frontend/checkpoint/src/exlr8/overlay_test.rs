@@ -677,6 +677,11 @@ fn check_int8(dir: &Path) {
     write(&dir.join("dense/exlr8-vocab.safetensors"), &[]);
     let release = Release::open(dir);
     let (slices, file) = (release.slices(), File::open(&layer).unwrap());
+    assert!(
+        slices
+            .iter()
+            .all(|s| !s.name.ends_with(".q8") && !s.name.ends_with(".s8"))
+    );
     let forms: [&dyn Form; 3] = [&INT8_G64, &Q8_0, &INT8_G64];
     for (((name, [_, inp, _], _), w), form) in mats.iter().zip(&want).zip(forms) {
         let full = format!("model.layers.0.{name}.weight");
