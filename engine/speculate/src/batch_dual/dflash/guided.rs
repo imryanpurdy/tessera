@@ -55,10 +55,11 @@ impl<'a> Round<'a, DFlash<'a>> {
         for (i, mut seq) in ready.into_iter().enumerate() {
             let (pos0, tap_start) = (seq.pos, seq.pos.max(seq.d.d_base));
             let commit = usize::from(tap_start == pos0);
-            let mut sampler =
-                seq.d.sampler.take().unwrap_or_else(|| {
-                    Sampler::of(&seq.request).with_gumbel(self.core.gumbel_coupled)
-                });
+            let mut sampler = seq.d.sampler.take().unwrap_or_else(|| {
+                Sampler::of(&seq.request)
+                    .with_gumbel(self.core.gumbel_coupled)
+                    .with_draft_temp_cap(self.core.draft_temp_cap())
+            });
             let anchor = if dev_greedy {
                 (ids[i], None)
             } else if let Some(g) = &seq.d.guided {

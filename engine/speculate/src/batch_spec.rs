@@ -62,6 +62,7 @@ pub struct BatchCore<'a> {
     pub(crate) pool: [usize; 2],
     pub(crate) suffix: SuffixCfg,
     pub(crate) gumbel_coupled: bool,
+    pub(crate) draft_temp_cap_milli: usize,
     pub hash: u32,
     pub load: LoadGauge,
     visual_reuse: bool,
@@ -105,6 +106,7 @@ impl<'a> BatchCore<'a> {
             pool: [200, 200],
             suffix: SuffixCfg::default(),
             gumbel_coupled: false,
+            draft_temp_cap_milli: 0,
             hash: FNV_SEED,
             load: LoadGauge::default(),
             visual_reuse: false,
@@ -121,6 +123,11 @@ impl<'a> BatchCore<'a> {
             self.free.clear();
         }
         true
+    }
+
+    /// Optional proposal temperature cap (`T_draft = min(T_target, cap)`).
+    pub(crate) fn draft_temp_cap(&self) -> Option<f32> {
+        tuned::draft_temp_cap_of(self.draft_temp_cap_milli)
     }
 
     /// Lowers the ring slack to `slack` for kept tails.

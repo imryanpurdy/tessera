@@ -1,5 +1,6 @@
 //! Exact 0-TV Dirac suffix verification and high-M scaling tests.
 
+use crate::testing::helpers::{assert_chi2, prob};
 use crate::testing::{open_dflash, spec_events, target_spec};
 use tessera_engine::comm::{Reader, Writer};
 use tessera_engine::testing::{collect_ids, gen_ids, host_settings, open_target, req};
@@ -12,25 +13,6 @@ use tessera_speculate::{CostModel, SpecLen, Speculate};
 use tessera_speculate_core::suffix::{SuffixCfg, SuffixState};
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
-
-fn prob(p: &Weights, id: u32) -> f64 {
-    let d = p.drawn(id, 0.0);
-    d.held as f64 / d.total as f64
-}
-
-fn assert_chi2(label: &str, counts: &[usize], n: usize, p: &Weights) {
-    let mut chi2 = 0.0f64;
-    for (id, &c) in counts.iter().enumerate() {
-        let pr = prob(p, id as u32);
-        if pr == 0.0 {
-            assert_eq!(c, 0, "{label}: nonzero count on zero-prob token {id}");
-        } else {
-            let exp = pr * n as f64;
-            chi2 += (c as f64 - exp).powi(2) / exp;
-        }
-    }
-    assert!(chi2 < 24.32, "{label}: chi2={chi2:.2}");
-}
 
 /// Runs exact 0-TV Dirac, high-M scaling, and end-to-end suffix checks.
 pub(super) fn run_dirac_checks() {

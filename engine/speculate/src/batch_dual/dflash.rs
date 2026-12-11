@@ -555,7 +555,9 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
     }
 
     fn sampler(r: &Round<'a, Self>, request: &Request) -> Sampler {
-        Sampler::of(request).with_gumbel(r.core.gumbel_coupled)
+        Sampler::of(request)
+            .with_gumbel(r.core.gumbel_coupled)
+            .with_draft_temp_cap(r.core.draft_temp_cap())
     }
 
     fn feed(r: &mut Round<'a, Self>, s: &Packed<DFlashPre>, taps: Option<&TapsBuf>) -> Res<()> {
@@ -658,7 +660,9 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         if early.is_some() || (r.core.target.rank().is_none() && cancelled) {
             return Ok(None);
         }
-        let sampler = sampler.with_gumbel(r.core.gumbel_coupled);
+        let sampler = sampler
+            .with_gumbel(r.core.gumbel_coupled)
+            .with_draft_temp_cap(r.core.draft_temp_cap());
         let (block, ctx, chunk) = (r.draft.block, r.draft.draft_ctx, r.core.prefill_chunk);
         let window = r.draft.drafter.sliding_window();
         let d_base =

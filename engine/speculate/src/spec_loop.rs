@@ -15,7 +15,7 @@ macro_rules! spec_entry {
     (
         $ty:ty,
         $policy:ty,
-        $field:ident $(=> $setter:ident)? $(, gumbel = $gumbel:ident)?,
+        $field:ident $(=> $setter:ident)? $(, gumbel = $gumbel:ident $(, draft_temp_cap = $cap:ident)?)?,
         |$this:ident, $target:ident, $req:ident, $p:ident, $emit:ident| $body:expr
     ) => {
         impl<'a> $ty {
@@ -63,11 +63,17 @@ macro_rules! spec_entry {
                 let $p = $this.$field.fresh();
                 #[allow(unused_mut, unused_assignments)]
                 let mut gumbel = false;
-                $(gumbel = $this.$gumbel;)?
+                #[allow(unused_mut, unused_assignments)]
+                let mut draft_temp_cap = None;
+                $(
+                    gumbel = $this.$gumbel;
+                    $(draft_temp_cap = $this.$cap;)?
+                )?
                 let mut $req = $crate::solo::SpecReq {
                     request,
                     chunk: $this.prefill_chunk,
                     gumbel,
+                    draft_temp_cap,
                 };
                 $this.target.settle()?;
                 if !$crate::solo::start_req($this.target, &mut $req, emit, |w| $p.encode(w))? {

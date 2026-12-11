@@ -62,18 +62,29 @@ pub struct GumbelKey {
     pub think_phase: Option<(ThinkPhase, PhaseState)>,
     pub seed: u64,
     pub pos: u64,
+    /// Optional cap on drafter proposal temperature (`T_draft = min(T_target, cap)`).
+    pub draft_temp_cap: Option<f32>,
 }
 
 impl GumbelKey {
-    /// Temperature for the given `inside` think phase.
+    /// Target temperature for the given `inside` think phase.
     pub fn temp_for(&self, inside: bool) -> f32 {
         self.sampling.temp_for(inside)
     }
 
-    /// Active temperature at the start of this draft.
+    /// Active target temperature at the start of this draft.
     pub fn active_temp(&self) -> f32 {
-        self.sampling
-            .temp_for(self.think_phase.is_some_and(|(_, s)| s.inside))
+        self.temp_for(self.think_phase.is_some_and(|(_, s)| s.inside))
+    }
+
+    /// Proposal temperature for the given `inside` think phase, applying `draft_temp_cap`.
+    pub fn draft_temp_for(&self, inside: bool) -> f32 {
+        self.sampling.draft_temp_for(inside, self.draft_temp_cap)
+    }
+
+    /// Active proposal temperature at the start of this draft.
+    pub fn active_draft_temp(&self) -> f32 {
+        self.draft_temp_for(self.think_phase.is_some_and(|(_, s)| s.inside))
     }
 }
 
@@ -189,8 +200,9 @@ fn draw_logits(
             for slot in 0..n {
                 scratch.clear();
                 scratch.extend_from_slice(&logits[slot * vocab..(slot + 1) * vocab]);
+                let draft_temp = k.draft_temp_for(sampler.in_think());
                 let id = sampler
-                    .weights(scratch, None, &[])
+                    .weights_with_temp(draft_temp, scratch, None, &[])
                     .draw_gumbel(k.seed, k.pos.wrapping_add(slot as u64));
                 sampler.saw(&[id]);
                 out.push(id);
@@ -239,7 +251,7 @@ fn walk_lattice(
             if !max_v.is_finite() {
                 break;
             }
-            let temp = gk.temp_for(phase.is_some_and(|(_, s)| s.inside));
+            let temp = gk.draft_temp_for(phase.is_some_and(|(_, s)| s.inside));
             if temp > 0.0 {
                 best = pick_lattice_slot(ids, row, max_v, gk, temp, slot);
             }

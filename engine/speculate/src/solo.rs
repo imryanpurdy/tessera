@@ -15,6 +15,8 @@ use tessera_speculate_core::guided::{GuidedSeq, MAX_FF_BLOCK};
 const SPEC_REQ_TAG: u32 = 1;
 /// Wire tag identifying an SPMD Gumbel-coupled request header.
 const SPEC_REQ_GUMBEL_TAG: u32 = 2;
+/// Wire tag identifying an SPMD speculative request header with `draft_temp_cap`.
+const SPEC_REQ_CAP_TAG: u32 = 3;
 
 /// Rounds between cross-rank FNV-1a determinism and stop checks.
 const SYNC_EVERY: usize = 64;
@@ -45,11 +47,12 @@ pub(crate) fn span(
     }
 }
 
-/// Speculative request paired with chunk limit and coupling mode.
+/// Speculative request with chunk limit, coupling, and temperature cap.
 pub(crate) struct SpecReq {
     pub(crate) request: Request,
     pub(crate) chunk: Option<usize>,
     pub(crate) gumbel: bool,
+    pub(crate) draft_temp_cap: Option<f32>,
 }
 
 /// Mapped context limit for slot zero on fixed-pool paged targets.
@@ -96,12 +99,19 @@ pub(crate) fn start_req(
     if target.rank() == Some(0) {
         let patches = target.lanes().map(Lanes::pending).unwrap_or_default();
         let mut w = Writer(Vec::new());
-        let tag = if spec_req.gumbel {
-            SPEC_REQ_GUMBEL_TAG
+        if let Some(cap) = spec_req.draft_temp_cap {
+            w.u32(SPEC_REQ_CAP_TAG)
+                .u32(spec_req.chunk.unwrap_or(0) as u32)
+                .u32(u32::from(spec_req.gumbel))
+                .u32(cap.to_bits());
         } else {
-            SPEC_REQ_TAG
-        };
-        w.u32(tag).u32(spec_req.chunk.unwrap_or(0) as u32);
+            let tag = if spec_req.gumbel {
+                SPEC_REQ_GUMBEL_TAG
+            } else {
+                SPEC_REQ_TAG
+            };
+            w.u32(tag).u32(spec_req.chunk.unwrap_or(0) as u32);
+        }
         request.encode(&mut w);
         encode_patches(&mut w, &patches);
         extra(&mut w);
@@ -118,12 +128,20 @@ fn decode_req<T>(
 ) -> Option<DecodedReq<T>> {
     let mut r = Reader(bytes);
     let tag = r.u32()?;
-    let gumbel = match tag {
-        SPEC_REQ_TAG => false,
-        SPEC_REQ_GUMBEL_TAG => true,
+    let (chunk, gumbel, draft_temp_cap) = match tag {
+        SPEC_REQ_TAG => (r.u32()? as usize, false, None),
+        SPEC_REQ_GUMBEL_TAG => (r.u32()? as usize, true, None),
+        SPEC_REQ_CAP_TAG => {
+            let chunk = r.u32()? as usize;
+            let gumbel = r.u32()? != 0;
+            let cap = f32::from_bits(r.u32()?);
+            if !cap.is_finite() || cap < 0.0 {
+                return None;
+            }
+            (chunk, gumbel, Some(cap))
+        }
         _ => return None,
     };
-    let chunk = r.u32()? as usize;
     let request = Request::decode(&mut r)?;
     let patches = decode_patches(&mut r)?;
     let policy = extra(&mut r)?;
@@ -131,6 +149,7 @@ fn decode_req<T>(
         request,
         chunk: (chunk > 0).then_some(chunk),
         gumbel,
+        draft_temp_cap,
     };
     r.is_empty().then_some((req, patches, policy))
 }
@@ -278,7 +297,9 @@ pub(crate) fn run_solo<D: SoloDraft>(
         sim_emitted: 0,
         stopped: false,
         hash: FNV_SEED,
-        sampler: Sampler::of(&request).with_gumbel(spec_req.gumbel),
+        sampler: Sampler::of(&request)
+            .with_gumbel(spec_req.gumbel)
+            .with_draft_temp_cap(spec_req.draft_temp_cap),
     };
     let sampling = !request.fast_greedy();
     let mut prompt = std::mem::take(&mut request.tokens);

@@ -92,8 +92,14 @@ impl SuffixCfg {
         });
     }
 
-    /// Encodes batch policy header with suffix thresholds and `gumbel` flag.
-    pub fn encode_batch(self, w: &mut Writer, head: [usize; 6], gumbel: bool) {
+    /// Encodes batch policy header, suffix thresholds, `gumbel`, and cap.
+    pub fn encode_batch(
+        self,
+        w: &mut Writer,
+        head: [usize; 6],
+        gumbel: bool,
+        draft_temp_cap_milli: usize,
+    ) {
         let [a, b, c, d, e, f] = head;
         let def = Self::default_bypass(self.max_k);
         let ext = [
@@ -107,9 +113,12 @@ impl SuffixCfg {
             self.max_k,
             usize::from(gumbel),
             self.bypass_min,
+            draft_temp_cap_milli,
         ]
         .map(|v| v as u64);
-        let len = if self.bypass_min != def {
+        let len = if draft_temp_cap_milli != 0 {
+            11
+        } else if self.bypass_min != def {
             10
         } else if gumbel {
             9
@@ -119,17 +128,18 @@ impl SuffixCfg {
         w.u64s(&ext[..len]);
     }
 
-    /// Decodes batch policy header, suffix thresholds, and `gumbel` flag.
-    pub fn decode_batch(r: &mut Reader) -> Option<([usize; 6], Self, bool)> {
+    /// Decodes batch policy header, suffix thresholds, `gumbel`, and cap.
+    pub fn decode_batch(r: &mut Reader) -> Option<([usize; 6], Self, bool, usize)> {
         let raw = r.u64s()?;
         let [a, b, c, d, e, f, min_len, max_k] = <[u64; 8]>::try_from(raw.get(..8)?)
             .ok()?
             .map(|v| v as usize);
         let def = Self::default_bypass(max_k);
-        let (gumbel, bypass_min) = match raw.len() {
-            8 => (false, def),
-            9 => (raw[8] != 0, def),
-            10 => (raw[8] != 0, raw[9] as usize),
+        let (gumbel, bypass_min, draft_temp_cap_milli) = match raw.len() {
+            8 => (false, def, 0),
+            9 => (raw[8] != 0, def, 0),
+            10 => (raw[8] != 0, raw[9] as usize, 0),
+            11 => (raw[8] != 0, raw[9] as usize, raw[10] as usize),
             _ => return None,
         };
         Some((
@@ -140,6 +150,7 @@ impl SuffixCfg {
                 bypass_min,
             },
             gumbel,
+            draft_temp_cap_milli,
         ))
     }
 

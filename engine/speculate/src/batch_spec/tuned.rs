@@ -25,6 +25,8 @@ tessera_registry::knob_table! {
     suffix_bypass = SuffixCfg::DEFAULT_BYPASS, knob 0..=64;
     prefill_slices = DEFAULT_SLICES, knob 1..=64;
     gumbel_coupled = 0, knob 0..=1;
+    // Gumbel draft temp cap in millitemps (0 = off).
+    draft_temp_cap = 0, knob 0..=10_000;
     dflash_overlap = 1, knob 0..=1;
     ttt_lr = 0, knob 0..=10_000;
     ttt_every = TTT_EVERY, knob 1..=256;
@@ -37,6 +39,11 @@ tessera_registry::knob_table! {
 
 /// Reads `kernel:name` from the recipe of the target.
 pub(crate) type Knob<'k> = &'k dyn Fn(&str, &str) -> Option<usize>;
+
+/// Converts `spec:draft_temp_cap` millitemps (`0` = disabled, `500` = `0.5`) to `Option<f32>`.
+pub(crate) fn draft_temp_cap_of(milli: usize) -> Option<f32> {
+    (milli > 0).then_some(milli as f32 / 1000.0)
+}
 
 impl BatchCore<'_> {
     /// Takes the prefill chunk, KV pool and admit knobs.
@@ -57,6 +64,7 @@ impl BatchCore<'_> {
         }
         self.suffix = SuffixCfg::from_knob(knob);
         self.gumbel_coupled = knob("spec", "gumbel_coupled").unwrap_or(0) != 0;
+        self.draft_temp_cap_milli = knob("spec", "draft_temp_cap").unwrap_or(0);
     }
 
     /// `pages` grown by `kv:grow_percent`, doubled by default.
@@ -98,6 +106,8 @@ pub(crate) struct Policy {
     pub probe: usize,
     pub suffix: SuffixCfg,
     pub gumbel: bool,
+    /// Optional proposal temperature cap in millitemps (`0` = disabled).
+    pub draft_temp_cap_milli: usize,
 }
 
 impl Policy {
@@ -113,6 +123,7 @@ impl Policy {
             probe,
             suffix: core.suffix,
             gumbel: core.gumbel_coupled,
+            draft_temp_cap_milli: core.draft_temp_cap_milli,
         }
     }
 
@@ -129,6 +140,7 @@ impl Policy {
         core.pool = self.pool;
         core.suffix = self.suffix;
         core.gumbel_coupled = self.gumbel;
+        core.draft_temp_cap_milli = self.draft_temp_cap_milli;
     }
 
     pub(crate) fn encode(&self, w: &mut Writer) {
@@ -141,11 +153,13 @@ impl Policy {
             self.lone.near,
             self.probe,
         ];
-        self.suffix.encode_batch(w, head, self.gumbel);
+        self.suffix
+            .encode_batch(w, head, self.gumbel, self.draft_temp_cap_milli);
     }
 
     pub(crate) fn decode(r: &mut Reader) -> Option<Self> {
-        let ([chunk, grow, keep, least, near, probe], suffix, gumbel) = SuffixCfg::decode_batch(r)?;
+        let ([chunk, grow, keep, least, near, probe], suffix, gumbel, draft_temp_cap_milli) =
+            SuffixCfg::decode_batch(r)?;
         Some(Self {
             chunk,
             pool: [grow, keep],
@@ -153,6 +167,7 @@ impl Policy {
             probe,
             suffix,
             gumbel,
+            draft_temp_cap_milli,
         })
     }
 }

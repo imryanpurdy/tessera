@@ -46,6 +46,11 @@ fn knobs_set_policies() {
         let set = |_: &str, name: &str| (name != "keep_percent").then_some(150);
         core.tune(&set);
         assert_eq!(probe(core), (150, [150, 200], true));
+        assert_eq!(core.draft_temp_cap_milli, 150);
+        assert_eq!(core.draft_temp_cap(), Some(0.15));
+        core.tune(&|_, _| None);
+        assert_eq!(core.draft_temp_cap_milli, 0);
+        assert_eq!(core.draft_temp_cap(), None);
         let mode = lone(&set);
         assert_eq!((mode.promote(ONE, 149), mode.tail(150)), (false, true));
     });
@@ -64,10 +69,20 @@ fn policy_sends_depth_probe() {
             bypass_min: 7,
         },
         gumbel: false,
+        draft_temp_cap_milli: 0,
     };
     let mut w = Writer(Vec::new());
     sent.encode(&mut w);
     assert_eq!(Policy::decode(&mut Reader(&w.0)), Some(sent));
+    let capped = Policy {
+        gumbel: true,
+        draft_temp_cap_milli: 500,
+        ..sent
+    };
+    let mut wc = Writer(Vec::new());
+    capped.encode(&mut wc);
+    assert_eq!(Policy::decode(&mut Reader(&wc.0)), Some(capped));
+    assert_eq!(wc.0.len(), w.0.len() + 8);
     let round = encode_round(9, &[1], &[], None, sent, &[]);
     assert!(decode_told(&round, decode_round).unwrap().is_some());
     let cut = decode_told(&round[..round.len() - 1], decode_round);

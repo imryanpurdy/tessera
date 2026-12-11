@@ -1,5 +1,6 @@
 //! DFlash speculative decoding over a target and drafter.
 
+use crate::batch_spec::tuned::draft_temp_cap_of;
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::{run_dflash_req, spec_entry};
 use crate::suffix::{MtpPolicy, SuffixCfg};
@@ -13,6 +14,7 @@ pub struct Speculate<'a> {
     policy: MtpPolicy,
     prefill_chunk: Option<usize>,
     gumbel_coupled: bool,
+    draft_temp_cap: Option<f32>,
     dflash_overlap: bool,
 }
 
@@ -34,6 +36,7 @@ impl<'a> Speculate<'a> {
             },
             prefill_chunk: None,
             gumbel_coupled: false,
+            draft_temp_cap: None,
             dflash_overlap: true,
         })
     }
@@ -48,6 +51,7 @@ impl<'a> Speculate<'a> {
     pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
         self.policy.suffix = SuffixCfg::from_knob(&knob);
         self.gumbel_coupled = knob("spec", "gumbel_coupled").unwrap_or(0) != 0;
+        self.draft_temp_cap = draft_temp_cap_of(knob("spec", "draft_temp_cap").unwrap_or(0));
         self.dflash_overlap = knob("spec", "dflash_overlap").unwrap_or(1) != 0;
         self
     }
@@ -58,6 +62,7 @@ spec_entry!(
     MtpPolicy,
     policy,
     gumbel = gumbel_coupled,
+    draft_temp_cap = draft_temp_cap,
     |s, t, req, pol, emit| {
         let (sp, ov) = (&mut s.policy.spec, s.dflash_overlap);
         run_dflash_req(t, s.drafter, sp, req, (pol, ov), emit)

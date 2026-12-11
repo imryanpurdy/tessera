@@ -350,7 +350,8 @@ fn gumbel_probs(
     backbone: Option<u32>,
 ) -> Vec<(u32, f64, usize)> {
     let mut buf = row.to_vec();
-    let w = Sampler::new(key.sampling).weights_with_temp(key.active_temp(), &mut buf, None, &[]);
+    let temp = key.active_draft_temp();
+    let w = Sampler::new(key.sampling).weights_with_temp(temp, &mut buf, None, &[]);
     let mut scored: Vec<(u32, f64)> = w
         .fixed_weights()
         .filter(|&(_, q)| q > 0)
@@ -360,7 +361,6 @@ fn gumbel_probs(
         return Vec::new();
     }
     scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let temp = key.active_temp();
     let tau_eff = if temp.is_finite() && temp > 0.0 {
         (tau / temp).clamp(0.05, 10.0)
     } else {

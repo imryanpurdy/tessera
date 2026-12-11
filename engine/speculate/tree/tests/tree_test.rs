@@ -159,12 +159,14 @@ fn gumbel_exact_parity() {
     let prop = ResidualTree::sample_wor(0, &sub_q, 3, &[0.1, 0.5, 0.0]).unwrap();
     let sub_r = verify_residual(&prop, &vec![sub_t; 4], &[0.5; 4]).unwrap();
     assert_eq!(sub_r.accepted_tokens, vec![2]);
-    let k1 = GumbelKey {
-        sampling: samp(1.0, 1.0, 1, 0.0, 0),
+    let gk = |sampling, seed, draft_temp_cap| GumbelKey {
+        sampling,
         think_phase: None,
-        seed: 0,
+        seed,
         pos: 0,
+        draft_temp_cap,
     };
+    let k1 = gk(samp(1.0, 1.0, 1, 0.0, 0), 0, None);
     assert_eq!(
         build_gumbel(
             9,
@@ -178,17 +180,11 @@ fn gumbel_exact_parity() {
         0
     );
     let s2 = samp(1.0, 1.0, 0, 0.0, 0);
-    let k2 = GumbelKey {
-        sampling: s2,
-        think_phase: None,
-        seed: 0,
-        pos: 0,
-    };
     let t2 = build_gumbel(
         9,
         &[0.0, -3.485_339],
         2,
-        k2,
+        gk(s2, 0, None),
         None,
         &TreeConfig::budgeted(2, 2),
     );
@@ -200,38 +196,38 @@ fn gumbel_exact_parity() {
             .draw_row(&mut row2, None, &[])
     );
     let sampling = samp(0.8, 0.95, 6, 0.02, 42);
-    let key = GumbelKey {
-        sampling,
-        think_phase: None,
-        seed: 42,
-        pos: 0,
-    };
-    let gtree = build_gumbel(0, &draft, vocab, key, None, &cfg);
     let trows = [
         [2.0f32, 2.1, 1.3, 0.5, -0.1, -0.6, -1.0, -1.5],
         [1.9, 2.0, 1.5, 0.2, -0.3, -0.8, -1.2, -1.6],
         [1.6, 1.8, 2.1, 0.4, -0.2, -0.7, -1.0, -1.4],
         [1.0, 1.1, 1.2, 1.3, 0.0, -0.5, -0.9, -1.3],
     ];
-    let mut tlog: Vec<f32> = gtree
-        .depths()
-        .iter()
-        .flat_map(|&d| trows[usize::from(d).min(3)])
-        .collect();
-    let (mut st, mut sa) = (
-        Sampler::new(sampling).with_gumbel(true),
-        Sampler::new(sampling).with_gumbel(true),
-    );
-    let res: SampledVerify =
-        verify_gumbel(&gtree, &mut tlog, vocab, &mut st, &[], 0, Some(2)).unwrap();
-    let mut emitted = res.verify.accepted_tokens;
-    emitted.push(res.verify.bonus);
-    assert_eq!(res.logprobs.len(), emitted.len());
-    for (d, &tok) in emitted.iter().enumerate() {
-        let mut row = trows[d.min(3)];
-        assert_eq!(tok, sa.draw_row(&mut row, None, &[]));
+    for cap in [None, Some(0.5)] {
+        let gtree = build_gumbel(0, &draft, vocab, gk(sampling, 42, cap), None, &cfg);
+        let mut tlog: Vec<f32> = gtree
+            .depths()
+            .iter()
+            .flat_map(|&d| trows[usize::from(d).min(3)])
+            .collect();
+        let (mut st, mut sa) = (
+            Sampler::new(sampling)
+                .with_gumbel(true)
+                .with_draft_temp_cap(cap),
+            Sampler::new(sampling).with_gumbel(true),
+        );
+        let res: SampledVerify =
+            verify_gumbel(&gtree, &mut tlog, vocab, &mut st, &[], 0, Some(2)).unwrap();
+        let mut emitted = res.verify.accepted_tokens;
+        emitted.push(res.verify.bonus);
+        assert_eq!(res.logprobs.len(), emitted.len());
+        for (d, &tok) in emitted.iter().enumerate() {
+            assert_eq!(tok, sa.draw_row(&mut trows[d.min(3)].clone(), None, &[]));
+        }
+        assert_eq!(
+            st.gumbel_key(0).map(|k| k.pos),
+            sa.gumbel_key(0).map(|k| k.pos)
+        );
     }
-    assert_eq!(st.gumbel_key(0), sa.gumbel_key(0));
 }
 
 #[test]
