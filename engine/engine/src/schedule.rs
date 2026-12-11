@@ -363,9 +363,10 @@ impl Engine {
                     push(&sample, &picks, wants, true);
                     push(&sample, &picks, logits_wants, true);
                 }
+                let per_slot = self.warm_per_slot();
                 let mut segs = 1usize;
                 while segs < self.slots {
-                    if rows > segs && rows <= segs.saturating_mul(16) {
+                    if rows > segs && rows <= self.launch_bucket(segs.saturating_mul(per_slot)) {
                         let (seg_rows, seg_picks) =
                             crate::probe::sample_at(rows, false, segs, self.context, context);
                         push(&seg_rows, &seg_picks, wants, peek);

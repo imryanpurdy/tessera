@@ -372,7 +372,7 @@ pub(crate) fn pick(options: &Options) -> Result<&'static Entry, String> {
 
 pub(crate) use generate::lowering;
 #[cfg(test)]
-pub(crate) use generate::{warm_prefill_rows, warm_rows};
+pub(crate) use generate::{spec_warm_rows, warm_prefill_rows, warm_rows};
 
 /// Refuses `--script` unless `entry` owns that flag.
 pub(crate) fn hooks(options: &Options, entry: &Entry) -> Result<(), String> {

@@ -5,7 +5,9 @@ use super::draft::{
     drive_tuned, fine_conf, front, impl_spec_batch, impl_spec_run, load_weights, mode_tokens,
     open_drafter, open_engine, open_target, serve, serve_tuned, serving, spec_len, split_links,
 };
-use super::generate::{VISION_PATH, attach_kv, check_lowering, config_with_vision, resolve_kv};
+use super::generate::{
+    VISION_PATH, attach_kv, check_lowering, config_with_vision, resolve_kv, warm_spec_cap,
+};
 use super::tune::{Served, Tuner, reopen};
 use super::{Entry, Flag, Load, Pick, phase};
 use crate::ranks::{Grids, Links};
@@ -279,7 +281,7 @@ fn serve_mtp(
     settings: &Settings,
     (mut engine, mut drafter): (Engine, MtpDrafter),
     (served, tuner): (Served, Option<Arc<Tuner>>),
-    (depth, max_decode): (usize, usize),
+    (depth, max_mtp): (usize, usize),
     mut kept: Option<Kept<'_>>,
 ) -> Result<(), String> {
     let (o, batched) = (load.options, load.options.slots > 1);
@@ -328,7 +330,7 @@ fn serve_mtp(
             if engine.with_host_kv(&mut saved, |e| attach_kv(o, settings, e))? && o.slots > 1 {
                 attach_mtp_kv(o, settings, &engine, &mut drafter)?;
             }
-            warm_mtp(o, &mut drafter, max_decode)?;
+            warm_mtp(o, &mut drafter, max_mtp)?;
             Ok((engine, drafter))
         };
         let (now, err);
@@ -433,9 +435,10 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         .with_legacy(&settings.legacy_knobs)
         .rank_thresholds()
         .0;
-    let max_decode = (slots * (depth + 1)).min(own);
+    let max_mtp = (slots * (depth + 1)).min(own);
+    let max_decode = warm_spec_cap(o, &engine, depth, own);
     check_lowering(o, &mut engine, Some(max_decode))?;
-    warm_mtp(o, &mut drafter, max_decode)?;
+    warm_mtp(o, &mut drafter, max_mtp)?;
     let (batched, tuned) = (slots > 1, load.on("--tune") && !o.ranks.follows());
     let graph = tuned.then(|| target.graph.clone());
     let kept = (tuned && o.ranks.alone()).then(|| Kept {
@@ -453,7 +456,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         &settings,
         (engine, drafter),
         served,
-        (depth, max_decode),
+        (depth, max_mtp),
         kept,
     )
 }
@@ -551,10 +554,11 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         .with_legacy(&settings.legacy_knobs)
         .rank_thresholds()
         .0;
-    let max_decode = (o.slots * (drafter.draft_k() + 1)).min(own);
+    let max_mtp = (o.slots * (drafter.draft_k() + 1)).min(own);
+    let max_decode = warm_spec_cap(o, &engine, drafter.draft_k(), own);
     check_lowering(o, &mut engine, Some(max_decode))?;
     super::draft::warm_drafter(o, &engine, &mut drafter)?;
-    warm_mtp(o, &mut mtp, max_decode)?;
+    warm_mtp(o, &mut mtp, max_mtp)?;
     let batched = o.slots > 1;
     let served = serving(
         load,

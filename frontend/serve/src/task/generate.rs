@@ -415,6 +415,38 @@ fn kv_agreed(
     Ok(None)
 }
 
+/// Upper decode row count warmed for speculative and suffix verify.
+pub(crate) fn spec_warm_rows(
+    slots: usize,
+    draft_k: usize,
+    own: usize,
+    suffix_max: usize,
+    suffix_cap: usize,
+) -> usize {
+    let base = slots.saturating_mul(draft_k.saturating_add(1)).min(own);
+    let high = if suffix_max > 0 {
+        suffix_max.saturating_add(1).min(suffix_cap)
+    } else {
+        0
+    };
+    base.max(high)
+}
+
+/// Speculative decode warm cap accounting for `spec.suffix_max`.
+pub(super) fn warm_spec_cap(o: &Options, engine: &Engine, draft_k: usize, own: usize) -> usize {
+    let knob = engine.knob_reader();
+    let suf_max = if knob("spec", "suffix_min").unwrap_or(4) > 0 {
+        knob("spec", "suffix_max").unwrap_or(15)
+    } else {
+        0
+    };
+    let suffix_cap = engine
+        .chunk(o.max_batch_rows)
+        .min(engine.context())
+        .min(256);
+    spec_warm_rows(o.slots, draft_k, own, suf_max, suffix_cap)
+}
+
 /// Reports lowering on rank 0 and warms plans.
 pub(super) fn check_lowering(
     o: &Options,

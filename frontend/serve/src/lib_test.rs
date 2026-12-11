@@ -203,6 +203,12 @@ fn warm_rows_buckets() {
         warm_prefill_rows(2048),
         vec![2048, 1024, 512, 256, 128, 64, 48, 32]
     );
+    assert_eq!(crate::task::spec_warm_rows(1, 7, 64, 0, 256), 8);
+    assert_eq!(crate::task::spec_warm_rows(1, 7, 64, 15, 256), 16);
+    assert_eq!(crate::task::spec_warm_rows(4, 15, 64, 15, 256), 64);
+    assert_eq!(crate::task::spec_warm_rows(4, 15, 64, 64, 256), 65);
+    assert_eq!(crate::task::spec_warm_rows(4, 15, 64, 128, 256), 129);
+    assert_eq!(crate::task::spec_warm_rows(4, 15, 64, 128, 64), 64);
 }
 
 /// A plain batch for a speculative one. Fails once stopped.

@@ -2,7 +2,7 @@
 
 use super::generate::{
     VISION_PATH, apply_host_tier, attach_kv, check_lowering, config_with_vision, guides, lowering,
-    open_towers, ready_ranks, repack_target, user_rules, wants_paged,
+    open_towers, ready_ranks, repack_target, user_rules, wants_paged, warm_spec_cap,
 };
 use super::intake::Feed;
 use super::tune::{Asked, Served, Tuner};
@@ -552,9 +552,8 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     );
     let kv_on = attach_kv(o, &settings, &mut engine)?;
     let shape = recipe.shape.with_legacy(&settings.legacy_knobs);
-    let max_rows = (o.slots * (draft_k + 1))
-        .max(tree_budget)
-        .min(shape.rank_thresholds().0);
+    let own = shape.rank_thresholds().0;
+    let max_rows = warm_spec_cap(o, &engine, draft_k, own).max(tree_budget.min(own));
     check_lowering(o, &mut engine, Some(max_rows))?;
     warm_drafter(o, &engine, &mut drafter)?;
     let (batched, s) = (o.slots > 1, &settings);
