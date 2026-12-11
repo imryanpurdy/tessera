@@ -39,6 +39,7 @@ tessera_registry::knob_table! {
     split_min_keys = 0, knob 0..=4096;
     min_blocks, knob 1..=4, unset;
     bf16_min_blocks, knob 1..=4, unset;
+    nvfp4_min_blocks, knob 1..=4, unset;
     reduce_min_blocks, knob 1..=8, unset;
     fp8_mma = 0, knob 0..=1;
     bf16_kv_l1 = 0, knob 0..=1;
@@ -46,6 +47,7 @@ tessera_registry::knob_table! {
     split_cap = 16, chip "sm_121";
     split_min_keys = 128, chip "sm_121";
     bf16_min_blocks = 3, chip "sm_121";
+    nvfp4_min_blocks = 2, rows 1..=8, chip "sm_121";
     bf16_kv_l1 = 1, chip "sm_121";
 }
 
@@ -64,6 +66,7 @@ struct GqaKnobs {
     split_min_keys: usize,
     min_blocks: Option<usize>,
     bf16_min_blocks: Option<usize>,
+    nvfp4_min_blocks: Option<usize>,
     min_groups: usize,
     reduce_min_blocks: Option<usize>,
     fp8_mma: bool,
@@ -83,6 +86,7 @@ impl GqaKnobs {
                 split_min_keys: 0,
                 min_blocks: t.min_blocks(),
                 bf16_min_blocks: None,
+                nvfp4_min_blocks: None,
                 min_groups: t.min_groups(),
                 reduce_min_blocks: None,
                 fp8_mma: false,
@@ -98,6 +102,7 @@ impl GqaKnobs {
                 split_min_keys: t.split_min_keys(),
                 min_blocks: t.min_blocks(),
                 bf16_min_blocks: t.bf16_min_blocks(),
+                nvfp4_min_blocks: t.nvfp4_min_blocks(),
                 min_groups: 1,
                 reduce_min_blocks: t.reduce_min_blocks(),
                 fp8_mma: t.fp8_mma() != 0,
@@ -552,9 +557,11 @@ fn check_gqa256_mode(tree: &Tree, at: T, exact: bool) -> Option<Result<Vec<Draft
     let (before, after) = a.mask.window(most);
     let window = (before.min(u32::MAX as usize), after.min(u32::MAX as usize));
     let is_bf16 = !exact && kv_form.name() == "bf16";
+    let is_nvfp4 = !exact && kv_form.name() == "nvfp4_g16";
     let min_blocks = tune
         .min_blocks
         .or_else(|| is_bf16.then_some(tune.bf16_min_blocks).flatten())
+        .or_else(|| is_nvfp4.then_some(tune.nvfp4_min_blocks).flatten())
         .map(|v| v as u32);
     let attend = FastGqa256 {
         exact,
