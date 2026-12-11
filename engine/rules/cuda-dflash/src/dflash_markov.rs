@@ -36,9 +36,13 @@ pub const MARKOV_ENTRIES: [&str; 10] = [
 tessera_lower::knob_table! {
     kernel "dspark_markov" as MarkovTune;
     single_max = 4096, knob 1..=1_048_576;
+    single_max = 16384, chip "sm_121";
     peaks_parts = 128, knob 1..=1024;
+    peaks_parts = 48, chip "sm_121";
     step_parts = 512, knob 1..=1024;
+    step_parts = 480, chip "sm_121";
     step_fuse = 1, knob 0..=1;
+    step_fuse = 0, rows 2..=u64::MAX, chip "sm_121";
     enabled = 1, knob 0..=1;
 }
 
