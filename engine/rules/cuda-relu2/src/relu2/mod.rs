@@ -52,6 +52,7 @@ tessera_device::device_module!(
 tessera_registry::knob_table! {
     kernel "picked_trellis_relu2_prefill" as PrefillRelu2Tune;
     dual_ob, knob 0..=1, unset;
+    mx8_dual_ob = 1, knob 0..=1;
     bm, knob 64..=128, unset;
     bm128_rows_per_expert = 32, knob 1..=4096;
     down_swizzle = 0, knob 0..=64;
@@ -64,6 +65,7 @@ tessera_registry::knob_table! {
     up_min_blocks, knob 1..=2, unset;
     dn_min_blocks, knob 1..=2, unset;
     bm128_rows_per_expert = 64, chip "sm_121";
+    mx8_dual_ob = 0, chip "sm_121";
 }
 
 fn pf_needs(mx8: bool, bytes: usize) -> Needs {
@@ -796,7 +798,9 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let up_flags = flag(m.up.y_bf16, R2_UP_Y_BF16)
         | flag(m.relu_bf16, R2_RELU_BF16)
         | flag(m.down.x_bf16, R2_INNER_BF16);
-    let dual_ob = tune.dual_ob().map_or(bm == 64, |v| v != 0);
+    let dual_ob = tune
+        .dual_ob()
+        .map_or(bm == 64 && (!mx8 || tune.mx8_dual_ob() != 0), |v| v != 0);
     let skip_zero = sharded_rgm_consumer(tree, at, &m) && tune.skip_zero().is_none_or(|v| v != 0);
     let split_half = bm == 128 && (dual_ob || tune.dn_split_half().is_some_and(|v| v != 0));
     let mut down_flags = flag(m.down.y_bf16, R2_OUT_BF16)

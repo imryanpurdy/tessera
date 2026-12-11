@@ -58,6 +58,8 @@ tessera_registry::knob_table! {
     gen_min_blocks, knob 1..=3, unset;
     group_min_blocks, knob 1..=8, unset;
     k2_max_rows_per_expert = 9, chip "sm_121";
+    evict = 1, rows 1..=4, chip "sm_121";
+    k2_min_blocks = 2, rows 1..=4, chip "sm_121";
 }
 
 /// True when `m` fits the decode row cap.

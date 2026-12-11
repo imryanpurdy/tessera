@@ -132,6 +132,8 @@ fn r2_ergo_shards() {
                 let bm128 = rows >= bm128_min;
                 let (want_up, want_dn) = if bm128 {
                     ("r2_pf16_up_k2_mul1", "r2_pf16_dn1_k2_mul1")
+                } else if pname == "gb10" {
+                    ("r2_pf_up_k2_mul1", "r2_pf_dn1_k2_mul1")
                 } else {
                     ("r2_pf_up_k2_mul1", "r2_pf_dn2_k2_mul1")
                 };
@@ -271,6 +273,7 @@ fn knob_overrides_apply() {
     };
     let lk = |pairs: &[(&str, u64)]| run(pf_knobs(pairs));
     let (pf, pf16) = (lk(&[("dual_ob", 0)]), lk(&[("bm", 128)]));
+    assert_eq!(entry_of(&lk(&[("mx8_dual_ob", 1)]), d), "r2_pf_dn2_k2_mul1");
     assert_pf_selected(&pf, "knob-prefill");
     assert_pf_selected(&pf16, "knob-bm128");
     assert_eq!(entry_of(&pf, d), "r2_pf_dn1_k2_mul1");

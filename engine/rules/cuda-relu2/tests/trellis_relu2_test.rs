@@ -94,6 +94,16 @@ fn dec_ergo_shards() {
                 if matches!(rows, 2 | 4) {
                     assert_eq!(find_step(&plan, GRP).kernel.sizes()[2], 4, "{tag}");
                 }
+                let want_small = pname == "gb10" && rows <= 4;
+                for s in [UP, DN] {
+                    let pre: Vec<_> = step_text(find_step(&plan, s))
+                        .lines()
+                        .take_while(|l| l.starts_with("#define "))
+                        .collect();
+                    for def in ["#define R2_DEC_EVICT 1", "#define R2_DEC_K2_BLK 2"] {
+                        assert_eq!(pre.contains(&def), want_small, "{tag}/{s}/{def}");
+                    }
+                }
             }
             let over: &[u64] = if pname == "gb10" {
                 &[289, 290, 512]
