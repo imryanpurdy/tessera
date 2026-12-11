@@ -666,7 +666,13 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
     let mut rms_eps = None;
     let target = crate::plan_target(tree, m);
     let bf16_tune = Bf16Tune::at(&tree.knobs, target);
-    let split_groups = bf16_tune.split_groups();
+    let split_groups = if x_bf16 {
+        bf16_tune
+            .bf16_split_groups()
+            .unwrap_or_else(|| bf16_tune.split_groups())
+    } else {
+        bf16_tune.split_groups()
+    };
     let (kind, ks) = match form.name() {
         "bf16"
             if m <= 32

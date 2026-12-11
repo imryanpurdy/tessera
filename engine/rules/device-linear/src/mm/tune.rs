@@ -19,6 +19,8 @@ pub(super) use sk_knobs;
 tessera_registry::knob_table! {
     kernel "fast_mm_bf16" as Bf16Tune;
     split_groups = 144, knob 0..=2048;
+    bf16_split_groups, knob 0..=2048, unset;
+    bf16_split_groups = 24, chip "sm_121";
     target_groups = 320, knob 1..=2048;
     min_blocks, knob 1..=16, unset;
     ks2_min_blocks, knob 1..=16, unset;
