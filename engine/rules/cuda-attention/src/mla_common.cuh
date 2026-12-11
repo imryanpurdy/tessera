@@ -105,12 +105,21 @@ static __device__ __forceinline__ void attn_store_empty(
         mma::y_t* base = part + u64(row * heads + h0) * WIDTH;
         for (u32 q = tid; q < nh * (WIDTH >> 2); q += NTH)
             mma::store_y4(base + (q << 2u), make_float4(0.f, 0.f, 0.f, 0.f));
-    } else if (tid < nh) {
+        return;
+    }
+    if (tid < nh) {
         u64 ob = (u64(row * heads + h0 + tid) * splits + split) * STRIDE;
         float m, l;
         attn_init_head_state(m, l, sinks, has_sinks, split, h0 + tid);
         mma::store_y(part, ob + WIDTH, m);
         mma::store_y(part, ob + WIDTH + 1u, l);
+    }
+    // With a sink, the reduce reads the split 0 vector.
+    if (has_sinks != 0u && split == 0u) {
+        for (u32 q = tid; q < nh * (WIDTH >> 2); q += NTH) {
+            u64 ob = u64(row * heads + h0 + q / (WIDTH >> 2)) * splits * STRIDE;
+            mma::store_y4(part + ob + ((q % (WIDTH >> 2)) << 2u), make_float4(0.f, 0.f, 0.f, 0.f));
+        }
     }
 }
 

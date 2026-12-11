@@ -314,20 +314,6 @@ static __device__ __forceinline__ void gqa_fp8_softmax_row(
     if (l16 == 0u) { float ol = sm.l[tk], alpha = (ol != 0.0f) ? gqa_exp2(om - nm) : 0.0f; sm.m[tk] = nm; sm.l[tk] = ol * alpha + ps; sm.corr[tk] = alpha; }
 }
 
-static __device__ __forceinline__ void gqa256_store_empty(
-    mma::y_t* part, const float* sinks, u32 has_sinks, u32 row, u32 heads, u32 h0, u32 nh,
-    u32 split, u32 splits, u32 tid) {
-    attn_store_empty<256u, 260u, 256u>(
-        part, sinks, has_sinks, row, heads, h0, nh, split, splits, tid);
-    if (splits > 1u && has_sinks != 0u && split == 0u) {
-        for (u32 q4 = tid; q4 < nh * 64u; q4 += 256u) {
-            u32 lh = q4 >> 6u, d4 = (q4 & 63u) << 2u;
-            u64 ob = (u64(row * heads + h0 + lh) * splits + split) * 260ull;
-            mma::store_y4(part + ob + d4, make_float4(0.f, 0.f, 0.f, 0.f));
-        }
-    }
-}
-
 template <bool NVFP4, typename Smem>
 static __device__ __forceinline__ void gqa256_fp8_body(
     const mma::x_t* q, const u8* k_ptr, const u8* v_ptr, const u32* ids,
@@ -456,7 +442,7 @@ static __device__ __forceinline__ void gqa256_fp8_body(
         t_cur++;
     }
     if (t_cur >= sm.total_tiles) {
-        gqa256_store_empty(part, sinks, has_sinks, sm.row, heads, sm.h0, sm.nh, split, splits, tid);
+        attn_store_empty<256u, 260u, 256u>(part, sinks, has_sinks, sm.row, heads, sm.h0, sm.nh, split, splits, tid);
         return;
     }
 
@@ -770,7 +756,7 @@ static __device__ __forceinline__ void gqa256_attend_body(
         p_cur += 16u;
     }
     if (p_cur >= p_end) {
-        gqa256_store_empty(part, sinks, has_sinks, row, heads, h0, nh, split, splits, tid);
+        attn_store_empty<256u, 260u, 256u>(part, sinks, has_sinks, row, heads, h0, nh, split, splits, tid);
         return;
     }
     u32 q_reg[4][4];
