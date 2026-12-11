@@ -123,6 +123,7 @@ static __device__ __forceinline__ void attn_store_empty(
     }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
 static __device__ __forceinline__ void attn_ldm_x2_s(u32 d[2], u32 addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(d[0]), "=r"(d[1]) : "r"(addr));
 }
@@ -145,6 +146,13 @@ static __device__ __forceinline__ void attn_ldm_x4_s(u32 d[4], u32 addr) {
 static __device__ __forceinline__ void attn_ldm_x4_ts(u32 d[4], u32 addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(addr));
 }
+#else
+static __device__ __forceinline__ void attn_ldm_x2_s(u32 d[2], u32 addr) { mma::ldmatrix_sw<2u, false>(d, addr); }
+static __device__ __forceinline__ void attn_ldm_x2_ts(u32 d[2], u32 addr) { mma::ldmatrix_sw<2u, true>(d, addr); }
+template <u32 OFF = 0u>
+static __device__ __forceinline__ void attn_ldm_x4_s(u32 d[4], u32 addr) { mma::ldmatrix_sw<4u, false>(d, addr + OFF); }
+static __device__ __forceinline__ void attn_ldm_x4_ts(u32 d[4], u32 addr) { mma::ldmatrix_sw<4u, true>(d, addr); }
+#endif
 static __device__ __forceinline__ void attn_ldm_x2(u32 d[2], const void* s) { mma::ldmatrix_x2(d, s); }
 static __device__ __forceinline__ void attn_ldm_x4(u32 d[4], const void* s) { mma::ldmatrix_x4(d, s); }
 static __device__ __forceinline__ void attn_ldm_x2_t(u32 d[2], const void* s) { mma::ldmatrix_x2_trans(d, s); }
