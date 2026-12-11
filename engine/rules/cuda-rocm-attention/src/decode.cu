@@ -914,7 +914,7 @@ extern "C" __global__ __launch_bounds__(DEC_MERGE_THREADS) void rocm_dec_merge(
         u64 g_at = u64(list) * gate_stride + gate_off + d;
         float g = (gate_bf16 != 0u) ? prim::from_bf16(static_cast<const u16*>(gate)[g_at])
                                     : static_cast<const float*>(gate)[g_at];
-        if (gate_mode == 2u) g = 1.0f / (1.0f + expf(-g));
+        if (gate_mode == 2u) g = prim::fast_sigmoid(g);
         y *= g;
     }
     out[u64(list) * width + d] = y;

@@ -272,7 +272,28 @@ fn decode_bounds_knobs() {
         .clone()
         .pinned(Pins::default().kept(FP8_FORM))
         .with_compute(Compute::Bf16);
-    let t_tc = kt(&g, &sz_tc, &dev_tc, Backend::Cuda, tc, "cuda_decode_split");
+    let tc_sm121 = kt(&g, &sz_tc, &dev_tc, Backend::Cuda, tc, "cuda_decode_split").plan(&[]);
+    let tc_src = common::fixed_src(
+        common::rule_step(&tc_sm121, tc, Some("cuda_decode_split"))
+            .kernel
+            .source(),
+        Backend::Cuda,
+    );
+    assert!(tc_src.contains("DEC_TC_MIN_BLOCKS 2\n") && tc_src.contains("DEC_TC_KV_L1 1\n"));
+    let mut p89 = common::igpu();
+    p89.arch = "sm_89".into();
+    let dev_tc89 = Device::guess(&Settings::default())
+        .on(p89)
+        .pinned(Pins::default().kept(FP8_FORM))
+        .with_compute(Compute::Bf16);
+    let t_tc = kt(
+        &g,
+        &sz_tc,
+        &dev_tc89,
+        Backend::Cuda,
+        tc,
+        "cuda_decode_split",
+    );
     let p_tc = "#define DEC_TC_MIN_BLOCKS 2\n";
     check_dec_bound(&t_tc, "cuda_decode_merge", tmb2, p_tc, Some(mb2));
     let mk_rc = |a| Device::guess(&Settings::default()).on(common::test_platform("rocm", a, 65536));

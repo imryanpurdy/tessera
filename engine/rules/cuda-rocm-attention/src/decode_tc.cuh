@@ -36,11 +36,19 @@ TESSERA_FN u32 dec_e4m3x2_bf16x2(u16 q) {
 TESSERA_FN void dec_mma_bf16(float d[4], const u32 a[4], const u32 b[2]) {
     mma::mma_staged_m16n8k16(d, a, b);
 }
+#ifndef DEC_TC_KV_L1
+#define DEC_TC_KV_L1 0
+#endif
 TESSERA_FN void dec_cp_async16(void* dst, const void* src, u32 bytes) {
 #if __CUDA_ARCH__ >= 800
     u32 addr = u32(__cvta_generic_to_shared(dst));
+#if DEC_TC_KV_L1
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(addr), "l"(src), "r"(bytes) : "memory");
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
                  :: "r"(addr), "l"(src), "r"(bytes) : "memory");
+#endif
 #else
     *reinterpret_cast<uint4*>(dst) =
         (bytes == 16u) ? *reinterpret_cast<const uint4*>(src) : make_uint4(0u, 0u, 0u, 0u);

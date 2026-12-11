@@ -25,9 +25,18 @@ TESSERA_FN bool dec_neg_inf_bits(float v) {
     return __float_as_uint(v) == 0xff800000u;
 }
 
+#ifndef DEC_FAST_EXP2
+#define DEC_FAST_EXP2 1
+#endif
 TESSERA_FN float dec_exp2(float x) {
 #if defined(TESSERA_CUDA)
+#if DEC_FAST_EXP2
+    float r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+#else
     return exp2f(x);
+#endif
 #else
     float r;
     asm("v_exp_f32 %0, %1" : "=v"(r) : "v"(x));

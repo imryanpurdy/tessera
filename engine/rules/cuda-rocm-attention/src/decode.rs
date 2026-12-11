@@ -125,6 +125,10 @@ tessera_registry::knob_table! {
     long_verify_seen = LONG_VERIFY_SEEN, knob 64..=8192;
     min_blocks, knob 1..=4, unset;
     tc_min_blocks, knob 1..=4, unset;
+    tc_min_blocks = 2, chip "sm_121";
+    tc_kv_l1 = 0, knob 0..=1;
+    tc_kv_l1 = 1, chip "sm_121";
+    fast_exp2 = 1, knob 0..=1;
 }
 
 fn rocm_waves_cap(chip: &str) -> usize {
@@ -489,6 +493,8 @@ struct DecodeSpec {
     path: Path,
     bound: Option<usize>,
     sunk_gc: Option<usize>,
+    tc_kv_l1: bool,
+    fast_exp2: bool,
     gate: GateSpec,
 }
 
@@ -512,11 +518,7 @@ impl DecodeSpec {
     }
 
     fn threads(&self) -> usize {
-        if self.path == Path::Grouped {
-            GRP_THREADS
-        } else {
-            THREADS
-        }
+        [THREADS, GRP_THREADS][usize::from(self.path == Path::Grouped)]
     }
 
     fn smem(&self) -> usize {
@@ -534,11 +536,7 @@ impl DecodeSpec {
     }
 
     fn backend(&self) -> Backend {
-        if self.cuda {
-            Backend::Cuda
-        } else {
-            Backend::Rocm
-        }
+        [Backend::Rocm, Backend::Cuda][usize::from(self.cuda)]
     }
 
     fn decode_source(&self) -> Source {
@@ -548,7 +546,12 @@ impl DecodeSpec {
             } else {
                 "DEC_CUDA_MIN_BLOCKS"
             };
-            cuda_decode_source_with(self.entry, self.bound.map(|v| (name, v)))
+            let defs = [
+                self.bound.map(|v| (name, v)),
+                (self.path == Path::VerifyTc && self.tc_kv_l1).then_some(("DEC_TC_KV_L1", 1)),
+                (!self.fast_exp2).then_some(("DEC_FAST_EXP2", 0)),
+            ];
+            cuda_decode_source_with(self.entry, defs.into_iter().flatten())
         } else {
             let defs = [
                 self.bound.map(|v| ("DEC_ROCM_WAVES", v)),
@@ -579,11 +582,7 @@ impl DecodeSpec {
     }
 
     fn merge_name(&self) -> &'static str {
-        if self.cuda {
-            "cuda_decode_merge"
-        } else {
-            "rocm_decode_merge"
-        }
+        ["rocm_decode_merge", "cuda_decode_merge"][usize::from(self.cuda)]
     }
 }
 
@@ -612,7 +611,7 @@ impl DecodeSpec {
         self.0.m.kv_form.name(),
         self.0.cuda,
         self.0.m.rdna4,
-        (self.0.path, self.0.bound, self.0.sunk_gc),
+        (self.0.path, self.0.bound, self.0.sunk_gc, self.0.tc_kv_l1, self.0.fast_exp2),
     )),
 )]
 struct DecodeSunk(DecodeSpec);
@@ -811,12 +810,16 @@ fn build_decode_drafts(
         path,
         bound: None,
         sunk_gc: None,
+        tc_kv_l1: false,
+        fast_exp2: false,
         gate: gate.map_or(GateSpec::NONE, |(_, g)| g),
     };
     let rblocks = spec.row_groups(rows_n);
     let target = decode_target(tree, rows_n);
     if cuda {
         let tune = CudaTune::at(&tree.knobs, target);
+        spec.tc_kv_l1 = tune.tc_kv_l1() != 0;
+        spec.fast_exp2 = tune.fast_exp2() != 0;
         spec.bound = if path == Path::VerifyTc {
             tune.tc_min_blocks()
         } else {
@@ -829,16 +832,8 @@ fn build_decode_drafts(
             false => 1,
         };
         let tc = path == Path::VerifyTc;
-        let wave = if tc {
-            tune.tc_split_wave()
-        } else {
-            tune.split_wave()
-        };
-        let min_k = if tc {
-            tune.split_min_keys().max(2 * TC_BK)
-        } else {
-            tune.split_min_keys()
-        };
+        let wave = [tune.split_wave(), tune.tc_split_wave()][usize::from(tc)];
+        let min_k = tune.split_min_keys().max(usize::from(tc) * 2 * TC_BK);
         spec.splits = tune.splits(|| {
             let sp = if wave > 0 {
                 crate::wave_splits(
