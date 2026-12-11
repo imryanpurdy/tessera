@@ -1,4 +1,4 @@
-//! CUDA listed GQA-256 checks that `cases/gqa256.json` cannot state.
+//! CUDA listed attention checks that JSON cases cannot state.
 
 mod common;
 
@@ -50,9 +50,13 @@ fn gqa256_crafted_parity() {
     let hole_views: Vec<_> = hole_ins.iter().map(Tensor::view).collect();
 
     // An empty sink split must not read stale partials.
-    let sink = common::empty_sink_case();
-    let v0: Vec<_> = sink.f0.iter().map(Tensor::view).collect();
-    let v1: Vec<_> = sink.f1.iter().map(Tensor::view).collect();
+    let sinks = [
+        common::empty_sink_case(),
+        common::mla_sink_case(16),
+        common::mla_sink_case(64),
+    ];
+    let mla = ["fast_mla_attend", "fast_mla_attend_64"].map(|r| (r, "fast_mla_reduce"));
+    let rules = [("fast_gqa256_attend", "fast_gqa256_reduce"), mla[0], mla[1]];
 
     // FP8 KV keeps BF16 queries past the FP16 range (Q=131072).
     let z1 = |h, val| Tensor::f32(vec![1, h, 256], vec![val; h * 256]);
@@ -75,15 +79,19 @@ fn gqa256_crafted_parity() {
         let got_h = open(plan_h, &settings).unwrap().run(&hole_views).unwrap();
         assert_out("holes", &got_h, &hole_want, 1.0e-2);
 
-        let mut dev_s = dev(Pins::all(F32_FORM), Compute::Bf16);
-        dev_s.knobs.parse("fast_gqa256_attend:splits=2").unwrap();
-        let plan_s = lower(&sink.graph, 0, &step_sz, &dev_s).unwrap();
-        find_step(&plan_s, "fast_gqa256_reduce");
-        let mut runner = open(plan_s, &settings).unwrap();
-        runner.load(0, sink.weight.view()).unwrap();
-        for (i, (v, w)) in [(&v0, &sink.w0), (&v1, &sink.w1)].into_iter().enumerate() {
-            let got = runner.run(v).unwrap();
-            assert_out(&format!("sink call {i}"), &got, w, 1.0e-2);
+        for (sink, (rule, reduce)) in sinks.iter().zip(rules) {
+            let mut dev_s = dev(Pins::all(F32_FORM), Compute::Bf16).favoring(rule);
+            dev_s.knobs.parse(&format!("{rule}:splits=2")).unwrap();
+            let plan_s = lower(&sink.graph, 0, &step_sz, &dev_s).unwrap();
+            find_step(&plan_s, rule);
+            find_step(&plan_s, reduce);
+            let mut runner = open(plan_s, &settings).unwrap();
+            runner.load(0, sink.weight.view()).unwrap();
+            for (i, f, w) in [(0, &sink.f0, &sink.w0), (1, &sink.f1, &sink.w1)] {
+                let v: Vec<_> = f.iter().map(Tensor::view).collect();
+                let got = runner.run(&v).unwrap();
+                assert_out(&format!("{rule} sink call {i}"), &got, w, 1.0e-2);
+            }
         }
 
         let pins_f = Pins::all(F32_FORM).kept(FP8_FORM);

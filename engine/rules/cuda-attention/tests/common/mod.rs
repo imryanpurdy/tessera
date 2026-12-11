@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use tessera_graph::DimName::{Context, Rows, Seqs};
-use tessera_graph::{DType, Graph, Mask};
+use tessera_graph::{DType, Graph, Mask, Op};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::Load;
 use tessera_lower::{Compute, Pins, Plan, Settings, Source, lower};
@@ -144,15 +144,17 @@ pub struct EmptySinkCase {
     pub w1: Vec<Tensor>,
 }
 
-pub fn empty_sink_case() -> EmptySinkCase {
-    let graph = ragged_gqa256_graph(1, 64, 1, 24, 2, 32, true);
-    let z1 = |h, val| Tensor::f32(vec![1, h, 256], vec![val; h * 256]);
-    let weight = Tensor::f32(vec![24], vec![0.0f32; 24]);
+/// Two sink calls: one key, then id `late` or none.
+fn sink_calls(graph: Graph, [heads, kv, width]: [usize; 3], late: Option<usize>) -> EmptySinkCase {
+    let z1 = |h, val| Tensor::f32(vec![1, h, width], vec![val; h * width]);
+    let weight = Tensor::f32(vec![heads], vec![0.0f32; heads]);
     let mut ids0 = vec![SKIP; 32];
     ids0[0] = 0;
     let mut ids1 = vec![SKIP; 32];
-    ids1[23] = 0;
-    let qkv = || [z1(24, 0.0), z1(2, 0.0), z1(2, 2.0)];
+    if let Some(i) = late {
+        ids1[i] = 0;
+    }
+    let qkv = || [z1(heads, 0.0), z1(kv, 2.0), z1(kv, 2.0)];
     let f0 = pack_feeds(qkv(), ids0, vec![0], vec![0], 32);
     let f1 = pack_feeds(qkv(), ids1, vec![0], vec![1], 32);
     let mut store = Store::default();
@@ -166,6 +168,33 @@ pub fn empty_sink_case() -> EmptySinkCase {
         w0,
         w1,
     }
+}
+
+pub fn empty_sink_case() -> EmptySinkCase {
+    let graph = ragged_gqa256_graph(1, 64, 1, 24, 2, 32, true);
+    sink_calls(graph, [24, 2, 256], Some(23))
+}
+
+/// A listed MLA step with sinks. Keys are values.
+pub fn mla_sink_case(heads: u64) -> EmptySinkCase {
+    let mut graph = listed(&Listed {
+        queries: Queries::Step(1),
+        seqs: 1,
+        context: 64,
+        heads,
+        kv_heads: 1,
+        head_dim: 576,
+        picks: 32,
+        sinks: true,
+        scale: SCALE,
+        mask: Mask::Causal,
+    });
+    for node in &mut graph.nodes {
+        if matches!(node.op, Op::Attend(_)) {
+            node.args[2] = node.args[1];
+        }
+    }
+    sink_calls(graph, [heads as usize, 1, 576], None)
 }
 
 /// A QSA graph with `[compress, budget, rotary]` and theta `1e4`.
