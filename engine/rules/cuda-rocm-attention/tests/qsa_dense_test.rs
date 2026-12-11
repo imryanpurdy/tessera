@@ -528,6 +528,17 @@ fn qsa_dense_ragged() {
             (202 + heads, 2.5e-2),
         );
     }
+    let fp8_spec = live_spec(1, 131, 131, 12, 1, 128);
+    run_ragged_parity(
+        &settings,
+        fp8_spec,
+        (
+            &kept::PAGED16 as &'static dyn Layout,
+            pins_with(BF16_FORM, FP8_FORM),
+        ),
+        (&sl131, &po131),
+        (303, 6.0e-2),
+    );
 }
 
 #[test]

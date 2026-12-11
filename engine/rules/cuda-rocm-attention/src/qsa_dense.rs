@@ -24,6 +24,7 @@ tessera_registry::knob_table! {
     min_rows = 16, knob 1..=256;
     min_slot_rows = 2, knob 0..=64;
     g_pack, knob 1..=16, unset;
+    mx8 = 1, knob 0..=1;
 }
 
 fn qsa_dense_entry(kv: &str, x_bf16: bool, y_bf16: bool) -> Option<&'static str> {
@@ -99,7 +100,7 @@ fn pick_g_pack(g: usize, rows: usize, override_pack: Option<usize>) -> usize {
         (self.rows, self.queries, self.keys, self.heads, self.kv_heads),
         (self.kept.name(), self.kept_mode, self.kept_param, self.page_shift, self.is_index),
         (self.g_pack, self.window, self.ragged, self.sink_mode, self.scale.to_bits()),
-        (self.x_bf16, self.y_bf16, self.kv_form.name(), self.entry),
+        (self.x_bf16, self.y_bf16, self.mx8, self.kv_form.name(), self.entry),
     )),
 )]
 struct FastQsaDense {
@@ -120,6 +121,7 @@ struct FastQsaDense {
     scale: f32,
     x_bf16: bool,
     y_bf16: bool,
+    mx8: bool,
     kv_form: &'static dyn Stored,
     entry: &'static str,
 }
@@ -168,10 +170,9 @@ fn qsa_dense_needs() -> Needs {
 }
 
 fn qsa_dense_source(k: &FastQsaDense) -> Source {
-    let text = tessera_device::cuda_prefixed(
-        cuda_qsa_dense_source(),
-        io_defs(None, k.x_bf16, k.y_bf16, false),
-    );
+    let mut defs = io_defs(None, k.x_bf16, k.y_bf16, false);
+    defs.push(("QSA_DENSE_MX8", usize::from(k.mx8)));
+    let text = tessera_device::cuda_prefixed(cuda_qsa_dense_source(), defs);
     Source::Fixed {
         text: ByBackend::from_fn(|_| text),
         entry: k.entry,
@@ -463,6 +464,7 @@ fn check_qsa_dense(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         scale: a.scale,
         x_bf16,
         y_bf16,
+        mx8: tune.mx8() != 0,
         kv_form,
         entry,
     };
