@@ -86,23 +86,28 @@ fn row_entry(g: &Graph, rows: u64, dev: &Device) -> String {
 fn cuda_delta_launch_knobs() {
     let cu = include_str!("../src/delta.cu");
     assert!(knob_faults().is_empty() && bare_bounds(cu, Backend::Cuda) == 0);
+    let sm90 = Device::guess(&Settings::default()).on(cuda_plat("sm_90", 99));
     let sm121 = Device::guess(&Settings::default()).on(cuda_plat("sm_121", 99));
     let g128 = ragged_delta(2, [4, 2, 128, 128], 256);
     let g64 = ragged_delta(2, [4, 2, 64, 64], 128);
     let src = |g, r, d: &Device| step_text(&lower(g, 0, &[(Rows, r)], d).unwrap().steps[0]);
+    let base_src = src(&g128, 4, &sm90);
+    "CDL_DEC_GROUPS 2,CDL_C128_GROUPS 3,CDL_C64_GROUPS 4,DWY_GROUPS 1"
+        .split(',')
+        .for_each(|d| assert!(base_src.contains(&format!("#define {d}\n"))));
     let dec_src = src(&g128, 4, &sm121);
-    let defs = "CDL_DEC_GROUPS 2,CDL_C128_GROUPS 3,CDL_C64_GROUPS 4,DWY_GROUPS 1";
-    defs.split(',')
+    "CDL_DEC_GROUPS 3,CDL_C128_GROUPS 3,CDL_C64_GROUPS 6,DWY_GROUPS 1"
+        .split(',')
         .for_each(|d| assert!(dec_src.contains(&format!("#define {d}\n"))));
     let chk = |g, r, kb, w| {
         let ovr = src(g, r, &tuned(&sm121, &[kb]));
         assert!(ovr.contains(&format!("#define {w}\n")) && ovr != src(g, r, &sm121));
     };
-    chk(&g128, 4, "delta:cdl_dec_groups=3", "CDL_DEC_GROUPS 3");
+    chk(&g128, 4, "delta:cdl_dec_groups=2", "CDL_DEC_GROUPS 2");
     chk(&g128, 64, "delta:cdl_c128_groups=4", "CDL_C128_GROUPS 4");
     chk(&g64, 64, "delta:cdl_c64_groups=7", "CDL_C64_GROUPS 7");
     let gs = ssm_nem(2, 64);
-    chk(&gs, 4, "delta:cdl_dec_groups=3", "CDL_DEC_GROUPS 3");
+    chk(&gs, 4, "delta:cdl_dec_groups=2", "CDL_DEC_GROUPS 2");
     let mut g2x = ragged_delta(2, [4, 2, 128, 128], 128);
     let r2 = DimExpr::Mul(Box::new(Rows.into()), Box::new(2u64.into()));
     let dbl = |ty: &mut TensorType| {
@@ -117,8 +122,8 @@ fn cuda_delta_launch_knobs() {
     }
     g2x.nodes.iter_mut().for_each(|n| dbl(&mut n.ty));
     for (sc, hit) in [(4, true), (8, false)] {
-        let d = tuned(&sm121, &[format!("delta:cdl_dec_groups=3,rows={sc}..{sc}")]);
-        assert_eq!(src(&g2x, 4, &d).contains("#define CDL_DEC_GROUPS 3\n"), hit);
+        let d = tuned(&sm121, &[format!("delta:cdl_dec_groups=2,rows={sc}..{sc}")]);
+        assert_eq!(src(&g2x, 4, &d).contains("#define CDL_DEC_GROUPS 2\n"), hit);
     }
     let bf16 = sm121.with_compute(Compute::Bf16);
     let small = Device::guess(&Settings::default()).on(cuda_plat("sm_121", 48));

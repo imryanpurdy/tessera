@@ -45,6 +45,10 @@ kernel_file! {
         dwy_threads: DWY_THREADS = 512;
         dwy_groups: DWY_GROUPS = 1;
     }
+    entries {
+        cdl_dec_groups = 3, chip "sm_121";
+        cdl_c64_groups = 6, chip "sm_121";
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
