@@ -183,9 +183,18 @@ TESSERA_FN float ds_post(float base, float dot, u32 flags, float mult, float cap
     if (mult != 1.0f) {
         v *= mult;
     }
+#ifndef DS_FAST_MATH
+#define DS_FAST_MATH 1
+#endif
     if (cap > 0.0f) {
         const float scaled = fminf(fmaxf(v * (1.0f / cap), -8.0f), 8.0f);
-        v = tanhf(scaled) * cap;
+        float t;
+#if DS_FAST_MATH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+        asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(scaled));
+#else
+        t = tanhf(scaled);
+#endif
+        v = t * cap;
     }
     return ds_round(v, out_bf16);
 }
@@ -377,7 +386,11 @@ extern "C" __global__ DS_CONF_BOUNDS void cuda_dspark_shortlist_conf(
         }
         const float dot = ds_round(sum, dot_bf16);
         const float z = ds_round(dot + ds_ld1(bias, 0u, bias_bf16), add_bf16);
+#if DS_FAST_MATH
+        const float sig = __frcp_rn(1.0f + __expf(-z));
+#else
         const float sig = 1.0f / (1.0f + expf(-z));
+#endif
         ds_st1(out, row, sig, out_bf16);
     }
 }

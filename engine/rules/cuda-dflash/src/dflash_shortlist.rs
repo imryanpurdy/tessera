@@ -38,6 +38,7 @@ tessera_lower::knob_table! {
     branch_warps = 16, knob 4..=32;
     branch_k_tile = 0, knob 0..=4096;
     branch_k_tile = 32, rows 1..=48, chip "sm_121";
+    fast_math = 1, knob 0..=1;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -45,6 +46,7 @@ pub(crate) struct ShortlistCfg {
     pub min_blocks: Option<u32>,
     pub warps: u32,
     pub k_tile: u32,
+    pub fast_math: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -153,6 +155,9 @@ fn ds_source(k: &DSparkShortlist) -> Source {
         Kind::Walk if k.threads() != DS_THREADS => defs.push(("DS_WALK_THREADS", k.threads())),
         Kind::Branch if k.threads() != DS_THREADS => defs.push(("DS_BRANCH_THREADS", k.threads())),
         _ => {}
+    }
+    if !k.cfg.fast_math {
+        defs.push(("DS_FAST_MATH", 0));
     }
     shortlist_source_with(k.kind.entry(), defs)
 }
@@ -332,20 +337,24 @@ fn check_shortlist(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if st.enabled() == 0 {
         return None;
     }
+    let fast_math = st.fast_math() != 0;
     let walk_cfg = ShortlistCfg {
         min_blocks: opt_u32(st.walk_min_blocks()),
         warps: st.walk_warps() as u32,
         k_tile: 0,
+        fast_math,
     };
     let conf_cfg = ShortlistCfg {
         min_blocks: opt_u32(st.conf_min_blocks()),
         warps: DS_WARPS as u32,
         k_tile: 0,
+        fast_math,
     };
     let branch_cfg = ShortlistCfg {
         min_blocks: opt_u32(st.branch_min_blocks()),
         warps: st.branch_warps() as u32,
         k_tile: st.branch_k_tile() as u32,
+        fast_math,
     };
     match_walk(tree, at, walk_cfg)
         .or_else(|| match_conf(tree, at, conf_cfg))

@@ -189,7 +189,7 @@ TESSERA_FN void kar_warp_softmax(u32 lane, float sc, bool active, float (&s_wt)[
         float o = __shfl_xor_sync(0xffffffffu, mx, off);
         if (o > mx) mx = o;
     }
-    float e = active ? expf(sc - mx) : 0.0f;
+    float e = active ? __expf(sc - mx) : 0.0f;
     float sm = kar_warp_sum(e);
     if (active) s_wt[lane] = e * (1.0f / sm);
 }

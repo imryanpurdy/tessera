@@ -558,7 +558,7 @@ extern "C" __global__ __launch_bounds__(DM_THREADS) void cuda_dspark_conf(
         if (tid == 0u) {
             const float d = (picks * steps > 1u) ? dm_maybe_bf16(tot, dot_bf16) : tot;
             const float b = dm_ld1(bias, 0ull, bias_bf16);
-            const float prob = 1.0f / (1.0f + expf(-(d + b)));
+            const float prob = __frcp_rn(1.0f + __expf(-(d + b)));
             if (out_bf16) {
                 static_cast<u16*>(out)[row] = prim::to_bf16(prob);
             } else {

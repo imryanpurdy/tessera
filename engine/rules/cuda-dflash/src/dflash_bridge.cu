@@ -91,7 +91,7 @@ TESSERA_FN float db_block_sum(float v, float* smem) {
 }
 
 TESSERA_FN float db_sigmoid(float x) {
-    return 1.0f / (1.0f + expf(-x));
+    return __frcp_rn(1.0f + __expf(-x));
 }
 
 TESSERA_FN float db_maybe_bf16(float x, bool round) {
