@@ -1,9 +1,7 @@
 //! Table-driven selection and GPU parity for the ragged family.
-
 use tessera_attention as _;
 use tessera_cuda_rocm_attention as _;
 use tessera_kernels as _;
-
 mod common;
 use common::{RaggedCase as Case, f32_port, u32_port};
 use tessera_gpukit::backend::Backend;
@@ -62,7 +60,6 @@ impl G {
             G::Pick(s, c, h, kh, d, p) => common::picked_graph(s, c, h, kh, d, p),
         }
     }
-
     fn seqs(self) -> usize {
         let s = match self {
             G::Rag(c, ..) => c.0,
@@ -133,16 +130,13 @@ impl Mods {
         }
         common::with_knobs(&d, self.knobs)
     }
-
     const fn kv(mut self, form: &'static dyn Load) -> Self {
         self.kv = Some(form);
         self
     }
-
     const fn knobs(self, knobs: &'static [&'static str]) -> Self {
         Mods { knobs, ..self }
     }
-
     const fn compute(mut self, c: Compute) -> Self {
         self.compute = Some(c);
         self

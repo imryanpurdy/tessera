@@ -1,11 +1,10 @@
 //! Tests for `fast_qsa_dense_attend` selection, absorption, and CUDA parity.
-
 use tessera_attention as _;
 use tessera_cuda_attention as _;
 use tessera_cuda_gqa256 as _;
 use tessera_kernels as _;
 mod common;
-use common::{draw_scaled, f32_port, has_step, qsa_cfg, upload_tables};
+use common::{f32_port, has_step, qsa_cfg, upload_tables};
 use tessera_cuda_rocm_attention::cuda_qsa_dense_source;
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
@@ -132,7 +131,6 @@ fn ragged_qsa_graph(s: RaggedSpec) -> Graph {
             DType::F32,
         ))
     });
-
     let mut ports = vec![qi_p, kr_p, q_p, kv_p.clone(), kv_p, sl_p, po_p];
     if s.sink_mode == 1 {
         ports.push(f32_port(&[Heads]));
@@ -199,8 +197,8 @@ fn pins_with(io: &'static dyn Stored, kv: &'static dyn Stored) -> Pins {
     Pins::all(io).kept(kv)
 }
 
-fn paged_bf16() -> KeptPins {
-    (&kept::PAGED16, pins_with(BF16_FORM, BF16_FORM))
+fn paged_with(kv: &'static dyn Stored) -> KeptPins {
+    (&kept::PAGED16, pins_with(BF16_FORM, kv))
 }
 
 fn live_dev(settings: &Settings, layout: &'static dyn Layout, pins: Pins) -> Device {
@@ -259,7 +257,6 @@ fn qsa_dense_absorption() {
     });
     let plan_pub = lower(&g_pub, 0, &sizes, &dev).unwrap();
     assert!(has_step(&plan_pub, STEP) && qsa_live(&plan_pub));
-
     // Keep cached block_cache live across short/long and wide dims.
     let kept_sig = |p: &tessera_lower::Plan| {
         let mut s: Vec<_> = p
@@ -312,14 +309,7 @@ fn qsa_dense_declines() {
     });
     let g_pk = common::picked_graph(1, 256, 24, 2, 256, 256);
     let ms = |r| vec![(Seqs, 128), (Context, 2048), (Rows, r)];
-    let pk = |r| {
-        vec![
-            (Seqs, 128),
-            (Context, 2048),
-            (Rows, r),
-            (tessera_lower::PEEK, 1),
-        ]
-    };
+    let pk = |r| [ms(r), vec![(tessera_lower::PEEK, 1)]].concat();
     let cases = [
         // Boundary: `ctx=2051` selects dense, `ctx=2052` declines.
         (rag(2051, 2051, 256), rows(2051, 2051), &dev_bf16, true),
@@ -416,11 +406,11 @@ fn qsa_inputs(
 ) -> Vec<Tensor> {
     let n = sl.len();
     vec![
-        draw_scaled(vec![n, 2, 16], 0.5, rng),
-        draw_scaled(vec![n, 16], 0.5, rng),
-        draw_scaled(vec![n, h, d], sc[0], rng),
-        draw_scaled(vec![n, kh, d], sc[1], rng),
-        draw_scaled(vec![n, kh, d], sc[2], rng),
+        rng.scaled(&[n, 2, 16], false, 0.5),
+        rng.scaled(&[n, 16], false, 0.5),
+        rng.scaled(&[n, h, d], false, sc[0]),
+        rng.scaled(&[n, kh, d], false, sc[1]),
+        rng.scaled(&[n, kh, d], false, sc[2]),
         Tensor::u32(vec![n], sl.to_vec()),
         Tensor::u32(vec![n], po.to_vec()),
     ]
@@ -462,7 +452,7 @@ fn run_ragged_parity(
         (Context, spec.batch[1]),
         (Rows, rows as u64),
     ];
-    let (kn, h) = (draw_scaled(vec![16], 0.5, &mut rng), spec.dims[0] as usize);
+    let (kn, h) = (rng.scaled(&[16], false, 0.5), spec.dims[0] as usize);
     let mut ins = qsa_inputs(
         [h, spec.dims[1] as usize, spec.dims[2] as usize],
         at,
@@ -516,29 +506,17 @@ fn qsa_dense_ragged() {
             }
         }
     }
-
+    // Multi-tile 131 rows. FP8 covers the MX8 BK=64 path.
     let (sl131, po131): (Vec<u32>, Vec<u32>) = (vec![0; 131], (0..131).collect());
-    for &(heads, kv_heads) in &[(12u64, 1u64), (8, 1), (3, 1)] {
-        let spec = live_spec(1, 131, 131, heads, kv_heads, 128);
-        run_ragged_parity(
-            &settings,
-            spec,
-            paged_bf16(),
-            (&sl131, &po131),
-            (202 + heads, 2.5e-2),
-        );
+    for (heads, kv, seed, tol) in [
+        (12, BF16_FORM, 214, 2.5e-2),
+        (8, BF16_FORM, 210, 2.5e-2),
+        (3, BF16_FORM, 205, 2.5e-2),
+        (12, FP8_FORM, 303, 6.0e-2),
+    ] {
+        let (spec, kp) = (live_spec(1, 131, 131, heads, 1, 128), paged_with(kv));
+        run_ragged_parity(&settings, spec, kp, (&sl131, &po131), (seed, tol));
     }
-    let fp8_spec = live_spec(1, 131, 131, 12, 1, 128);
-    run_ragged_parity(
-        &settings,
-        fp8_spec,
-        (
-            &kept::PAGED16 as &'static dyn Layout,
-            pins_with(BF16_FORM, FP8_FORM),
-        ),
-        (&sl131, &po131),
-        (303, 6.0e-2),
-    );
 }
 
 #[test]
@@ -546,41 +524,31 @@ fn qsa_dense_multislot() {
     let Some(settings) = cuda_settings() else {
         return;
     };
-    let (slots, pos): (Vec<u32>, Vec<u32>) = (0..48).map(|i| (i % 2, i / 2)).unzip();
-    for sink_mode in [0u8, 1, 2] {
-        let mut spec = live_spec(2, 64, 64, 24, 2, 128);
-        spec.sink_mode = sink_mode;
-        run_ragged_parity(
-            &settings,
-            spec,
-            paged_bf16(),
-            (&slots, &pos),
-            (303 + sink_mode as u64, 2.5e-2),
-        );
+    let (s2, p2): (Vec<u32>, Vec<u32>) = (0..48).map(|i| (i % 2, i / 2)).unzip();
+    let (s4, p4): (Vec<u32>, Vec<u32>) = (0..32).map(|i| (i / 8, i % 8)).unzip();
+    let (two, four) = ((2, 64, &s2, &p2), (4, 32, &s4, &p4));
+    for ((seqs, ctx, sl, po), sink_mode, mask, seed) in [
+        (two, 0, Mask::Causal, 303),
+        (two, 1, Mask::Causal, 304),
+        (two, 2, Mask::Causal, 305),
+        (four, 0, Mask::Causal, 350),
+        (four, 0, Mask::Back(3), 351),
+    ] {
+        let mut spec = live_spec(seqs, ctx, ctx, 24, 2, 128);
+        (spec.sink_mode, spec.mask) = (sink_mode, mask);
+        let kp = paged_with(BF16_FORM);
+        run_ragged_parity(&settings, spec, kp, (sl, po), (seed, 2.5e-2));
     }
-    let (slots4, pos4): (Vec<u32>, Vec<u32>) = (0..32).map(|i| (i / 8, i % 8)).unzip();
-    for (seed, mask) in [(350, Mask::Causal), (351, Mask::Back(3))] {
-        let mut spec = live_spec(4, 32, 32, 24, 2, 128);
-        spec.mask = mask;
-        run_ragged_parity(
-            &settings,
-            spec,
-            paged_bf16(),
-            (&slots4, &pos4),
-            (seed, 2.5e-2),
-        );
-    }
-
     // Non-ragged whole-sequence parity (seqs=2, ctx=40).
     let g = whole_qsa_graph([2, 40, 24, 2], Mask::Causal, qsa_cfg(4, 128, 8));
     let mut rng = Noise(404);
-    let kn = draw_scaled(vec![16], 0.5, &mut rng);
+    let kn = rng.scaled(&[16], false, 0.5);
     let ins = vec![
-        draw_scaled(vec![2, 40, 2, 16], 0.5, &mut rng),
-        draw_scaled(vec![2, 40, 16], 0.5, &mut rng),
-        draw_scaled(vec![2, 40, 24, 256], 0.4, &mut rng),
-        draw_scaled(vec![2, 40, 2, 256], 0.4, &mut rng),
-        draw_scaled(vec![2, 40, 2, 256], 0.4, &mut rng),
+        rng.scaled(&[2, 40, 2, 16], false, 0.5),
+        rng.scaled(&[2, 40, 16], false, 0.5),
+        rng.scaled(&[2, 40, 24, 256], false, 0.4),
+        rng.scaled(&[2, 40, 2, 256], false, 0.4),
+        rng.scaled(&[2, 40, 2, 256], false, 0.4),
     ];
     let dev = live_dev(&settings, kept::DENSE, pins_with(BF16_FORM, BF16_FORM));
     let sizes = [(Seqs, 2), (Context, 40)];
@@ -600,9 +568,8 @@ fn qsa_dense_prescale() {
     let g = ragged_qsa_graph(spec);
     let sizes = [(Seqs, 1), (Context, 32), (Rows, 32)];
     let mut rng = Noise(505);
-    let kn = draw_scaled(vec![16], 0.5, &mut rng);
+    let kn = rng.scaled(&[16], false, 0.5);
     let ins = qsa_step_inputs(32, 0, [1e-4, 100.0, 0.5], &mut rng);
-
     for io in [F32_FORM, BF16_FORM] {
         let dev = live_dev(&settings, kept::DENSE, pins_with(io, BF16_FORM));
         let (got, want) = dense_pair(&settings, (&g, &sizes), &dev, &kn, &ins);
@@ -621,7 +588,7 @@ fn qsa_dense_incremental() {
     };
     let g = ragged_qsa_graph(live_spec(1, 96, 32, 12, 1, 64));
     let mut rng = Noise(808);
-    let kn = draw_scaled(vec![16], 0.5, &mut rng);
+    let kn = rng.scaled(&[16], false, 0.5);
     let steps = [
         qsa_step_inputs(32, 0, [0.35; 3], &mut rng),
         qsa_step_inputs(32, 32, [0.35; 3], &mut rng),
@@ -632,7 +599,6 @@ fn qsa_dense_incremental() {
         .iter()
         .map(|s| run_kept(&g, std::slice::from_ref(&kn), &mut st, 0, s).unwrap())
         .collect();
-
     for layout in [kept::DENSE, &kept::PAGED16 as &'static dyn Layout] {
         let dev = live_dev(&settings, layout, pins_with(BF16_FORM, BF16_FORM));
         let plan_dense = lower(&g, 0, &[(Seqs, 1), (Context, 64), (Rows, 32)], &dev).unwrap();

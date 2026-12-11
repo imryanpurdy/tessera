@@ -1,11 +1,8 @@
 //! Fused CUDA decode conv SiLU and per-head RMS tests.
-
 use tessera_attention as _;
 use tessera_cuda_rocm_attention as _;
-
 mod common;
 use common::as_f32;
-
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::{Hidden, Rows, Seqs};
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, PathSeg, TensorType};
@@ -148,7 +145,6 @@ fn row1_lowering_and_guards() {
         assert_eq!(cuda_entry(cs), "cf_row1_commit");
         assert_eq!(common::grid(cs).0, *across);
     }
-
     // Multi-row batches run one CTA row per slot.
     let g_r = build_graph_io(&Case(2048, 4, 1, 128, sc, true), None, false);
     let p2 = lower(&g_r, 0, &[(Seqs, 6), (Rows, 2)], &dev).unwrap();
@@ -160,7 +156,6 @@ fn row1_lowering_and_guards() {
     assert_eq!(pk2.promotes, 0);
     assert_eq!(entry_at(&pk2, 0), "cf_rows_rms_bf16_peek");
     assert_eq!(entry_at(&pk2, pk2.commit().start), "cf_rows_commit");
-
     // Dilated multi-row and mixed F32/BF16 keep conv_rows_cuda.
     let g_dil = build_graph_io(&Case(2048, 4, 3, 0, None, true), None, false);
     let bf16_act = dev.clone().pinned(io_pins(true, true, false));
@@ -169,7 +164,6 @@ fn row1_lowering_and_guards() {
         let p = lower(g, 0, &[(Seqs, 6), (Rows, rows)], d).unwrap();
         assert_eq!(entry_at(&p, 0), "cc_rows32_bf16_s_io");
     }
-
     // Uniform BF16 activations lower to _io fused and commit entries.
     let d_bf = dev.clone().pinned(io_pins(true, true, true));
     let d_f32 = dev.clone().pinned(io_pins(false, true, true));
@@ -200,7 +194,6 @@ fn row1_lowering_and_guards() {
     let (s_f32, s_bf) = (&p_f32.steps[0].kernel, &conv_step(&p_bf).kernel);
     assert_ne!(s_f32.load_key(), s_bf.load_key());
     assert!(s_bf.load(0).unwrap().written < s_f32.load(0).unwrap().written);
-
     // Non-128-aligned width declines fused RMS cleanly.
     let g_bad = build_graph_io(&Case(192, 4, 1, 64, None, true), None, false);
     assert!(lower(&g_bad, 0, &[(Seqs, 6), (Rows, 1)], &dev).is_err());
@@ -223,18 +216,11 @@ fn fused_live_parity() {
         Case(260, 4, 1, 0, None, true),
     ];
     // Single rows, then batches with repeats and restarts.
-    let singles = [
-        (0, 0),
-        (0, 1),
-        (2, 0),
-        (0, 2),
-        (0, 3),
-        (0, 4),
-        (2, 1),
-        (5, 0),
-        (0, 5),
-        (0, 0),
-    ];
+    let (slots, pos) = (
+        [0, 0, 2, 0, 0, 0, 2, 5, 0, 0],
+        [0, 1, 0, 2, 3, 4, 1, 0, 5, 0],
+    );
+    let singles: Vec<(u32, u32)> = slots.into_iter().zip(pos).collect();
     let multi: &[&[(u32, u32)]] = &[
         &[(0, 1), (2, 2)],
         &[(2, 3), (0, 2), (0, 3), (0, 4)],
@@ -244,7 +230,6 @@ fn fused_live_parity() {
     let long: Vec<(u32, u32)> = (0..40).map(|p| (3, p)).chain([(0, 2)]).collect();
     let mut steps: Vec<&[(u32, u32)]> = singles.chunks(1).collect();
     steps.extend(multi.iter().copied().chain([&long[..]]));
-
     for io_bf16 in [false, true] {
         for c in &cases {
             let g = build_graph_io(c, None, io_bf16);
@@ -411,14 +396,8 @@ fn tri_selection() {
     let pk = lower(&g_k, 0, &[(Seqs, 2), (Rows, 6), (PEEK, 1)], &d_k).unwrap();
     let cnt = |sl: &[tessera_lower::Step], e| sl.iter().filter(|s| &*s.kernel.entry() == e).count();
     let (sk, ck) = (&pk.steps[pk.forward()], &pk.steps[pk.commit()]);
-    assert_eq!(
-        (
-            cnt(sk, "cf_rows_tri_bf16_peek_io"),
-            cnt(ck, "cf_rows_tri_commit_io"),
-            pk.promotes
-        ),
-        (1, 1, 0)
-    );
+    assert_eq!(cnt(sk, "cf_rows_tri_bf16_peek_io"), 1);
+    assert_eq!((cnt(ck, "cf_rows_tri_commit_io"), pk.promotes), (1, 0));
     // CUDA and ROCm fuse 1D bias into tri/single convs.
     let g_b = common::build_tri_io(4096, 1024, 1024, 64, false, false, true);
     let g_b_io = common::build_tri_io(4096, 1024, 1024, 64, true, false, true);
@@ -449,14 +428,8 @@ fn tri_selection() {
         let d = Device::default().on(rp).pinned(io_pins(true, false, false));
         let pk = lower(&g_b, 0, &[(Seqs, 2), (Rows, 4), (PEEK, 1)], &d).unwrap();
         let (s, c) = (&pk.steps[pk.forward()], &pk.steps[pk.commit()]);
-        assert_eq!(
-            (
-                cnt(s, "cf_rows_btri_bf16_peek"),
-                cnt(c, "cf_rows_tri_commit"),
-                pk.promotes
-            ),
-            (1, 1, 0)
-        );
+        assert_eq!(cnt(s, "cf_rows_btri_bf16_peek"), 1);
+        assert_eq!((cnt(c, "cf_rows_tri_commit"), pk.promotes), (1, 0));
     }
 }
 
@@ -563,6 +536,7 @@ fn tri_parity() {
         let run = |g, ws, f, sub: &str, r: &mut Noise| {
             run_tri_batches(&s, &g, ws, f, sub, &batches, r);
         };
+        let sub = format!("conv_silu_tri_{tag}");
         if be == Backend::Cuda {
             for (wb, ib, km, pk) in [
                 (false, false, false, false),
@@ -572,13 +546,7 @@ fn tri_parity() {
                 (true, true, true, true),
             ] {
                 let g = common::build_tri_io(512, 512, 1024, 128, ib, km, false);
-                run(
-                    g,
-                    [512, 512, 1024],
-                    [wb, ib, false, pk],
-                    "conv_silu_tri_cuda",
-                    &mut rng,
-                );
+                run(g, [512, 512, 1024], [wb, ib, false, pk], &sub, &mut rng);
             }
         }
         for (wb, ib, pk) in [
@@ -588,7 +556,6 @@ fn tri_parity() {
             (true, false, true),
         ] {
             let g = common::build_tri_io(512, 256, 256, 64, ib, false, true);
-            let sub = format!("conv_silu_tri_{tag}");
             run(g, [512, 256, 256], [wb, ib, true, pk], &sub, &mut rng);
         }
     }
@@ -608,7 +575,6 @@ fn row1_knobs() {
     common::assert_bad_knobs(&dev, &bad);
     let kt = |g, sz, nm| common::KnobTarget::new(g, sz, &dev, Backend::Cuda, rule, nm);
     let c = Case(2048, 4, 1, 128, None, true);
-
     // Single conv and its PEEK commit twin honor min_blocks.
     let g1 = build_graph_io(&c, None, false);
     let mb4 = ["conv_silu_rms_cuda:min_blocks=4"];
@@ -622,7 +588,6 @@ fn row1_knobs() {
     assert!(!fsrc(c0).starts_with("#define CF_MIN_BLOCKS"));
     assert!(fsrc(c1).starts_with("#define CF_MIN_BLOCKS 4\n"));
     assert_ne!(c0.kernel.load_key(), c1.kernel.load_key());
-
     // Tri conv honors min_blocks and tri=0 disables tri fusion.
     let (g_tri, sz_tri) = (
         common::build_tri_io(2048, 2048, 4096, 128, false, false, false),
@@ -638,7 +603,6 @@ fn row1_knobs() {
     let p_nt = lower(&g_tri, 0, &sz_tri, &d_nt).unwrap();
     assert!(!p_nt.steps.iter().any(|s| s.kernel.name().contains("_tri_")));
     assert_eq!(p_nt.steps.iter().filter(|s| s.rule == rule).count(), 3);
-
     // Plan Rows=4 drives rows= and chip= scoping.
     let (g_f1, g_f2, sz_fix) = (
         build_graph_io(&c, Some(1), false),

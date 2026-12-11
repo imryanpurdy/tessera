@@ -1,8 +1,6 @@
 //! Entry and GPU edge tests for split-K sunk decode attention.
-
 use tessera_attention as _;
 use tessera_kernels as _;
-
 mod common;
 use common::{RaggedCase as Case, ragged_graph, run_step};
 use tessera_cuda_rocm_attention::{cuda_decode_source, rocm_decode_source};
@@ -92,7 +90,6 @@ fn cuda_decode_cancel_exact() {
     let plan = lower(&g, 0, &[(Context, 64), (Rows, 2)], &dev).unwrap();
     let mut runner = open(plan, &settings).unwrap();
     let mut store = Store::default();
-
     let (rows, heads, kv_heads, dim) = (2usize, 24usize, 8usize, 128usize);
     let [mut q, mut k, mut v] = zeros(rows);
     for i in 0..(rows * heads) {
@@ -131,7 +128,6 @@ fn cuda_decode_bf16_range() {
     let plan = lower(&g, 0, &[(Context, 64), (Rows, 8)], &dev).unwrap();
     assert!(has_entry(&plan, "cuda_dec_verify_tc_128_fp8"));
     let mut runner = open(plan, &settings).unwrap();
-
     let (rows, heads, kv_heads, dim) = (8usize, 24usize, 8usize, 128usize);
     let slots = vec![0u32, 0, 1, 1, 1, 1, 1, 1];
     let pos = vec![0u32, 1, 0, 1, 2, 3, 4, 5];
@@ -149,7 +145,6 @@ fn cuda_decode_bf16_range() {
         g1.is_finite() && (g1 - 0.5).abs() < 1e-3,
         "BF16 large-Q: {g1}"
     );
-
     // Mixed magnitudes in one half-row: Q=(2^26, 1), K0=(0, 16).
     let [mut qm, mut km, mut vm] = zeros(rows);
     for i in 0..(rows * heads) {
@@ -181,7 +176,6 @@ fn cuda_decode_bf16_tail() {
     assert!(has_entry(&plan, "cuda_dec_verify_tc_128_fp8") && !has_entry(&plan, "rocm_dec_merge"));
     let (k_slot, v_slot) = (plan.kept[0].1, plan.kept[1].1);
     let mut runner = open(plan, &settings).unwrap();
-
     // Preload 32,768 FP8 KV rows: K0=V0=0, tail K=(-160,0..), V=448.
     let (k_neg160, v_448) = (FP8_FORM.pack(&[-160.0])[0], FP8_FORM.pack(&[448.0])[0]);
     let mut k_bytes = vec![0u8; 2 * ctx * kv_heads * dim];
@@ -195,7 +189,6 @@ fn cuda_decode_bf16_tail() {
     }
     runner.held_mut().upload(k_slot, &k_bytes).unwrap();
     runner.held_mut().upload(v_slot, &v_bytes).unwrap();
-
     let [mut q, mut k, mut v] = zeros(rows);
     for i in 0..(rows * heads) {
         q[i * dim] = 1.25;

@@ -179,23 +179,13 @@ impl<'a> KnobTarget<'a> {
     /// Checks `prefix` and `load_key` change iff `hit`.
     pub fn check_prefix(&self, specs: &[&str], prefix: &str, hit: bool) {
         let (p0, p1) = (self.plan(&[]), self.plan(specs));
-        let (s0, s1) = (
-            rule_step(&p0, self.rule, self.name),
-            rule_step(&p1, self.rule, self.name),
-        );
-        let head = prefix
-            .split_whitespace()
-            .take(2)
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(!fixed_src(s0.kernel.source(), self.be).starts_with(&head));
+        let [s0, s1] = [&p0, &p1].map(|p| rule_step(p, self.rule, self.name));
+        let head: Vec<_> = prefix.split_whitespace().take(2).collect();
+        assert!(!fixed_src(s0.kernel.source(), self.be).starts_with(&head.join(" ")));
         let got = fixed_src(s1.kernel.source(), self.be).starts_with(prefix);
         assert_eq!(got, hit, "{specs:?}");
-        assert_eq!(
-            s0.kernel.load_key() != s1.kernel.load_key(),
-            hit,
-            "{specs:?}"
-        );
+        let moved = s0.kernel.load_key() != s1.kernel.load_key();
+        assert_eq!(moved, hit, "{specs:?}");
     }
 
     /// Checks each `"{spec},{tail}"` against `prefix` and `load_key`.

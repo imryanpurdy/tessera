@@ -1,8 +1,6 @@
 //! Selection of CUDA decode for long batches of distinct slots.
-
 use tessera_attention as _;
 use tessera_cuda_rocm_attention as _;
-
 mod common;
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::{self, Context, Rows, Segments};
@@ -70,11 +68,11 @@ fn cuda_mixed_spread() {
 /// One step's Q, K, V, slots and positions.
 fn rows_in(rng: &mut Noise, dim: usize, slots: Vec<u32>, positions: Vec<u32>) -> Vec<Tensor> {
     let n = slots.len();
-    let mut fill = |shape| common::draw_scaled(shape, 0.35, rng);
+    let mut fill = |shape: &[usize]| rng.scaled(shape, false, 0.35);
     vec![
-        fill(vec![n, 24, dim]),
-        fill(vec![n, 8, dim]),
-        fill(vec![n, 8, dim]),
+        fill(&[n, 24, dim]),
+        fill(&[n, 8, dim]),
+        fill(&[n, 8, dim]),
         Tensor::u32(vec![n], slots),
         Tensor::u32(vec![n], positions),
     ]
@@ -177,7 +175,6 @@ fn cuda_mixed_spread_parity() {
     assert!(!native || entry.as_deref() == Some("cuda_flash_sunk_128_fp8"));
     let one = rows_in(&mut rng, 128, split, pos);
     spread_parity(&settings, (&g, &few[..]), &dev8, &[one], (0.995, 8e-2));
-
     // FP8 D=256: 130 rows, one inner start at row 129.
     let g256 = common::kept_graph_seqs(2, Mask::Causal, 256, 130, 256, false);
     let sizes256 = [(Context, 256), (Rows, 130), (Segments, 2)];
@@ -189,7 +186,6 @@ fn cuda_mixed_spread_parity() {
     assert!(!native || entry.as_deref() == Some("cuda_flash_sunk_256_fp8"));
     let case = (&g256, &sizes256[..]);
     spread_parity(&settings, case, &dev8, &[fill, late], (0.995, 8e-2));
-
     // BF16 KV + BF16 I/O live parity across d=64/128/256.
     let pins = Pins::default()
         .kept(BF16_FORM)
@@ -260,7 +256,6 @@ fn decode_bounds_knobs() {
         "rocm_decode_sunk:long_verify_seen=8193",
     ];
     common::assert_bad_knobs(&dev, &bad);
-
     let g = common::kept_graph_seqs(64, Mask::Causal, 32_768, 64, 128, false);
     let (sz_cu, sz_tc) = (
         [(Context, 8192), (Rows, 8), (Segments, 1)],
@@ -268,14 +263,11 @@ fn decode_bounds_knobs() {
     );
     let kt =
         |g, sizes, base, be, rule, nm| common::KnobTarget::new(g, sizes, base, be, rule, Some(nm));
-    let (mb2, tmb2) = (
-        "cuda_decode_sunk:min_blocks=2",
-        "cuda_decode_sunk:tc_min_blocks=2",
-    );
+    let mb2 = "cuda_decode_sunk:min_blocks=2";
+    let tmb2 = "cuda_decode_sunk:tc_min_blocks=2";
     let t_cu = kt(&g, &sz_cu, &dev, Backend::Cuda, cu, "cuda_decode_split");
     let p_cu = "#define DEC_CUDA_MIN_BLOCKS 2\n";
     check_dec_bound(&t_cu, "cuda_decode_merge", mb2, p_cu, Some(tmb2));
-
     let dev_tc = dev
         .clone()
         .pinned(Pins::default().kept(FP8_FORM))
@@ -283,7 +275,6 @@ fn decode_bounds_knobs() {
     let t_tc = kt(&g, &sz_tc, &dev_tc, Backend::Cuda, tc, "cuda_decode_split");
     let p_tc = "#define DEC_TC_MIN_BLOCKS 2\n";
     check_dec_bound(&t_tc, "cuda_decode_merge", tmb2, p_tc, Some(mb2));
-
     let mk_rc = |a| Device::guess(&Settings::default()).on(common::test_platform("rocm", a, 65536));
     let (rocm, rocm12) = (mk_rc("gfx1151"), mk_rc("gfx1201"));
     let gr = common::kept_graph_seqs(2, Mask::Causal, 2048, 64, 128, false);
@@ -294,7 +285,6 @@ fn decode_bounds_knobs() {
         "#define DEC_ROCM_WAVES 3\n",
     );
     check_dec_bound(&t_rc, "rocm_decode_merge", w3, p_rc, None);
-
     // gfx1201 caps waves_per_eu=3 to 2 to stay within occupancy.
     let t12 = kt(&gr, &sz_rc, &rocm12, Backend::Rocm, rc, "rocm_decode_split");
     let (p2, p3) = (
@@ -310,7 +300,6 @@ fn decode_bounds_knobs() {
     assert_eq!((splits(&p11, rc), splits(&p12, rc)), (8, 16));
     let k11 = step(&p11, rc).unwrap().kernel.source();
     assert!(common::fixed_src(k11, Backend::Rocm).contains("DEC_SUNK_GC 4\n"));
-
     // Plan Rows=4 drives rows= and chip= scoping on 2*Rows graph.
     let g2 = common::doubled_kept_graph(2, 8192, 64, 128);
     let sz2 = [(Context, 8192), (Rows, 4), (Segments, 1)];

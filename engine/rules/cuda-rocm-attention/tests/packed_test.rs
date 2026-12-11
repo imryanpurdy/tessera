@@ -90,9 +90,9 @@ fn row_bounds(lens: &[usize]) -> Tensor {
 fn packed_inputs([h, hk, d]: [usize; 3], lens: &[usize], rng: &mut Noise) -> [Tensor; 4] {
     let m: usize = lens.iter().sum();
     [
-        common::draw_scaled(vec![m, h, d], 0.5, rng),
-        common::draw_scaled(vec![m, hk, d], 0.5, rng),
-        common::draw_scaled(vec![m, hk, d], 0.5, rng),
+        rng.scaled(&[m, h, d], false, 0.5),
+        rng.scaled(&[m, hk, d], false, 0.5),
+        rng.scaled(&[m, hk, d], false, 0.5),
         row_bounds(lens),
     ]
 }
@@ -185,7 +185,7 @@ fn packed_gpu_parity() {
     ] {
         let m: usize = lens.iter().sum();
         let bounds = row_bounds(lens);
-        let qkv = common::draw_scaled(vec![m, 3 * h * d], 0.5, &mut rng);
+        let qkv = rng.scaled(&[m, 3 * h * d], false, 0.5);
         let g_ref = fused_qkv_graph(h as u64, d as u64, c, DType::F32);
         let want = run(&g_ref, &[], 0, &[qkv.clone(), bounds.clone()]).unwrap();
         for (dt, pins, min_cos) in [

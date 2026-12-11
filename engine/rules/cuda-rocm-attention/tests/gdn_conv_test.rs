@@ -1,5 +1,4 @@
 //! The multi-row GDN conv walk against the unfused rules.
-
 use tessera_attention as _;
 use tessera_cuda_rocm_attention as _;
 use tessera_gpukit::backend::Backend;
@@ -9,7 +8,6 @@ use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Device, Pins, Settings, Weight};
 use tessera_run::{Run, open};
 use tessera_testkit::{Noise, max_abs_diff};
-
 mod common;
 
 /// Channels of q, k and v.
