@@ -318,28 +318,7 @@ fn check_gqa_indexer(settings: &Settings) {
     assert!(max_diff(got[1][0].floats().unwrap(), exp[0].floats().unwrap()) <= 1e-5);
 
     // Fused DSA Lightning Indexer with exact tree causal mask.
-    let im = model_dims(32);
-    let ik = im.kept(ty(vec![Seqs.into(), Context.into(), 128u64.into()], F32));
-    let [iq, ikin, iw, is, ip, imt] = im.entry(
-        Step,
-        [
-            pt(Role::Tokens, r3(32, 128), F32),
-            pt(Role::Tokens, r2(128), F32),
-            pt(Role::Tokens, r3(1, 32), F32),
-            pt(Role::Slots, r1(), U32),
-            pt(Role::Positions, r1(), U32),
-            pt(Role::Allowed, r2(3), U32),
-        ],
-    );
-    let ik_all = ikin.append(&ik, [&is, &ip]).gather(&is);
-    let sc = iq
-        .matmul_rows(&ik_all)
-        .act(Act::Relu)
-        .permute(&[0, 2, 1])
-        .matmul_rows(&iw)
-        .reshape([Rows, Context])
-        .tree_causal(&imt);
-    let g_idx = im.finish([(Role::Logits, &sc)]);
+    let g_idx = indexer_graph(32, 32, 128);
     let ip0 = lower(
         &g_idx,
         0,
@@ -361,34 +340,161 @@ fn check_gqa_indexer(settings: &Settings) {
                 .any(|st| st.kernel.name() == "cuda_tree_indexer")
         );
     }
-    let mk_i = |r: usize, pos: Vec<u32>, meta: Vec<u32>, seed: u64| {
-        [
-            Tensor::f32(vec![r, 32, 128], det(r * 32 * 128, seed)),
-            Tensor::f32(vec![r, 128], det(r * 128, seed + 1)),
-            Tensor::f32(vec![r, 1, 32], det(r * 32, seed + 2)),
-            Tensor::u32(vec![r], vec![0; r]),
-            Tensor::u32(vec![r], pos),
-            Tensor::u32(vec![r, 3], meta),
-        ]
-    };
-    let x0 = mk_i(prefix, (0..prefix as u32).collect(), lin_meta(prefix), 20);
-    let x1 = mk_i(m, tree_pos, tmeta, 23);
+    let x0 = indexer_inputs(
+        prefix,
+        32,
+        128,
+        (0..prefix as u32).collect(),
+        lin_meta(prefix),
+        20,
+    );
+    let x1 = indexer_inputs(m, 32, 128, tree_pos, tmeta, 23);
     let mut ist = Store::default();
     let _ = run_kept(&g_idx, &[], &mut ist, 0, &x0).unwrap();
     let iexp = run_kept(&g_idx, &[], &mut ist, 0, &x1).unwrap();
     let igot = run_seq(settings, &[&ip0, &ip1], &[&x0, &x1], false);
-    for (a, b) in igot[1][0]
-        .floats()
-        .unwrap()
-        .iter()
-        .zip(iexp[0].floats().unwrap())
-    {
+    assert_scores(
+        igot[1][0].floats().unwrap(),
+        iexp[0].floats().unwrap(),
+        |_| 1e-4,
+    );
+}
+
+fn indexer_graph(max_ctx: u64, heads: u64, dim: u64) -> Graph {
+    let im = model_dims(max_ctx);
+    let ik = im.kept(ty(vec![Seqs.into(), Context.into(), dim.into()], F32));
+    let [iq, ikin, iw, is, ip, imt] = im.entry(
+        Step,
+        [
+            pt(Role::Tokens, r3(heads, dim), F32),
+            pt(Role::Tokens, r2(dim), F32),
+            pt(Role::Tokens, r3(1, heads), F32),
+            pt(Role::Slots, r1(), U32),
+            pt(Role::Positions, r1(), U32),
+            pt(Role::Allowed, r2(3), U32),
+        ],
+    );
+    let ik_all = ikin.append(&ik, [&is, &ip]).gather(&is);
+    let sc = iq
+        .matmul_rows(&ik_all)
+        .act(Act::Relu)
+        .permute(&[0, 2, 1])
+        .matmul_rows(&iw)
+        .reshape([Rows, Context])
+        .tree_causal(&imt);
+    im.finish([(Role::Logits, &sc)])
+}
+
+fn indexer_inputs(
+    r: usize,
+    heads: usize,
+    dim: usize,
+    pos: Vec<u32>,
+    meta: Vec<u32>,
+    seed: u64,
+) -> [Tensor; 6] {
+    [
+        Tensor::f32(vec![r, heads, dim], det(r * heads * dim, seed)),
+        Tensor::f32(vec![r, dim], det(r * dim, seed + 1)),
+        Tensor::f32(vec![r, 1, heads], det(r * heads, seed + 2)),
+        Tensor::u32(vec![r], vec![0; r]),
+        Tensor::u32(vec![r], pos),
+        Tensor::u32(vec![r, 3], meta),
+    ]
+}
+
+fn assert_scores(got: &[f32], exp: &[f32], tol: impl Fn(f32) -> f32) {
+    for (&a, &b) in got.iter().zip(exp) {
         if b.is_infinite() {
             assert!(a.is_infinite() && a.is_sign_negative());
         } else {
-            assert!((a - b).abs() <= 1e-4, "{a} vs {b}");
+            assert!((a - b).abs() <= tol(b), "{a} vs {b}");
         }
     }
+}
+
+#[test]
+fn tree_indexer_tc_parity() {
+    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+        return;
+    };
+    let (prefix, m, heads, dim) = (16usize, 8usize, 64u64, 128u64);
+    let parents: &[i32] = &[-1, 0, 0, 1, 1, 2, 3, 5];
+    let g = indexer_graph(2048, heads, dim);
+    let plan = |r, c, d: &Device| lower(&g, 0, &[(Rows, r), (Context, c)], d).unwrap();
+    let plat = open(plan(1, 1, &Device::guess(&settings)), &settings)
+        .unwrap()
+        .platform();
+    if plat.bf16_tile().is_none() {
+        return;
+    }
+    let tpos: Vec<u32> = (0..m as u32).map(|i| prefix as u32 + i).collect();
+    let tmeta = tree_meta(prefix as u32, parents);
+    let (h, d) = (heads as usize, dim as usize);
+    let x0 = indexer_inputs(
+        prefix,
+        h,
+        d,
+        (0..prefix as u32).collect(),
+        lin_meta(prefix),
+        31,
+    );
+    let x1 = indexer_inputs(m, h, d, tpos, tmeta, 37);
+    fn find_idx(p: &Plan) -> &tessera_lower::Step {
+        p.steps
+            .iter()
+            .find(|s| s.kernel.name() == "cuda_tree_indexer")
+            .unwrap()
+    }
+    for (form, want) in [
+        (FP8_FORM, "tree_indexer_tc_fp8"),
+        (BF16_FORM, "tree_indexer_tc_bf16"),
+    ] {
+        let mut pins = Pins::all(F32_FORM);
+        pins.kept = form;
+        let dev_tc = Device::default()
+            .on(plat.clone())
+            .pinned(pins)
+            .favoring("cuda_tree_indexer");
+        let mut dev_sc = dev_tc.clone();
+        dev_sc.knobs.parse("cuda_tree_indexer:tc=0").unwrap();
+        let (pt0, pt1) = (
+            plan(prefix as u64, prefix as u64, &dev_tc),
+            plan(m as u64, (prefix + m) as u64, &dev_tc),
+        );
+        let (ps0, ps1) = (
+            plan(prefix as u64, prefix as u64, &dev_sc),
+            plan(m as u64, (prefix + m) as u64, &dev_sc),
+        );
+        let tessera_lower::Source::Fixed { entry, .. } = find_idx(&pt1).kernel.source() else {
+            panic!("expected fixed source");
+        };
+        assert_eq!(entry, want);
+        let got = run_seq(&settings, &[&pt0, &pt1], &[&x0, &x1], false);
+        let exp = run_seq(&settings, &[&ps0, &ps1], &[&x0, &x1], false);
+        assert_scores(
+            got[1][0].floats().unwrap(),
+            exp[1][0].floats().unwrap(),
+            |b| b.abs().max(1.0) * 0.02,
+        );
+    }
+    let mut pins = Pins::all(F32_FORM);
+    pins.kept = FP8_FORM;
+    let mut d_mb = Device::default()
+        .on(plat)
+        .pinned(pins)
+        .favoring("cuda_tree_indexer");
+    d_mb.knobs.parse("cuda_tree_indexer:min_blocks=3").unwrap();
+    d_mb.knobs.parse("cuda_tree_indexer:tile_keys=256").unwrap();
+    let p_mb = plan(4, 1024, &d_mb);
+    let tessera_lower::Source::Fixed { text, .. } = find_idx(&p_mb).kernel.source() else {
+        panic!("expected fixed source");
+    };
+    assert!(
+        text.0
+            .iter()
+            .any(|s| s.contains("#define TREE_IDX_MIN_BLOCKS 3"))
+    );
 }
 
 #[test]
