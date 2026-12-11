@@ -26,10 +26,14 @@ tessera_registry::knob_table! {
     warps = 4, knob 1..=16;
     cols = 4, knob 1..=8;
     min_blocks = 4, knob 1..=16;
+    hw16_min_blocks, knob 1..=16, unset;
+    min_grid = 0, knob 0..=2048;
     max_mt = 4, knob 1..=4;
     evict = 0, knob 0..=1;
     hw16 = 1, knob 0..=1;
     u4_min_k = 1024, knob 256..=16384;
+    hw16_min_blocks = 6, chip "sm_121";
+    min_grid = 96, chip "sm_121";
 }
 
 const DOT_ENTRIES: [&str; 3] = [
@@ -250,6 +254,24 @@ fn propose_batched(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let mt = dot_mt(m, tune.max_mt());
     let hw16 = x_bf16 && w_bf16 && k == STEP && tune.hw16() != 0;
     let u4 = !hw16 && x_bf16 && w_bf16 && k >= tune.u4_min_k() && k.is_multiple_of(8);
+    let warps = tune.warps();
+    let groups = warps * if hw16 { 2 } else { 1 };
+    let rtiles = m.div_ceil(mt);
+    let mut cols = tune.cols();
+    let min_grid = tune.min_grid();
+    while cols > 1
+        && batches
+            .saturating_mul(rtiles)
+            .saturating_mul(n.div_ceil(groups * cols))
+            < min_grid
+    {
+        cols = cols.div_ceil(2);
+    }
+    let min_blocks = if hw16 {
+        tune.hw16_min_blocks().unwrap_or_else(|| tune.min_blocks())
+    } else {
+        tune.min_blocks()
+    };
     let kernel = CudaBatched {
         batches,
         m,
@@ -258,9 +280,9 @@ fn propose_batched(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         x_div,
         mt,
         flags,
-        warps: tune.warps(),
-        cols: tune.cols(),
-        min_blocks: tune.min_blocks(),
+        warps,
+        cols,
+        min_blocks,
         evict: tune.evict() != 0,
         hw16,
         u4,
