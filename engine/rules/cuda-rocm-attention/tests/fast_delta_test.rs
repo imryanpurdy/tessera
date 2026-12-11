@@ -217,6 +217,14 @@ fn fast_delta_wy_knob() {
             && !common::has_step(&low(&gs, 64, &dev), "fast_delta_prep")
             && !common::has_step(&low(&gs, 4, &on), "fast_delta_rows")
     );
+    let d120 = Device::default()
+        .on(common::test_platform("cuda", "sm_120", 96 * 1024))
+        .with_compute(Compute::Bf16);
+    let off = with_knob(&d120, "scalar_wy=0");
+    assert!(
+        common::has_step(&low(&gs, 64, &d120), "fast_delta_prep")
+            && !common::has_step(&low(&gs, 64, &off), "fast_delta_prep")
+    );
     let sm75 = Device::default().on(common::test_platform("cuda", "sm_75", 48 * 1024));
     assert!(!common::has_step(&low(&g, 4, &sm75), "fast_delta_rows"));
     step_of(

@@ -16,6 +16,7 @@ tessera_registry::knob_table! {
     kernel "fast_delta_rows";
     wy_min_rows = 64, knob 32..=512;
     scalar_wy = 0, knob 0..=1;
+    scalar_wy = 1, chip "sm_120";
     wy_min_blocks, knob 1..=4, unset;
     rec_min_blocks, knob 1..=4, unset;
     rec_v_tile = 32, knob 16..=32;
