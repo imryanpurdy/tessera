@@ -1,6 +1,6 @@
 //! Hub weights through a local model-loader, read in place.
 
-use crate::dense::{self, SHARD};
+use crate::dense;
 use crate::hub::{EXLR8, MANIFESTS, components, exlr8_files, sole_manifest, wanted};
 use crate::manifest::{self, Pick};
 use crate::{Error, io, pinned, safe_path};
@@ -596,6 +596,10 @@ pub(crate) fn snapshot(
         true => Some(components(&dir.join("model_index.json"))?),
         false => None,
     };
+    if exlr8 {
+        dense::validate_overrides(&names, read.dense_overrides())
+            .map_err(|e| Error::Http(repo.into(), e))?;
+    }
     let want = match exlr8 {
         true => exlr8_files(&names, width.unwrap_or(WIDTH), picked, &read),
         false => wanted(&names, folders.as_deref()),
@@ -606,7 +610,7 @@ pub(crate) fn snapshot(
     let widths = read.dense();
     let mut shards = Vec::new();
     for name in &want {
-        if name.starts_with(SHARD) && !widths.is_empty() {
+        if dense::is_layer_shard(name) && !widths.is_empty() {
             shards.push((name.to_string(), sizes[name]));
         }
     }

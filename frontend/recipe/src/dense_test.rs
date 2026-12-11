@@ -1,4 +1,6 @@
-use crate::dense::{Widths, plan, spans, subtract};
+use crate::dense::{
+    Widths, is_layer_shard, plan, selected_files, spans, subtract, validate_overrides,
+};
 use tessera_checkpoint::exlr8::Manifest;
 
 #[test]
@@ -37,4 +39,37 @@ fn subtract_leaves_gaps() {
     let have = [(10, 20), (30, 40)];
     assert_eq!(subtract(&[(0, 50)], &have), [(0, 10), (20, 30), (40, 50)]);
     assert!(subtract(&[(12, 18)], &have).is_empty());
+}
+
+#[test]
+fn dense_override_selection() {
+    let f = |s| format!("dense/{s}.safetensors");
+    let names = [
+        "exlr8-vocab",
+        "vision-bf16",
+        "exlr8-dense-000",
+        "exlr8-dense-001",
+        "mxfp8/exlr8-dense-000",
+        "mxfp8/exlr8-dense-001",
+        "bf16_l0/exlr8-dense-000",
+        "bf16/exlr8-dense-000",
+        "nested/deep/exlr8-dense-000",
+    ]
+    .map(f);
+    assert!(is_layer_shard(&names[2]) && is_layer_shard(&names[4]));
+    assert!(!is_layer_shard(&names[0]) && !is_layer_shard(&names[8]));
+    let pick = |ov: &[String]| {
+        let mut v: Vec<_> = selected_files(&names, ov).into_iter().collect();
+        v.sort();
+        v
+    };
+    assert_eq!(pick(&[]), [&names[2], &names[3], &names[0], &names[1]]);
+    let stack = Manifest::parse(r#"{"dense":["mxfp8","bf16_l0"],"layers":{}}"#).unwrap();
+    validate_overrides(&names, stack.dense_overrides()).unwrap();
+    assert_eq!(
+        pick(stack.dense_overrides()),
+        [&names[6], &names[0], &names[5], &names[1]]
+    );
+    let miss = Manifest::parse(r#"{"dense":["none"],"layers":{}}"#).unwrap();
+    assert!(validate_overrides(&names, miss.dense_overrides()).is_err());
 }

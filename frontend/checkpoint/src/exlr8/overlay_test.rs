@@ -44,26 +44,15 @@ fn check_overlay_dense(dir: &Path) {
     let base = Release::open(dir).manifest("bit225").unwrap();
     let healed = Release::open(dir).manifest("qh225").unwrap();
     let qh_file = dir.join("manifests/exlr8-manifest-qh225.safetensors");
+    let l0n = "model.layers.0.norm.weight";
+    assert_eq!(healed.floats(l0n).unwrap(), [2.0; 4]);
+    assert_eq!(Offer::packed(&healed, l0n).unwrap(), bf16_bytes(&[2.0; 4]));
     assert_eq!(
-        healed.floats("model.layers.0.norm.weight").unwrap(),
-        [2.0; 4]
-    );
-    assert_eq!(
-        Offer::packed(&healed, "model.layers.0.norm.weight").unwrap(),
-        bf16_bytes(&[2.0; 4])
-    );
-    assert_eq!(
-        Offer::packed_rows(&healed, "model.layers.0.norm.weight", (1, 2)).unwrap(),
+        Offer::packed_rows(&healed, l0n, (1, 2)).unwrap(),
         bf16_bytes(&[2.0; 2])
     );
-    assert_eq!(
-        healed
-            .raw_location("model.norm.weight")
-            .unwrap()
-            .unwrap()
-            .path,
-        qh_file
-    );
+    let loc = healed.raw_location("model.norm.weight").unwrap().unwrap();
+    assert_eq!(loc.path, qh_file);
     assert_eq!(healed.floats("model.norm.weight").unwrap(), [3.0; 4]);
     assert_eq!(healed.floats("aux.norm.weight").unwrap(), [9.0, 10.0]);
     assert_eq!(healed.floats("model.layers.0.tr.suh").unwrap(), [1.0; 128]);
@@ -83,14 +72,10 @@ fn check_overlay_dense(dir: &Path) {
         got
     };
     let tr_w = scaled("model.layers.0.tr.weight", 4.0);
-    let tr_p = healed.packed("model.layers.0.tr.weight", None).unwrap();
+    let tr = "model.layers.0.tr.weight";
+    let tr_p = healed.packed(tr, None).unwrap();
     assert_eq!(trellis::TRELLIS_K2_ROT.unpack_all(&tr_p), tr_w);
-    assert_eq!(
-        healed
-            .packed("model.layers.0.tr.weight", Some((0, 128)))
-            .unwrap(),
-        tr_p
-    );
+    assert_eq!(healed.packed(tr, Some((0, 128))).unwrap(), tr_p);
     let q_w = scaled("model.layers.0.q.weight", 3.0);
     let q_p = healed.packed("model.layers.0.q.weight", None).unwrap();
     assert_eq!(trellis::TRELLIS_K3_PMCGX_ROT.unpack_all(&q_p), q_w);
@@ -110,22 +95,15 @@ fn check_overlay_dense(dir: &Path) {
         ("model.layers.0.row.weight", 2.0),
         ("model.embed_tokens.weight", 2.0),
     ] {
-        let want = scaled(name, factor);
-        let want_b = bf16_bytes(&want);
+        let want_b = bf16_bytes(&scaled(name, factor));
+        let half = &want_b[want_b.len() / 2..];
         assert_eq!(Offer::packed(&healed, name).unwrap(), want_b, "{name}");
-        assert_eq!(
-            Offer::packed_rows(&healed, name, (1, 1)).unwrap(),
-            &want_b[want_b.len() / 2..],
-            "{name} row"
-        );
+        assert_eq!(Offer::packed_rows(&healed, name, (1, 1)).unwrap(), half);
     }
     // Switching back to a JSON manifest clears overlay overrides.
     let reset = healed.manifest("bit225").unwrap();
     assert_eq!(reset.floats("model.norm.weight").unwrap(), [1.0; 4]);
-    assert_eq!(
-        reset.floats("model.layers.0.norm.weight").unwrap(),
-        [1.0; 4]
-    );
+    assert_eq!(reset.floats(l0n).unwrap(), [1.0; 4]);
 }
 
 fn check_overlay_single(dir: &Path) {
@@ -245,18 +223,10 @@ fn serve_faulty_remote(
         };
         match fault {
             RemoteFault::HugeKnownTotal | RemoteFault::HugeUnknownTotal => {
-                let len = if matches!(fault, RemoteFault::HugeKnownTotal) {
-                    64
-                } else {
-                    65_536
-                };
+                let known = matches!(fault, RemoteFault::HugeKnownTotal);
+                let (len, total) = if known { (64, "64") } else { (65_536, "*") };
                 let mut body = vec![0u8; len];
                 body[..8].copy_from_slice(&500_000_000u64.to_le_bytes());
-                let total = if matches!(fault, RemoteFault::HugeKnownTotal) {
-                    len.to_string()
-                } else {
-                    "*".into()
-                };
                 reply.headers = vec![format!("Content-Range: bytes 0-{}/{total}", len - 1)];
                 reply.body = body;
             }
@@ -405,7 +375,7 @@ fn check_overlay_bad(dir: &Path) {
             "F16",
             vec![128],
             halves(&[1.0; 128]),
-            "unpicked dense width",
+            "unpicked",
         ),
         (
             "vocab.missing.weight",
@@ -497,14 +467,12 @@ fn check_corrupt_base(dir: &Path) {
 
 /// Malformed base `.record` tensors return format errors without panicking.
 fn check_malformed_record(dir: &Path) {
+    let (v1, ov) = (
+        [f32t("norm.weight", &[1.0])],
+        [f16t("dense.L000.tr.suh", &[128], &[1.0; 128])],
+    );
     let cases = [
-        (
-            "short",
-            "I64",
-            vec![3],
-            i64s(&[1, 128, 128]),
-            "malformed record",
-        ),
+        ("short", "I64", vec![3], i64s(&[1, 128, 128]), "malformed"),
         ("dtype", "I32", vec![8], vec![0u8; 32], "expected I64"),
         (
             "neg",
@@ -523,16 +491,12 @@ fn check_malformed_record(dir: &Path) {
     ];
     for (tag, dt, sh, bytes, want) in cases {
         let sub = dir.join(format!("rec_{tag}"));
-        write(
-            &sub.join("dense/exlr8-vocab.safetensors"),
-            &[f32t("norm.weight", &[1.0])],
-        );
+        write(&sub.join("dense/exlr8-vocab.safetensors"), &v1);
         let dn = [
             ("tr.record", dt, sh, bytes),
             f16t("tr.suh", &[128], &[0.5; 128]),
         ];
         write(&sub.join("dense/exlr8-dense-000.safetensors"), &dn);
-        let ov = [f16t("dense.L000.tr.suh", &[128], &[1.0; 128])];
         write_overlay(&sub, "qh", &EMPTY, &ov);
         let err = Release::open(&sub).manifest("qh").err().expect(tag);
         assert!(err.to_string().contains(want), "{tag}: {err}");
@@ -553,39 +517,34 @@ fn overlay_manifest() {
     check_malformed_record(&dir.join("malformed"));
     check_int8(&dir.join("int8"));
     check_vocab_override(&dir.join("vocab-ov"));
+    check_dense_overrides(&dir.join("dense-ov"));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn check_vocab_override(dir: &Path) {
     make_overlay_release(dir);
-    let make_ov = |name: &str, t: Tensor| {
-        let m_json = format!(
+    for (name, t) in [
+        ("layer0", bf16t("dense.L000.norm.weight", &[2.0; 4])),
+        ("vnorm", bf16t("vocab.norm.weight", &[3.0; 4])),
+    ] {
+        let mj = format!(
             r#"{{"format":"exlr8-v4-manifest","name":"{name}","dense":{{"0":{{"q":3}}}}}}"#
         );
-        write_overlay(
-            dir,
-            name,
-            &[
-                ("format", "exlr8-v4-manifest"),
-                ("manifest", &m_json),
-                ("name", name),
-                ("slices", "{}"),
-            ],
-            &[t],
-        );
-    };
-    make_ov("layer0", bf16t("dense.L000.norm.weight", &[2.0; 4]));
-    make_ov("vnorm", bf16t("vocab.norm.weight", &[3.0; 4]));
+        let meta = [
+            ("format", "exlr8-v4-manifest"),
+            ("manifest", &mj),
+            ("name", name),
+            ("slices", "{}"),
+        ];
+        write_overlay(dir, name, &meta, &[t]);
+    }
     let ov_path = dir.join("alt-vocab.safetensors");
-    write(
-        &ov_path,
-        &[
-            ("lm_head.record", "I64", vec![8], record(6, 2, 2, 0)),
-            ("lm_head.bf16", "BF16", vec![2, 2], bf16_bytes(&[-1.0; 4])),
-            bf16t("norm.weight", &[-1.0; 4]),
-        ],
-    );
-    // Non-conflicting manifest layers cleanly with vocab override.
+    let vt = [
+        ("lm_head.record", "I64", vec![8], record(6, 2, 2, 0)),
+        ("lm_head.bf16", "BF16", vec![2, 2], bf16_bytes(&[-1.0; 4])),
+        bf16t("norm.weight", &[-1.0; 4]),
+    ];
+    write(&ov_path, &vt);
     let layered = exlr8::open_manifest_vocab(dir, Some("layer0"), Some(&ov_path)).unwrap();
     assert_eq!(layered.floats("model.norm.weight").unwrap(), [-1.0; 4]);
     assert_eq!(layered.floats("lm_head.weight").unwrap(), [-1.0; 4]);
@@ -593,18 +552,17 @@ fn check_vocab_override(dir: &Path) {
         layered.floats("model.layers.0.norm.weight").unwrap(),
         [2.0; 4]
     );
-    // Manifest modifying a changed vocab tensor fails.
     let err = exlr8::open_manifest_vocab(dir, Some("vnorm"), Some(&ov_path))
         .err()
-        .expect("conflicting vocab manifest must fail");
+        .unwrap();
     let msg = err.to_string();
     assert!(
         msg.contains("conflict") && msg.contains("norm.weight"),
         "{msg}"
     );
-    // SHA-256 verification and sidecar fast-fail.
     use sha2::Digest as _;
-    let got: String = sha2::Sha256::digest(std::fs::read(&ov_path).unwrap())
+    let raw = std::fs::read(&ov_path).unwrap();
+    let got: String = sha2::Sha256::digest(&raw)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
@@ -728,6 +686,95 @@ fn check_int8(dir: &Path) {
     let sp = dir.join("sums.safetensors");
     build(&sp, descs, &|t| t[7].3[0] ^= 1);
     assert!(format::verify_dense(&File::open(&sp).unwrap(), "dense", "b").is_err());
+}
+
+fn check_dense_overrides(dir: &Path) {
+    let m4 = [("format", "exlr8-v4"), ("tensor_prefix", "model.layers.")];
+    let fl = |r: &Release, k| r.floats(k).unwrap();
+    for (rel, v) in [
+        ("exlr8-dense-000", 1.0),
+        ("exlr8-dense-001", 1.5),
+        ("mxfp8/exlr8-dense-000", 2.0),
+        ("mxfp8/exlr8-dense-001", 2.5),
+        ("bf16_l0/exlr8-dense-000", 3.0),
+    ] {
+        let mut w = [v; 16];
+        w[0] = v + 0.5;
+        let raw = bf16_bytes(&w);
+        let ts = [
+            bf16t("norm.weight", &[v; 4]),
+            ("proj.bf16", "BF16", vec![4, 4], raw.clone()),
+            ("proj.record", "I64", vec![8], record(6, 4, 4, 0)),
+            ("proj.checksum", "U64", vec![1], u64s(&[xxh64(&[&raw])])),
+        ];
+        write_meta(&dir.join(format!("dense/{rel}.safetensors")), &m4, &ts);
+    }
+    for (sub, v) in [("dense/", 1.0), ("dense/bf16_vocab/", 4.0)] {
+        let p = |f| dir.join(format!("{sub}{f}.safetensors"));
+        write(&p("exlr8-vocab"), &[bf16t("norm.weight", &[v; 4])]);
+        write(&p("exlr8-extra-aux"), &[bf16t("aux.norm.weight", &[v; 4])]);
+    }
+    for (n, x) in [
+        ("base", ""),
+        ("mx", r#","dense":["mxfp8"]"#),
+        ("stack", r#","dense":["mxfp8","bf16_l0","bf16_vocab"]"#),
+        ("comb", r#","dense":{"overrides":["bf16_vocab"]}"#),
+    ] {
+        let j = format!(r#"{{"format":"exlr8-v4-manifest","name":"{n}"{x},"layers":{{}}}}"#);
+        write_manifest(dir, n, &j);
+    }
+    let (l0n, l1n) = ("model.layers.0.norm.weight", "model.layers.1.norm.weight");
+    let (vn, p0) = ("model.norm.weight", "model.layers.0.proj.weight");
+    for (name, e0, e1, ev) in [
+        ("mx", 2.0, 2.5, 1.0),
+        ("stack", 3.0, 2.5, 4.0),
+        ("comb", 1.0, 1.5, 4.0),
+    ] {
+        let r = Release::open(dir).manifest(name).unwrap();
+        assert_eq!(
+            [fl(&r, l0n)[0], fl(&r, l1n)[0], fl(&r, p0)[0]],
+            [e0, e1, e0 + 0.5]
+        );
+        assert_eq!([fl(&r, vn)[0], fl(&r, "aux.norm.weight")[0]], [ev, ev]);
+        if name == "comb" {
+            assert_eq!(fl(&r.manifest("base").unwrap(), vn), [1.0; 4]);
+        }
+    }
+    let qh_j = r#"{"format":"exlr8-v4-manifest","name":"qh_mx","dense":["mxfp8"],"layers":{}}"#;
+    let qm = [("format", "exlr8-v4-manifest"), ("manifest", qh_j)];
+    write_overlay(
+        dir,
+        "qh_mx",
+        &qm,
+        &[bf16t("dense.L000.norm.weight", &[9.0; 4])],
+    );
+    let qh = Release::open(dir).manifest("qh_mx").unwrap();
+    assert_eq!([fl(&qh, l0n)[0], fl(&qh, p0)[0]], [9.0, 2.5]);
+    std::fs::create_dir_all(dir.join("dense/empty_opt")).unwrap();
+    for (n, d) in [
+        ("missing", r#"["no_such"]"#),
+        ("empty", r#"["empty_opt"]"#),
+        ("dup", r#"["mxfp8","mxfp8"]"#),
+        ("unsafe", r#"["../etc"]"#),
+        ("badtype", r#""mxfp8""#),
+    ] {
+        write_manifest(dir, n, &format!(r#"{{"dense":{d},"layers":{{}}}}"#));
+        assert!(Release::open(dir).manifest(n).is_err(), "{n}");
+    }
+    let gdir = dir.join("groups");
+    let gm = [("format", "exlr8-v4"), ("model_profile", "qwen4_text")];
+    for (rel, val) in [
+        ("bf16/exlr8-vocab", 4.0),
+        ("exlr8-dense-text-000", 1.0),
+        ("bf16/exlr8-dense-text-000", 5.0),
+    ] {
+        let p = gdir.join(format!("dense/{rel}.safetensors"));
+        write_meta(&p, &gm, &[bf16t("norm.weight", &[val; 4])]);
+    }
+    write_manifest(&gdir, "bf", r#"{"name":"bf","dense":["bf16"],"layers":{}}"#);
+    assert!(exlr8::is_release(&gdir));
+    let gr = exlr8::open_manifest(&gdir, Some("bf")).unwrap();
+    assert_eq!([fl(&gr, l0n)[0], fl(&gr, vn)[0]], [5.0, 4.0]);
 }
 
 /// Needs `TESSERA_K56_SAMPLES`: K5 and K6 mul1-f16 encodes and weights.

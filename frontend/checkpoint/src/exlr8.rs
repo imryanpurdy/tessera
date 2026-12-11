@@ -18,7 +18,8 @@ use format::{codes, halves, matrix, packed_dense, packed_dense_axis0};
 use overlay::{Overlay, View};
 use pack::open_local;
 use shard::{
-    Dense, Groups, Shard, expert_layers, layer_prefix, merge_extras, offered, past, scan_extras,
+    Dense, Groups, Shard, check_local_dense_overrides, expert_layers, layer_prefix, merge_extras,
+    offered, parse_dense_field, past, resolve_dense_in, scan_extras,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -65,7 +66,10 @@ enum Where {
 /// Whether `dir` holds an exlr8 release directory.
 pub fn is_release(dir: &Path) -> bool {
     let file = |stem: &str| dir.join(format!("{stem}.safetensors")).is_file();
-    file(VOCAB) || file("exlr8-vocab") || (file(WHOLE) && file(&experts::index_file(0)))
+    file(VOCAB)
+        || shard::has_override_vocab(dir)
+        || file("exlr8-vocab")
+        || (file(WHOLE) && file(&experts::index_file(0)))
 }
 
 pub use overlay::{verify_sha256, vocab_file};
@@ -151,7 +155,7 @@ impl Release {
             reads,
             overlay: None,
         };
-        release.layout = release.detect_layout();
+        release.layout = release.detect_layout(&[]);
         release
     }
 
@@ -162,27 +166,25 @@ impl Release {
         let found = self.with(WHOLE, |f| Ok(layer_prefix(f)))?;
         Ok(Dense {
             prefix: named.or(found).unwrap_or_else(|| "model.layers.".into()),
-            dense_full_names: false,
-            vocab_prefix: String::new(),
-            vocab: Vec::new(),
             single: Some(WHOLE.into()),
             extras: vec![WHOLE.into()],
             plain: true,
-            widths: HashMap::new(),
-            experts: experts::Widths::default(),
+            ..Dense::default()
         })
     }
 
-    fn detect_layout(&self) -> Layout {
-        for (vocab, subdir) in [(VOCAB, "dense/"), ("exlr8-vocab", "")] {
-            if let Ok(Some(mut g)) = self.with(vocab, |f| Groups::read(f, subdir)) {
+    fn detect_layout(&self, overrides: &[String]) -> Layout {
+        let vocab = self.resolve_dense(overrides, VOCAB);
+        for (v, subdir) in [(vocab.as_str(), "dense/"), ("exlr8-vocab", "")] {
+            if let Ok(Some(mut g)) = self.with(v, |f| Groups::read(f, subdir)) {
+                g.overrides = overrides.to_vec();
                 if let Where::Dir(dir) = &self.at {
                     g.scan_dir(dir);
                 }
                 return Layout::Groups(g);
             }
             if subdir == "dense/"
-                && let Ok(d) = self.read_dense()
+                && let Ok(d) = self.read_dense(overrides)
             {
                 return Layout::Dense(d);
             }
@@ -190,10 +192,20 @@ impl Release {
         Layout::Groups(Groups::fallback())
     }
 
-    fn extras_in(&self, subdir: &str) -> Vec<String> {
-        match &self.at {
-            Where::Dir(dir) => scan_extras(dir, subdir),
-            Where::Url(_) => Vec::new(),
+    /// Resolves a `dense/` shard stem through `overrides` (later wins).
+    fn resolve_dense(&self, overrides: &[String], base: &str) -> String {
+        resolve_dense_in(overrides, base, |f| self.exists(f))
+    }
+
+    fn dense_layer(&self, d: &Dense, layer: usize) -> String {
+        self.resolve_dense(&d.overrides, &format!("dense/exlr8-dense-{layer:03}"))
+    }
+
+    /// Active dense override subdirectories from the loaded manifest.
+    pub(crate) fn dense_overrides(&self) -> &[String] {
+        match &self.layout {
+            Layout::Dense(d) => &d.overrides,
+            Layout::Groups(g) => &g.overrides,
         }
     }
 
@@ -219,71 +231,33 @@ impl Release {
     }
 
     /// The `dense/` layout's names, if the release has that layout.
-    fn read_dense(&self) -> Result<Dense, Error> {
-        if !self.has(VOCAB)
+    fn read_dense(&self, overrides: &[String]) -> Result<Dense, Error> {
+        let vocab_file = self.resolve_dense(overrides, VOCAB);
+        if !self.has(&vocab_file)
+            && overrides.is_empty()
             && let Ok(whole) = self.read_whole()
         {
             return Ok(whole);
         }
-        let glm = [
-            ("embed_tokens", "model.embed_tokens"),
-            ("norm", "model.norm"),
-            ("lm_head", "lm_head"),
-        ];
-        let (hf, full_names) = self.with(VOCAB, |f| {
-            let hf = f.meta("hf_names").map(String::from);
-            let full = f.slices().iter().any(|s| {
-                s.name.starts_with("model.")
-                    || s.name.starts_with("llm.")
-                    || matches!(s.name.as_str(), "lm_head.weight" | "tok_embeddings.weight")
-            });
-            Ok((hf, full))
-        })?;
-        let vocab = match hf {
-            Some(json) => serde_json::from_str::<HashMap<String, String>>(&json)
-                .map_err(|e| Error::DType(format!("{VOCAB} hf_names: {e}")))?
-                .into_iter()
-                .collect(),
-            None if full_names => Vec::new(),
-            None => glm
-                .iter()
-                .map(|(a, b)| (a.to_string(), b.to_string()))
-                .collect(),
-        };
-        let single_file = "dense/exlr8-dense";
-        let found = self.with(single_file, |f| Ok(layer_prefix(f))).ok();
-        let single = found.is_some().then(|| single_file.to_string());
+        let single_file = self.resolve_dense(overrides, "dense/exlr8-dense");
+        let single = self
+            .with(&single_file, |f| Ok(layer_prefix(f)))
+            .ok()
+            .map(|p| (single_file, p));
+        let first_file = self.resolve_dense(overrides, "dense/exlr8-dense-000");
         let first = self
-            .with("dense/exlr8-dense-000", |f| {
+            .with(&first_file, |f| {
                 let p = layer_prefix(f);
                 let l0 = format!("{}0.", p.as_deref().unwrap_or("model.layers."));
                 Ok((p, f.slices().iter().any(|s| s.name.starts_with(&l0))))
             })
             .ok();
-        let dense_full_names = single.is_none() && first.as_ref().is_some_and(|x| x.1);
-        let prefix = found
-            .flatten()
-            .or_else(|| first.and_then(|x| x.0))
-            .unwrap_or_else(|| "model.layers.".into());
-        let mut extras = self.extras_in("dense/");
-        if let Some(s) = &single {
-            extras.push(s.clone());
-        }
-        extras.sort();
-        Ok(Dense {
-            prefix,
-            dense_full_names,
-            vocab_prefix: if full_names {
-                String::new()
-            } else {
-                "model.".into()
-            },
-            vocab,
-            single,
-            extras,
-            plain: false,
-            widths: HashMap::new(),
-            experts: experts::Widths::default(),
+        let extras = match &self.at {
+            Where::Dir(dir) => scan_extras(dir, "dense/", overrides),
+            Where::Url(_) => Vec::new(),
+        };
+        self.with(&vocab_file, |f| {
+            Dense::from_files(f, &vocab_file, single, first, extras, overrides.to_vec())
         })
     }
 
@@ -303,45 +277,53 @@ impl Release {
         };
         let (source, m, safe) = overlay::decode_opened(opened)?;
         let local = matches!(self.at, Where::Dir(_));
-        let (built, meta_for_check) = match &mut self.layout {
+        let (overrides, _) =
+            parse_dense_field(&m["dense"]).map_err(|e| Error::DType(format!("{source}: {e}")))?;
+        if let Where::Dir(dir) = &self.at {
+            check_local_dense_overrides(dir, &overrides, &source)?;
+        }
+        let had_overrides = !self.dense_overrides().is_empty();
+        if !overrides.is_empty() || had_overrides {
+            self.layout = self.detect_layout(&overrides);
+        }
+        let meta_for_check = match &mut self.layout {
             Layout::Dense(dense) => {
                 overlay::apply_meta(&m, &source, dense)?;
-                let built = match safe {
-                    Some(file) => {
-                        let built = Overlay::build(file, &source, dense, local)?;
-                        merge_extras(&mut dense.extras, &built.extras);
-                        Some(built)
-                    }
-                    None => None,
-                };
-                (built, None)
+                None
             }
             Layout::Groups(groups) => {
                 let mut meta = Dense::empty(groups.text_prefix().unwrap_or("model.layers."));
                 overlay::apply_meta(&m, &source, &mut meta)?;
-                let built = match safe {
-                    Some(file) => {
-                        groups.check_overrides(file.names(), &source)?;
-                        let built = Overlay::build(file, &source, &meta, local)?;
-                        merge_extras(&mut groups.extras, &built.extras);
-                        Some(built)
-                    }
-                    None => None,
-                };
                 groups.widths = meta.widths.clone();
                 groups.experts = meta.experts;
                 meta.experts = experts::Widths::default();
-                (built, Some(meta))
+                Some(meta)
             }
         };
         self.overlay = None;
-        if let Some(built) = built {
+        if let Some(file) = safe {
+            if let Layout::Groups(g) = &self.layout {
+                g.check_overrides(file.names(), &source)?;
+            }
+            let built = {
+                let meta = meta_for_check
+                    .as_ref()
+                    .or_else(|| self.dense())
+                    .expect("meta");
+                Overlay::build(file, &source, meta, local, |b| {
+                    self.resolve_dense(&overrides, b)
+                })?
+            };
+            match &mut self.layout {
+                Layout::Dense(d) => merge_extras(&mut d.extras, &built.extras),
+                Layout::Groups(g) => merge_extras(&mut g.extras, &built.extras),
+            }
             let names: Vec<&str> = built.targets.iter().map(|(s, _)| s.as_str()).collect();
             self.open_names(&names);
             let dense = meta_for_check
                 .as_ref()
                 .or_else(|| self.dense())
-                .expect("manifest check metadata");
+                .expect("meta");
             for (shard, kind) in built.targets {
                 self.with(&shard, |base| {
                     built.overlay.check_shard(&shard, base, kind, dense)
@@ -355,8 +337,8 @@ impl Release {
 
     fn vocab_stem(&self) -> String {
         match &self.layout {
-            Layout::Dense(_) => VOCAB.to_string(),
-            Layout::Groups(g) => g.vocab_file(),
+            Layout::Dense(d) => self.resolve_dense(&d.overrides, VOCAB),
+            Layout::Groups(g) => g.vocab_file(|f| self.exists(f)),
         }
     }
 
@@ -565,7 +547,11 @@ impl Release {
     fn place(&self, name: &str) -> (String, String) {
         match &self.layout {
             Layout::Dense(d) => self.dense_place(d, name),
-            Layout::Groups(g) => g.place(name, |file, local| self.has_tensor(file, local)),
+            Layout::Groups(g) => g.place(
+                name,
+                |f| self.exists(f),
+                |file, local| self.has_tensor(file, local),
+            ),
         }
     }
 
@@ -692,19 +678,17 @@ impl Release {
             && let Some((layer, local)) = rest.split_once('.')
             && let Ok(layer) = layer.parse::<usize>()
         {
-            return (
-                format!("dense/exlr8-dense-{layer:03}"),
-                d.stored(layer, local),
-            );
+            return (self.dense_layer(d, layer), d.stored(layer, local));
         }
+        let vocab = self.resolve_dense(&d.overrides, VOCAB);
         if let Some((stem, end)) = d.vocab.iter().find_map(|(s, h)| Some((s, past(name, h)?))) {
-            return (VOCAB.into(), format!("{stem}{end}"));
+            return (vocab, format!("{stem}{end}"));
         }
         if let Some(extra) = d.extras.iter().find(|e| self.has_tensor(e, name)) {
             return (extra.clone(), name.into());
         }
         let local = name.strip_prefix(&d.vocab_prefix).unwrap_or(name);
-        (VOCAB.into(), local.into())
+        (vocab, local.into())
     }
 
     /// Whether shard `file` exists without parsing its header.
@@ -753,7 +737,10 @@ impl Release {
         };
         let vocab = Shard {
             renames: d.vocab.clone(),
-            ..Shard::new(VOCAB.into(), d.vocab_prefix.clone())
+            ..Shard::new(
+                self.resolve_dense(&d.overrides, VOCAB),
+                d.vocab_prefix.clone(),
+            )
         };
         let mut out = vec![vocab];
         for extra in &d.extras {
@@ -763,7 +750,7 @@ impl Release {
             });
         }
         for layer in 0.. {
-            let file = format!("dense/exlr8-dense-{layer:03}");
+            let file = self.dense_layer(d, layer);
             if !self.exists(&file) {
                 break;
             }
@@ -822,9 +809,7 @@ impl Release {
         for layer in 0.. {
             let has_idx = self.has(&experts::index_file(layer));
             let has_dense = match &self.layout {
-                Layout::Dense(d) => {
-                    d.single.is_none() && self.has(&format!("dense/exlr8-dense-{layer:03}"))
-                }
+                Layout::Dense(d) => d.single.is_none() && self.has(&self.dense_layer(d, layer)),
                 Layout::Groups(g) => g.has_text(layer, |f| self.has(f)),
             };
             if !has_idx && !has_dense {

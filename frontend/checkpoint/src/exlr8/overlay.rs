@@ -294,6 +294,7 @@ pub(crate) fn apply_meta(
         }
     }
     let manifest = Manifest::read(m).map_err(bad)?;
+    dense.overrides = manifest.dense_overrides;
     dense.widths.clear();
     for (layer, matrices) in manifest.dense {
         for (matrix, k) in matrices {
@@ -352,6 +353,7 @@ impl Overlay {
         source: &str,
         dense: &Dense,
         eager_finite: bool,
+        resolve: impl Fn(&str) -> String,
     ) -> Result<Built, Error> {
         let mut shards: HashMap<String, HashMap<String, String>> = HashMap::new();
         let mut stems: HashSet<String> = HashSet::new();
@@ -384,12 +386,12 @@ impl Overlay {
                     }
                     match &dense.single {
                         Some(single) => (
-                            single.clone(),
+                            resolve(single),
                             format!("{}{layer}.{local}", dense.prefix),
                             Kind::Single,
                         ),
                         None => (
-                            format!("dense/exlr8-dense-{layer:03}"),
+                            resolve(&format!("dense/exlr8-dense-{layer:03}")),
                             dense.layer_key(layer, local),
                             Kind::Dense(layer),
                         ),
@@ -406,9 +408,9 @@ impl Overlay {
                     }
                     match &dense.single {
                         Some(single) if dense.plain => {
-                            (single.clone(), local.to_string(), Kind::Single)
+                            (resolve(single), local.to_string(), Kind::Single)
                         }
-                        _ => (VOCAB.to_string(), local.to_string(), Kind::Vocab),
+                        _ => (resolve(VOCAB), local.to_string(), Kind::Vocab),
                     }
                 }
                 Entry::Extra(extra, local) => {
@@ -417,7 +419,7 @@ impl Overlay {
                             "{source}: overlay {full}: not an eligible dense scale or vector"
                         )));
                     }
-                    let shard = format!("dense/exlr8-extra-{extra}");
+                    let shard = resolve(&format!("dense/exlr8-extra-{extra}"));
                     if !extras.contains(&shard) {
                         extras.push(shard.clone());
                     }

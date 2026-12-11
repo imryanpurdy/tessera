@@ -3,7 +3,7 @@
 use crate::hub::{Get, TRIES, get_range, http, in_lanes, part_of};
 use crate::{Error, io};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -14,8 +14,60 @@ use tessera_frontend_settings::resolve;
 /// Code widths by layer, then by projection.
 pub(crate) type Widths = BTreeMap<usize, BTreeMap<String, u32>>;
 
-/// The name prefix of per-layer dense shards.
-pub(crate) const SHARD: &str = "dense/exlr8-dense-";
+/// Splits a `dense/` `.safetensors` path into `(optional single-level subdir, filename)`.
+fn split_dense_file(name: &str) -> Option<(Option<&str>, &str)> {
+    let rest = name.strip_prefix("dense/")?;
+    if !rest.ends_with(".safetensors") {
+        return None;
+    }
+    match rest.split_once('/') {
+        None => Some((None, rest)),
+        Some((opt, file)) if !opt.is_empty() && !file.is_empty() && !file.contains('/') => {
+            Some((Some(opt), file))
+        }
+        Some(_) => None,
+    }
+}
+
+/// Whether `name` is a per-layer dense shard.
+pub(crate) fn is_layer_shard(name: &str) -> bool {
+    split_dense_file(name).is_some_and(|(_, file)| file.starts_with("exlr8-dense-"))
+}
+
+/// Checks each dense override directory has at least one shard.
+pub(crate) fn validate_overrides(names: &[String], overrides: &[String]) -> Result<(), String> {
+    for opt in overrides {
+        let present = names
+            .iter()
+            .any(|n| matches!(split_dense_file(n), Some((Some(dir), _)) if dir == opt));
+        if !present {
+            return Err(format!(
+                "dense override directory dense/{opt} not found in repository"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Dense shard paths selected by `overrides` (later wins).
+pub(crate) fn selected_files<'a>(names: &'a [String], overrides: &[String]) -> HashSet<&'a str> {
+    let mut by_file: BTreeMap<&str, &str> = BTreeMap::new();
+    for name in names {
+        if let Some((None, file)) = split_dense_file(name) {
+            by_file.insert(file, name.as_str());
+        }
+    }
+    for opt in overrides {
+        for name in names {
+            if let Some((Some(dir), file)) = split_dense_file(name)
+                && dir == opt
+            {
+                by_file.insert(file, name.as_str());
+            }
+        }
+    }
+    by_file.into_values().collect()
+}
 
 /// Spans closer than this are fetched as one.
 const GAP: u64 = 1 << 16;

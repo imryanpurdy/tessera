@@ -1,6 +1,6 @@
 //! Model files from Hugging Face, kept by repository and commit.
 
-use crate::dense::{self, SHARD};
+use crate::dense;
 use crate::manifest::{self, Pick};
 use crate::{Error, io, pinned};
 use serde::Deserialize;
@@ -413,6 +413,10 @@ pub(crate) fn snapshot(
         Some(name) => read_manifest((repo, commit, name), (&names, &sizes), (&dir, files), get)?,
         None => Manifest::default(),
     };
+    if exlr8 {
+        dense::validate_overrides(&names, read.dense_overrides())
+            .map_err(|e| Error::Http(repo.into(), e))?;
+    }
     let mut want = match exlr8 {
         true => exlr8_files(&names, width.unwrap_or(WIDTH), picked, &read),
         false => wanted(&names, folders.as_deref()),
@@ -425,7 +429,7 @@ pub(crate) fn snapshot(
     let mut shards = Vec::new();
     for name in &want {
         let ranged = !widths.is_empty() || dense::partial(&dir.join(name));
-        if let (true, Some(size)) = (name.starts_with(SHARD) && ranged, sizes[*name]) {
+        if let (true, Some(size)) = (dense::is_layer_shard(name) && ranged, sizes[*name]) {
             shards.push((*name, size));
         }
     }
@@ -613,12 +617,13 @@ pub(crate) fn exlr8_files<'a>(
     read: &Manifest,
 ) -> Vec<&'a str> {
     let picked = manifest.map(|m| format!("exlr8-manifest-{m}.safetensors"));
+    let keep_dense = dense::selected_files(names, read.dense_overrides());
     let mut out = Vec::new();
     for name in names {
         let keep = match name.split_once('/') {
             None => KEEP.iter().any(|k| name.ends_with(k)),
             Some(("tokenizer-compat", "tokenizer.json" | "chat_template.jinja")) => true,
-            Some(("dense", file)) => file.ends_with(".safetensors"),
+            Some(("dense", _)) => keep_dense.contains(name.as_str()),
             Some(("manifests", file)) => match &picked {
                 Some(want) => file.ends_with(".json") || file == want,
                 None => file.ends_with(".json") || file.ends_with(".safetensors"),
