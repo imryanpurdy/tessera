@@ -43,6 +43,8 @@ tessera_lower::knob_table! {
     qt_mx8 = 1, knob 0..=1;
     qt_min_rows = 4, knob 1..=64;
     qt64_min_rows = 16, knob 1..=64;
+    qt64_long_keys = 0, knob 0..=1_048_576;
+    qt64_long_keys = 24_576, chip "sm_121";
 }
 
 tessera_device::device_module!(
@@ -328,7 +330,8 @@ fn check_tree_indexer(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> 
     let mx8_entry = mx8_ok
         .then(|| idx_entry(kf, IdxMode::Mx8Fp8, heads))
         .flatten();
-    let qt_min_rows = if heads == 64 {
+    let long_qt64 = tune.qt64_long_keys() > 0 && out_keys >= tune.qt64_long_keys();
+    let qt_min_rows = if heads == 64 && !long_qt64 {
         tune.qt64_min_rows()
     } else {
         tune.qt_min_rows()

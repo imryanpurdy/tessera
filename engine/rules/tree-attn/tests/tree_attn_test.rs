@@ -669,33 +669,35 @@ fn tree_indexer_tc_parity() {
     d_mb.knobs.parse("cuda_tree_indexer:min_blocks=3").unwrap();
     d_mb.knobs.parse("cuda_tree_indexer:qt_mx8=0").unwrap();
     d_mb.knobs.parse("cuda_tree_indexer:tile_keys=256").unwrap();
-    let p_mb = plan(64, 2048, &d_mb);
-    let tessera_lower::Source::Fixed { text, entry } = find_idx(&p_mb).kernel.source() else {
-        panic!("expected fixed source");
+    let entry_of = |p: &Plan| match find_idx(p).kernel.source() {
+        tessera_lower::Source::Fixed { text, entry } => (text, entry),
+        _ => panic!("expected fixed source"),
     };
+    let (text, entry) = entry_of(&plan(64, 2048, &d_mb));
     if has_mx8 {
         assert_eq!(entry, "tree_indexer_mx8_fp8");
     }
-    assert!(
-        text.0
-            .iter()
-            .any(|s| s.contains("#define TREE_IDX_MIN_BLOCKS 3"))
-    );
+    let has = |t: &tessera_lower::ByBackend<&str>, s| t.0.iter().any(|x| x.contains(s));
+    assert!(has(&text, "#define TREE_IDX_MIN_BLOCKS 3"));
     if has_mx8 {
-        d_mb.knobs.parse("cuda_tree_indexer:qt_mx8=1").unwrap();
-        d_mb.knobs
-            .parse("cuda_tree_indexer:qt_min_blocks=3")
-            .unwrap();
-        let p_qt = plan(64, 2048, &d_mb);
-        let tessera_lower::Source::Fixed { text, entry } = find_idx(&p_qt).kernel.source() else {
-            panic!("expected fixed source");
-        };
+        for k in ["qt_mx8=1", "qt_min_blocks=3"] {
+            d_mb.knobs.parse(&format!("cuda_tree_indexer:{k}")).unwrap();
+        }
+        let (text, entry) = entry_of(&plan(64, 2048, &d_mb));
         assert_eq!(entry, "tree_indexer_qt64_mx8_fp8");
-        assert!(
-            text.0
-                .iter()
-                .any(|s| s.contains("#define TREE_IDX_QT_MIN_BLOCKS 3"))
-        );
+        assert!(has(&text, "#define TREE_IDX_QT_MIN_BLOCKS 3"));
+    }
+    let gl = indexer_graph(32_768, 64, 128);
+    let fp8_pins = Pins::all(F32_FORM).kept(FP8_FORM);
+    for (chip, ctx, want) in [
+        ("sm_121", 16_384u64, "tree_indexer_mx8_fp8"),
+        ("sm_121", 24_576, "tree_indexer_qt64_mx8_fp8"),
+        ("sm_120", 24_576, "tree_indexer_mx8_fp8"),
+    ] {
+        let plat = tessera_lower::Platform::preset("cuda", chip).unwrap();
+        let dv = Device::default().on(plat).pinned(fp8_pins.clone());
+        let pl = lower(&gl, 0, &[(Rows, 8), (Context, ctx)], &dv).unwrap();
+        assert_eq!(entry_of(&pl).1, want, "{chip}/{ctx}");
     }
 }
 
