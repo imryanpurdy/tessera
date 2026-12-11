@@ -102,6 +102,13 @@ fn decode_relu2_scoped_knobs() {
     let div = dev_with("rows=9..9,chip=sm_121a");
     assert!(step_text(&run(&g_st, &[(Rows, 9)], &div)).contains("#define GEMV_MXFP8_RELU2_BLK 3"));
     assert_eq!(run(&g_st, &[(Rows, 9)], &hit).kernel.load_key(), base_key);
+    let gb10 = Device::default()
+        .on(cuda_sized("sm_121", "NVIDIA GB10", 48, 273e9, Some(true)))
+        .pinned(pins);
+    let st_gb10 = run(&g, &[(Rows, 1)], &gb10);
+    for d in ["RELU2_LOAD 1", "RELU2_UNROLL 1"] {
+        assert!(step_text(&st_gb10).contains(&format!("#define GEMV_MXFP8_{d}")));
+    }
 }
 
 #[test]
