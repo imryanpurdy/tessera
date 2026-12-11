@@ -40,6 +40,32 @@ impl GateSpec {
     };
 }
 
+pub(crate) fn wave_splits(
+    groups: usize,
+    seen: usize,
+    wave: usize,
+    min_keys: usize,
+    cap: usize,
+) -> usize {
+    if seen < 256 {
+        return 1;
+    }
+    let key_cap = (seen / min_keys.max(1)).clamp(1, cap);
+    let groups = groups.max(1);
+    let want = wave / groups;
+    if want >= 1 && want <= key_cap {
+        return want;
+    }
+    if want > key_cap {
+        let half = (wave / 2) / groups;
+        if half >= 1 && half <= key_cap {
+            return half;
+        }
+        return key_cap;
+    }
+    1
+}
+
 pub(crate) fn unwrap_gated(
     tree: &tessera_lower::Tree,
     at: tessera_lower::T,

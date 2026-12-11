@@ -108,7 +108,15 @@ fn grp_entry(m: &RaggedMeta) -> Option<&'static str> {
 
 tessera_registry::knob_table! {
     kernel "cuda_decode_sunk" as CudaTune;
-    splits, knob 1..=32, dynamic;
+    splits, knob 1..=64, dynamic;
+    split_wave = 0, knob 0..=1024;
+    split_wave = 192, chip "sm_121";
+    tc_split_wave = 0, knob 0..=1024;
+    tc_split_wave = 96, chip "sm_121";
+    split_cap = 32, knob 1..=64;
+    split_cap = 48, chip "sm_121";
+    split_min_keys = 64, knob 16..=256;
+    split_min_keys = 40, chip "sm_121";
     slot_rows = 1, knob 0..=64;
     max_rows = 16, knob 1..=65;
     grp_max_rows = 33, knob 1..=65;
@@ -820,8 +828,30 @@ fn build_decode_drafts(
             true => m.seen().div_ceil(tune.split_keys()).min(32),
             false => 1,
         };
+        let tc = path == Path::VerifyTc;
+        let wave = if tc {
+            tune.tc_split_wave()
+        } else {
+            tune.split_wave()
+        };
+        let min_k = if tc {
+            tune.split_min_keys().max(2 * TC_BK)
+        } else {
+            tune.split_min_keys()
+        };
         spec.splits = tune.splits(|| {
-            pick_splits(rblocks, m.kv_heads, m.seen(), true, false, false, path).max(least)
+            let sp = if wave > 0 {
+                crate::wave_splits(
+                    rblocks * m.kv_heads,
+                    m.seen(),
+                    wave,
+                    min_k,
+                    tune.split_cap(),
+                )
+            } else {
+                pick_splits(rblocks, m.kv_heads, m.seen(), true, false, false, path)
+            };
+            sp.max(least)
         });
     } else {
         let tune = RocmTune::at(&tree.knobs, target);

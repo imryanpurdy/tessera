@@ -377,7 +377,7 @@ fn slot_selects() {
         IG, long, M0, 32_768, [64], Some(64) => [Splits(DEC, 32)];
         IG, long, M0, 65_536, [64], Some(64) => [Lacks(Rule(DEC)), flash[0]];
         // Tensor-core verify keeps its own split count.
-        IG, G::Kept(64, Causal, 32_768, 32, 128, false), TCM, 32_768, [32], Some(32) => [Splits(TC, 6)];
+        IG, G::Kept(64, Causal, 32_768, 32, 128, false), TCM, 32_768, [32], Some(32) => [Splits(TC, 3)];
     }
 }
 
