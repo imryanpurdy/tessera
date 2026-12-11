@@ -449,21 +449,31 @@ fn mxfp8_k32_knobs_scope() {
 
     assert_eq!(
         [16u64, 32, 64].map(|r| step_entry(&step(&g_hc, r, &base))),
-        ["mk_hc4_m16_tc", "mk_hc4_m32_tc", "mk_hc4_m64_tc"]
+        ["mk_hc4_m16_tc", "mk_hc4_m32_tc", "mk_hc4_tc"]
     );
     let dev_no_n16 = with_knobs(base.clone(), "mxfp8_k32", &["hc4_n16_max_m=0"]);
     assert_eq!(
         [16u64, 32, 64].map(|r| step_entry(&step(&g_hc, r, &dev_no_n16))),
         ["mk_hc4_tc", "mk_hc4_tc", "mk_hc4_tc"]
     );
+    let dev_n16_64 = with_knobs(base.clone(), "mxfp8_k32", &["hc4_n16_max_m=64"]);
+    assert_eq!(step_entry(&step(&g_hc, 64, &dev_n16_64)), "mk_hc4_m64_tc");
 
-    let dev_lo = with_knobs(base.clone(), "mxfp8_k32", &["m128_min_rows=33"]);
-    let dev_hi = with_knobs(base.clone(), "mxfp8_k32", &["m128_min_rows=128"]);
+    let g_mm_wide = mm_graph(6144, 320);
+    assert_eq!(
+        [8u64, 24, 65].map(|r| step_entry(&step(&g_mm_wide, r, &base))),
+        ["mk_mm_m16", "mk_mm_tc", "mk_mm128_tc"]
+    );
+    assert_eq!(step_entry(&step(&g_mm, 65, &base)), "mk_mm_tc");
+
+    let base_mm128 = with_knobs(base.clone(), "mxfp8_k32", &["mm_128_min_ctas=0"]);
+    let dev_lo = with_knobs(base_mm128.clone(), "mxfp8_k32", &["m128_min_rows=33"]);
+    let dev_hi = with_knobs(base_mm128.clone(), "mxfp8_k32", &["m128_min_rows=128"]);
     for (g, e64, e65_hi, e128) in [
-        (&g_hc, "mk_hc4_m64_tc", "mk_hc4_tc", "mk_hc4_128_tc"),
+        (&g_hc, "mk_hc4_tc", "mk_hc4_tc", "mk_hc4_128_tc"),
         (&g_mm, "mk_mm_tc", "mk_mm_tc", "mk_mm128_tc"),
     ] {
-        let (s64, s65) = (step(g, 64, &base), step(g, 65, &base));
+        let (s64, s65) = (step(g, 64, &base_mm128), step(g, 65, &base_mm128));
         let (s64_lo, s65_hi) = (step(g, 64, &dev_lo), step(g, 65, &dev_hi));
         assert_eq!(
             [&s64, &s65, &s64_lo, &s65_hi].map(step_entry),
@@ -478,12 +488,12 @@ fn mxfp8_k32_knobs_scope() {
         mm_graph_batch(256, 320, Some(2)),
     );
     let dev_sc = with_knobs(
-        base,
+        base_mm128,
         "mxfp8_k32",
         &["str_min=4,rows=1..16", "m128_min_rows=33,rows=1..20"],
     );
     for (g, e64, e128) in [
-        (&d_hc, "mk_hc4_m64_tc", "mk_hc4_128_tc"),
+        (&d_hc, "mk_hc4_tc", "mk_hc4_128_tc"),
         (&d_mm, "mk_mm_tc", "mk_mm128_tc"),
     ] {
         assert!(step_text(&step(g, 16, &dev_sc)).contains("#define MK_STR_MIN 4"));

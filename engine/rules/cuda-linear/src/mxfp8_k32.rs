@@ -60,6 +60,13 @@ tessera_registry::knob_table! {
     kernel "mxfp8_k32" as DispatchTune;
     m128_min_rows = 65, knob 33..=4096;
     hc4_n16_max_m = 64, knob 0..=64;
+    hc4_n16_max_m = 32, chip "sm_121";
+    mm_m16_min_ctas = 0, knob 0..=512;
+    mm_m16_min_ctas = 48, chip "sm_121";
+    mm_tc_min_ctas = 0, knob 0..=512;
+    mm_tc_min_ctas = 32, chip "sm_121";
+    mm_128_min_ctas = 0, knob 0..=512;
+    mm_128_min_ctas = 48, chip "sm_121";
 }
 
 fn plan_target<'a>(tree: &'a Tree<'_>, fallback: usize) -> Target<'a> {
@@ -93,21 +100,26 @@ enum ExecMode {
 impl ExecMode {
     fn pick(
         m: usize,
+        out_cols: usize,
         hc: usize,
         allow_tc: bool,
         hc_mix: bool,
-        m128_min_rows: usize,
-        hc4_n16_max_m: usize,
+        d: DispatchTune,
     ) -> Self {
         if m == 1 {
             Self::M1
         } else if m <= 4 {
             Self::M4
-        } else if !hc_mix && m <= 16 {
+        } else if !hc_mix
+            && m <= 16
+            && (!allow_tc
+                || d.mm_m16_min_ctas() == 0
+                || out_cols.div_ceil(16) < d.mm_m16_min_ctas())
+        {
             Self::M8
-        } else if allow_tc && hc_mix && hc == 4 && m >= m128_min_rows {
+        } else if allow_tc && hc_mix && hc == 4 && m >= d.m128_min_rows() {
             Self::Hc4128Tc
-        } else if allow_tc && hc_mix && hc == 4 && m <= hc4_n16_max_m {
+        } else if allow_tc && hc_mix && hc == 4 && m <= d.hc4_n16_max_m() {
             if m <= 16 {
                 Self::Hc4M16Tc
             } else if m <= 32 {
@@ -118,9 +130,22 @@ impl ExecMode {
         } else if allow_tc && hc_mix && hc == 4 {
             Self::Hc4Tc
         } else if allow_tc && m < if hc_mix { TC_MIN_M } else { 33 } {
-            Self::M16
-        } else if allow_tc && !hc_mix && m >= m128_min_rows {
-            Self::Mm128Tc
+            if !hc_mix
+                && d.mm_tc_min_ctas() > 0
+                && m >= 17
+                && out_cols.div_ceil(128) >= d.mm_tc_min_ctas()
+            {
+                Self::Tc
+            } else {
+                Self::M16
+            }
+        } else if allow_tc && !hc_mix && m >= d.m128_min_rows() {
+            let ctas128 = out_cols.div_ceil(128).saturating_mul(m.div_ceil(128));
+            if d.mm_128_min_ctas() > 0 && ctas128 < d.mm_128_min_ctas() {
+                Self::Tc
+            } else {
+                Self::Mm128Tc
+            }
         } else if allow_tc {
             Self::Tc
         } else {
@@ -509,14 +534,7 @@ fn propose_hc_up(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Dr
     let allow_tc = compute == Some(Compute::Bf16);
     let target = plan_target(tree, m);
     let dispatch = DispatchTune::at(&tree.knobs, target);
-    let mode = ExecMode::pick(
-        m,
-        hc,
-        allow_tc,
-        true,
-        dispatch.m128_min_rows(),
-        dispatch.hc4_n16_max_m(),
-    );
+    let mode = ExecMode::pick(m, h, hc, allow_tc, true, dispatch);
     check_grid(mode.grid(m, h, true))?;
     let kernel = HcUpMixMx8 {
         m,
@@ -544,14 +562,7 @@ fn propose_mm_k32(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let allow_tc = tree.compute_at(at) == Compute::Bf16;
     let target = plan_target(tree, site.m);
     let dispatch = DispatchTune::at(&tree.knobs, target);
-    let mode = ExecMode::pick(
-        site.m,
-        1,
-        allow_tc,
-        false,
-        dispatch.m128_min_rows(),
-        dispatch.hc4_n16_max_m(),
-    );
+    let mode = ExecMode::pick(site.m, site.n, 1, allow_tc, false, dispatch);
     check_grid(mode.grid(site.m, site.n, false))?;
     let kernel = MmMx8K32 {
         m: site.m,
