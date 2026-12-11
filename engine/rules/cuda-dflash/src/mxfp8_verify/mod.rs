@@ -37,10 +37,13 @@ tessera_registry::knob_table! {
     target_groups = 512, chip "sm_120";
     min_chunks = 1, knob 1..=4;
     m8_min_blocks, knob 1..=6, unset;
+    m8_min_blocks = 4, chip "sm_120";
     m8_min_blocks = 4, chip "sm_121";
     m16_min_blocks, knob 1..=5, unset;
+    m16_min_blocks = 4, chip "sm_120";
     m16_min_blocks = 4, chip "sm_121";
     sk_m8_min_blocks, knob 1..=6, unset;
+    sk_m8_min_blocks = 4, chip "sm_120";
     sk_m8_min_blocks = 4, chip "sm_121";
     sk_m16_min_blocks, knob 1..=5, unset;
 }
