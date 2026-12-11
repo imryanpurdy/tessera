@@ -7,21 +7,22 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, kv_read};
 use tessera_lower::kept::{self, Layout};
 use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, ByBackend, Compute, Draft, Extent, GUESS, Kernel, Launch, Load, Needs, Read, Shape,
-    Source, Step, T, Term, Tree, load_key,
+    Arg, ByBackend, Compute, Draft, Extent, GUESS, Keeping, Kernel, Launch, Load, Needs, Read,
+    Shape, Source, Step, T, Term, Tree, load_key,
 };
 
 const QSA_DENSE_WIDTH: usize = 256;
 const QSA_DENSE_QBLK: usize = 128;
 const QSA_DENSE_BK: usize = 32;
 const QSA_DENSE_THREADS: usize = 256;
-const QSA_DENSE_SMEM: usize = 67_680;
+const QSA_DENSE_SMEM: usize = 67_744;
 
 tessera_device::device_module!(pub cuda_qsa_dense_source = Cuda("qsa_dense.cu", include_str!("qsa_dense.cu")));
 
 tessera_registry::knob_table! {
     kernel "fast_qsa_dense_attend";
     min_rows = 16, knob 1..=256;
+    min_slot_rows = 2, knob 0..=64;
     g_pack, knob 1..=16, unset;
 }
 
@@ -370,6 +371,16 @@ fn check_qsa_dense(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let min_rows = tune.min_rows();
     if rows_n < min_rows {
         return Some(Err(format!("rows {rows_n} below min_rows {min_rows}")));
+    }
+    let min_slot_rows = tune.min_slot_rows();
+    if a.ragged
+        && tree.keeping() != Keeping::Peeks
+        && seqs > 1
+        && rows_n < seqs.saturating_mul(min_slot_rows)
+    {
+        return Some(Err(format!(
+            "ragged rows {rows_n} below seqs {seqs} * min_slot_rows {min_slot_rows}"
+        )));
     }
     let (q_form, y_form) = (tree.node(q).form, node.form);
     if !plain_io(q_form) || !plain_io(y_form) {

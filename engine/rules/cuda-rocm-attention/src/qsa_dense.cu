@@ -43,9 +43,11 @@ struct alignas(16) qd_smem {
     u32 lo[QD_QBLK];
     u32 w_min_to[QD_WARPS];
     u32 w_max_lo[QD_WARPS];
+    u32 w_max_to[QD_WARPS];
+    u32 w_min_lo[QD_WARPS];
     u32 meta[8u];
 };
-static_assert(sizeof(qd_smem) == 67680u, "qd_smem size must match QSA_DENSE_SMEM");
+static_assert(sizeof(qd_smem) == 67744u, "qd_smem size must match QSA_DENSE_SMEM");
 
 TESSERA_FN float qd_neg_inf() {
     return __int_as_float(0xff800000u);
@@ -397,15 +399,26 @@ TESSERA_FN void qsa_dense_body(
         }
         {
             u32 qr0 = (warp << 4u) + g;
-            u32 w_min_to = min(sm.to[qr0], sm.to[qr0 + 8u]);
-            u32 w_max_lo = max(sm.lo[qr0], sm.lo[qr0 + 8u]);
+            u32 t0 = sm.to[qr0];
+            u32 t1 = sm.to[qr0 + 8u];
+            u32 l0_r = sm.lo[qr0];
+            u32 l1_r = sm.lo[qr0 + 8u];
+            u32 w_min_to = min(t0, t1);
+            u32 w_max_lo = max(l0_r, l1_r);
+            u32 w_max_to = max((t0 > l0_r) ? t0 : 0u, (t1 > l1_r) ? t1 : 0u);
+            u32 empty_lo = k_end + QD_BK;
+            u32 w_min_lo = min((t0 > l0_r) ? l0_r : empty_lo, (t1 > l1_r) ? l1_r : empty_lo);
             for (u32 off = 16u; off > 0u; off >>= 1u) {
                 w_min_to = min(w_min_to, __shfl_xor_sync(0xffffffffu, w_min_to, off));
                 w_max_lo = max(w_max_lo, __shfl_xor_sync(0xffffffffu, w_max_lo, off));
+                w_max_to = max(w_max_to, __shfl_xor_sync(0xffffffffu, w_max_to, off));
+                w_min_lo = min(w_min_lo, __shfl_xor_sync(0xffffffffu, w_min_lo, off));
             }
             if (lane == 0u) {
                 sm.w_min_to[warp] = w_min_to;
                 sm.w_max_lo[warp] = w_max_lo;
+                sm.w_max_to[warp] = w_max_to;
+                sm.w_min_lo[warp] = w_min_lo;
             }
         }
         prim::block_sync();
@@ -424,7 +437,9 @@ TESSERA_FN void qsa_dense_body(
                 sm.meta[6], kept_mode, kept_param, page_shift, tid);
             prim::block_sync();
             u32 pa[2][4];
-            bool warp_on = ((warp << 4u) < sm.meta[2] * g_pack) && ((sm.meta[3] + ((warp << 4u) / g_pack)) < rows);
+            const volatile u32* w_max_to_v = sm.w_max_to;
+            const volatile u32* w_min_lo_v = sm.w_min_lo;
+            bool warp_on = (k0 < w_max_to_v[warp]) && (k0 + QD_BK > w_min_lo_v[warp]);
             if (warp_on) {
                 float s[4][4] = {
                     {0.0f, 0.0f, 0.0f, 0.0f},
