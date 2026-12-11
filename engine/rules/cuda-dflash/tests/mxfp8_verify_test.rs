@@ -107,6 +107,16 @@ fn verify_wins() {
     let (_, t2) = meta(&lo(128, 6144, 5, true, 0, &dk));
     assert!(e7 == es[3] && meta(&c(8, 0, &dk)).0 == es[2] && t7.contains("MV_SK_M8_BLK 2"));
     assert!(e1 == es[3] && t1.contains("MV_ONE_CHUNK 1") && !t2.contains("MV_ONE_CHUNK 1"));
+    let (d120, d121) = (
+        dev_p("sm_120", 188, 1792e9, true, true, Compute::Bf16),
+        dev_p("sm_121", 48, 273e9, true, true, Compute::Bf16),
+    );
+    for m in [8, 16] {
+        let base = usize::from(m <= 8) * 2;
+        assert_eq!(meta(&lo(2048, 4096, m, true, 0, &d120)).0, es[base + 1]);
+        assert_eq!(meta(&lo(2048, 4096, m, true, 0, &d121)).0, es[base]);
+        assert_eq!(meta(&lo(3584, 7168, m, true, 0, &d120)).0, es[base]);
+    }
 }
 
 #[test]
