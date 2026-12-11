@@ -23,11 +23,8 @@ fn send_json(rt: Route<'_>, method: &str, path: &str, body: Option<Value>) -> (u
 fn responses_crud_and_chain() {
     let store: Arc<dyn ResponseStore> = Arc::new(MemoryStore::default());
     let empty: Slot = Arc::new(OnceLock::new());
-    let req_empty = Some(json!({}));
-    assert_eq!(
-        send_json((&empty, &store), "POST", "/v1/responses", req_empty).0,
-        503
-    );
+    let (status, _) = send_json((&empty, &store), "POST", "/v1/responses", Some(json!({})));
+    assert_eq!(status, 503);
     let slot = chat_slot(Arc::new(MockGenerator::default()), None);
     let req = json!({
         "model": "m", "instructions": "be brief", "input": "hi", "max_output_tokens": 2,
@@ -146,10 +143,8 @@ fn responses_tools_and_stream() {
     let get_path = format!("/v1/responses/{completed_id}");
     assert_eq!(send_json((&slot, &store), "GET", &get_path, None).0, 200);
     let bad = Some(json!({"model": "m", "input": "hi", "tools": [{"type": "bogus"}]}));
-    assert_eq!(
-        send_json((&slot, &store), "POST", "/v1/responses", bad).0,
-        400
-    );
+    let (status, _) = send_json((&slot, &store), "POST", "/v1/responses", bad);
+    assert_eq!(status, 400);
 }
 
 struct FailingStore;
@@ -195,7 +190,7 @@ fn model_sampling_fills() {
     };
     let heard = |s: &Slot, path: &str, body: Value| {
         assert_eq!(crate::mocks::call(s, path, Some(body)).0, 200, "{path}");
-        generator.asked.lock().unwrap().take().unwrap()
+        generator.took()
     };
     let said = json!([{"role": "user", "content": "hi"}]);
     let routes = [
@@ -252,14 +247,12 @@ fn guided_disables_thinking() {
     let (qwen, glm) = (Arc::new(OnceLock::from(m)), loaded_glm53(&mock));
     let ask = |slot: &Slot, path: &str, body: Value| {
         let (st, got) = call(slot, path, Some(body));
-        let asked = mock.asked.lock().unwrap().take().unwrap();
+        let asked = mock.took();
         let prompt = MockTokens.decode(&mock.prompt.lock().unwrap());
         (st, prompt, got, asked)
     };
-    let (chat, msgs) = (
-        "/v1/chat/completions",
-        json!([{"role": "user", "content": "hi"}]),
-    );
+    let chat = "/v1/chat/completions";
+    let msgs = json!([{"role": "user", "content": "hi"}]);
     let text_req = json!({"messages": msgs, "response_format": {"type": "text"}});
     let (_, pp, _, plain) = ask(&qwen, chat, text_req);
     assert!(pp.ends_with("<think>\n") && plain.starts_thinking);

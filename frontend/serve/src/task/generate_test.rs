@@ -7,6 +7,7 @@ use super::{Pick, pick};
 use crate::ranks::Ranks;
 use crate::ranks_test::pair;
 use crate::start::{Options, flags};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tessera_engine::form::{BF16_FORM, F32_FORM};
 use tessera_engine::progress::{Event, Open, Progress, Report, State};
@@ -87,10 +88,7 @@ fn flags_pick_entries() {
     }
     assert!(asp(false, Some((128, 8))) && !asp(true, Some((128, 8))) && !asp(false, Some((8, 8))));
     assert!(ad(1, false, None, true) && !ad(1, true, None, true));
-    let (model, d) = (
-        std::path::Path::new("/models/qwen"),
-        std::path::Path::new("/d"),
-    );
+    let (model, d) = (Path::new("/models/qwen"), Path::new("/d"));
     assert_eq!(super::draft::draft_path(Some("auto"), model), model);
     assert_eq!(super::draft::draft_path(Some("/d"), model), d);
     let mut page = Options::default();

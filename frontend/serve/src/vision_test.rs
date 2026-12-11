@@ -1,4 +1,4 @@
-use crate::mocks::{call, glm53v, json};
+use crate::mocks::{glm53v, json, stream};
 use crate::start::Options;
 use crate::task::generate::{config_with_vision, open_towers};
 use crate::task::{Pick, flags_of, pick};
@@ -28,9 +28,7 @@ fn glm53_vision_chat() {
     // Multimodal reasoning_effort=low closes <think> for whole and SSE content.
     let low_req = msg(json!({"reasoning_effort": "low"}));
     check_direct(low_req.clone());
-    let mut low_sse = low_req;
-    low_sse["stream"] = json!(true);
-    let (s_status, sse) = call(&slot, "/v1/chat/completions", Some(low_sse));
+    let (s_status, sse) = stream(&slot, "/v1/chat/completions", low_req);
     assert!(s_status == 200 && sse.contains("\"content\":\"Red square, \""));
     assert!(sse.contains("\"content\":\"blue circle.\"") && !sse.contains("reasoning_content"));
     // Explicit enable_thinking=true without </think> recovers content on clean stop.

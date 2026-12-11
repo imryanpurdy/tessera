@@ -1,6 +1,6 @@
 use crate::mocks::{
     MockGenerator, MockTokens, StepsMock, call, chat_slot, done, events, inkling, json, loaded,
-    loaded_with, token,
+    loaded_with, stream, token,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -19,7 +19,7 @@ fn completion_whole() {
     let usage = json!({"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6,
         "prompt_tokens_details": {"cached_tokens": 3}});
     assert_eq!(got["usage"], usage);
-    let asked = mock.asked.lock().unwrap().clone().unwrap();
+    let asked = mock.took();
     // The room the 16-token context leaves.
     assert_eq!(
         (asked.max_tokens, asked.min_tokens, asked.stop),
@@ -114,7 +114,7 @@ fn chat_tool_calls() {
     });
     let (status, got) = json(&slot, "/v1/chat/completions", Some(body.clone()));
     assert_eq!(status, 200);
-    assert!(mock.asked.lock().unwrap().as_ref().unwrap().raw);
+    assert!(mock.took().raw);
     let c = &got["choices"][0];
     assert_eq!(
         (&c["finish_reason"], &c["message"]["content"]),
@@ -188,9 +188,7 @@ fn forced_tool_choice() {
     assert_eq!(status, 500);
     let message = got["error"]["message"].as_str().unwrap();
     assert!(message.contains("pingpong"));
-    let mut sse_req = req.clone();
-    sse_req["stream"] = json!(true);
-    let (_, sse) = call(&bad_slot, "/v1/chat/completions", Some(sse_req));
+    let (_, sse) = stream(&bad_slot, "/v1/chat/completions", req.clone());
     assert!(
         !sse.contains("\"tool_calls\"")
             && !sse.contains("\"choices\"")
@@ -213,20 +211,8 @@ fn forced_tool_choice() {
     let (status, got) = json(&miss_slot, "/v1/chat/completions", Some(req_req.clone()));
     assert_eq!(status, 500);
     assert!(got["error"]["message"].as_str().is_some());
-    let mut miss_sse = req_req;
-    miss_sse["stream"] = json!(true);
-    let (_, sse) = call(&miss_slot, "/v1/chat/completions", Some(miss_sse));
+    let (_, sse) = stream(&miss_slot, "/v1/chat/completions", req_req);
     assert!(!sse.contains("never mind") && !sse.contains("\"stop\"") && sse.contains("\"error\""));
-}
-
-fn check_think_case(
-    pat: &str,
-    pieces: &[&str],
-    want_reason: &str,
-    want_content: &str,
-    want_tokens: u64,
-) {
-    check_think_with_content(pat, None, pieces, want_reason, want_content, want_tokens);
 }
 
 fn check_think_with_content(
@@ -311,7 +297,7 @@ fn check_xml_tool_case(
     .to_string();
     let mock = Arc::new(MockGenerator::saying(pieces));
     let slot = loaded_with(&mock, true, ResponseParser::from_config(&tool_cfg).unwrap());
-    let mut body = json!({
+    let body = json!({
         "messages": [{"role": "user", "content": "hi"}],
         "tools": [{"type": "function", "function": {"name": "ping"}}],
         "tool_choice": "auto",
@@ -329,8 +315,7 @@ fn check_xml_tool_case(
         let raw = call["function"]["arguments"].as_str().unwrap();
         assert_eq!(&serde_json::from_str::<Value>(raw).unwrap(), want);
     }
-    body["stream"] = json!(true);
-    let (s_status, sse) = call(&slot, "/v1/chat/completions", Some(body));
+    let (s_status, sse) = stream(&slot, "/v1/chat/completions", body);
     assert_eq!(s_status, 200);
     let ([content, _], args) = streamed(&sse, want_args.len());
     for ((raw, _), want) in args.iter().zip(want_args) {
@@ -362,167 +347,89 @@ fn streamed(sse: &str, calls: usize) -> ([String; 2], Vec<(String, usize)>) {
 }
 
 fn check_lookahead_tools() {
-    let implicit_tag = r"<parameter=(?P<key>[^>\n]+)>\n?(?P<value>.*?)\n?(?:</parameter>|(?=<parameter=)|(?=</function>))";
-    let explicit_tag = r"<parameter=(?P<key>[^>\n]+)>\n?(?P<value>.*?)\n?</parameter>";
-    let implicit_pieces: &[&str] = &[
+    let implicit = r"<parameter=(?P<key>[^>\n]+)>\n?(?P<value>.*?)\n?(?:</parameter>|(?=<parameter=)|(?=</function>))";
+    let explicit = r"<parameter=(?P<key>[^>\n]+)>\n?(?P<value>.*?)\n?</parameter>";
+    let loose = r"<parameter=(?P<key>[^>]+)>(?P<value>.*?)(?:</parameter>|$)";
+    let ahead =
+        r"[<]parameter=(?P<key>[^>]+)>(?P<value>.*?)(?:</parameter>|(?=</function></tool_call>))";
+    let lines: &[&str] = &[
+        "<tool_call>\n<function=ping>\n<parameter=x>1</parameter>\n</function>\n</tool_call>",
+        "\n<tool_call>\n<function=ping>\n<parameter=x>2</parameter>\n</function>\n</tool_call> All done.",
+    ];
+    let closed: &[&str] = &[
+        "<tool_call><function=ping><parameter=x>1</parameter></function></tool_call>",
+        "\n<tool_call><function=ping><parameter=x>2</parameter></function></tool_call>",
+        " All done.",
+    ];
+    let bare: &[&str] = &[
         "<tool_call><function=ping><parameter=x>1</function></tool_call>",
         "\n<tool_call><function=ping><parameter=x>2</function></tool_call>",
         " All done.",
     ];
-    let two = [json!({"x": 1}), json!({"x": 2})];
-    let one = [json!({"y": 2, "x": 1})];
+    let mixed: &[&str] = &[
+        "<tool_call><function=ping><parameter=y>2</parameter><parameter=x>1</function></tool_call> All done.",
+    ];
+    let open: &[&str] = &[
+        "<tool_call><function=ping><parameter=y>2</parameter><parameter=x>1</function>",
+        "</tool_call> All done.",
+    ];
+    let two: &[Value] = &[json!({"x": 1}), json!({"x": 2})];
+    let one: &[Value] = &[json!({"y": 2, "x": 1})];
+    let (behind, closer) = (
+        r"(?<=</parameter></function>)</tool_call>",
+        "</function></tool_call>",
+    );
+    let (done, kept) = ("\n All done.", "</function></tool_call> All done.");
+    let digit = r"(?<=[0-9])</function></tool_call>";
     for (close_pat, tag_pat, pieces, want, content) in [
-        (
-            "</tool_call>(?!-literal)",
-            explicit_tag,
-            &[
-                "<tool_call>\n<function=ping>\n<parameter=x>1</parameter>\n</function>\n</tool_call>",
-                "\n<tool_call>\n<function=ping>\n<parameter=x>2</parameter>\n</function>\n</tool_call> All done.",
-            ][..],
-            &two[..],
-            "\n All done.",
-        ),
-        (
-            r"(?<=</parameter></function>)</tool_call>",
-            explicit_tag,
-            &[
-                "<tool_call><function=ping><parameter=x>1</parameter></function></tool_call>",
-                "\n<tool_call><function=ping><parameter=x>2</parameter></function></tool_call>",
-                " All done.",
-            ][..],
-            &two[..],
-            "\n All done.",
-        ),
-        (
-            r"</function></tool_call>",
-            implicit_tag,
-            implicit_pieces,
-            &two[..],
-            "\n All done.",
-        ),
-        (
-            r"[<]/function></tool_call>",
-            implicit_tag,
-            implicit_pieces,
-            &two[..],
-            "\n All done.",
-        ),
-        (
-            r"(?<=[0-9])</function></tool_call>",
-            implicit_tag,
-            implicit_pieces,
-            &two[..],
-            "\n All done.",
-        ),
-        (
-            r"</function></tool_call>",
-            r"<parameter=(?P<key>[^>]+)>(?P<value>.*?)(?:</parameter>|$)",
-            &[
-                "<tool_call><function=ping><parameter=y>2</parameter><parameter=x>1</function></tool_call> All done.",
-            ][..],
-            &one[..],
-            " All done.",
-        ),
-        (
-            r"(?=</function>)",
-            r"[<]parameter=(?P<key>[^>]+)>(?P<value>.*?)(?:</parameter>|(?=</function></tool_call>))",
-            &[
-                "<tool_call><function=ping><parameter=y>2</parameter><parameter=x>1</function>",
-                "</tool_call> All done.",
-            ][..],
-            &one[..],
-            "</function></tool_call> All done.",
-        ),
+        ("</tool_call>(?!-literal)", explicit, lines, two, done),
+        (behind, explicit, closed, two, done),
+        (closer, implicit, bare, two, done),
+        (r"[<]/function></tool_call>", implicit, bare, two, done),
+        (digit, implicit, bare, two, done),
+        (closer, loose, mixed, one, " All done."),
+        (r"(?=</function>)", ahead, open, one, kept),
     ] {
         check_xml_tool_case(close_pat, tag_pat, pieces, want, content);
     }
 }
 
 fn check_think_cases() {
-    check_think_case(
-        "</think>(?!-literal)",
-        &["<think>plan</think> ", "The ", "answer ", "is ", "42.", ""],
-        "plan",
-        " The answer is 42.",
-        1,
-    );
-    check_think_case(
-        "</think>(?!-literal)",
-        &["<think>plan</think>", "The ", "answer ", "is ", "42.", ""],
-        "plan",
-        "The answer is 42.",
-        1,
-    );
-    check_think_case(
-        "</think>(?!.*-literal)",
-        &["<think>plan</think> ", "The ", "answer ", "is ", "42.", ""],
-        "plan",
-        " The answer is 42.",
-        1,
-    );
-    check_think_case(
-        "</think>\\s*</analysis>|</think>(?!-literal)",
-        &["<think>plan</think> ", "</analysis>answer"],
-        "plan",
+    let spaced: &[&str] = &["<think>plan</think> ", "The ", "answer ", "is ", "42.", ""];
+    let tight: &[&str] = &["<think>plan</think>", "The ", "answer ", "is ", "42.", ""];
+    let split: &[&str] = &["<think>plan", "", "é", " more</think>answer", ""];
+    let analysis: &[&str] = &["<think>plan</think> ", "</analysis>answer", ""];
+    let five: &[&str] = &[
+        "<think>one</think> <think>two",
+        " three",
+        " four",
+        " five</think>",
         "answer",
-        2,
-    );
-    check_think_case(
-        "</think>",
-        &["<think>plan", "", "é", " more</think>answer", ""],
-        "plané more",
-        "answer",
-        4,
-    );
-    check_think_case(
-        "</think>(?!.*-literal)",
-        &[
-            "<think>one</think> <think>two",
-            " three",
-            " four",
-            " five</think>",
-            "answer",
-            "",
-        ],
-        "onetwo three four five",
-        " answer",
-        4,
-    );
-    check_think_case(
-        "</think>(?:\\s*</analysis>)?(?!-literal)",
-        &["<think>plan</think> ", "</analysis>answer", ""],
-        "plan",
-        "answer",
-        2,
-    );
-    check_think_case(
-        r"</think\s*>(?<!raw</think>)",
-        &["<think>raw</think> first", " end</think>answer", ""],
-        "raw</think> first end",
-        "answer",
-        2,
-    );
-    check_think_case(
-        "</think></analysis>|</think>",
-        &["<think>plan</think>", "</analysis>answer", ""],
-        "plan",
-        "answer",
-        2,
-    );
-    check_think_with_content(
-        "</think>",
-        Some("<end>(?!.*literal)"),
-        &[
-            "<end>-literal <think>plan",
-            "",
-            "é",
-            " more</think>answer",
-            "",
-        ],
-        "plané more",
-        "<end>-literal answer",
-        4,
-    );
+        "",
+    ];
+    let raw: &[&str] = &["<think>raw</think> first", " end</think>answer", ""];
+    let closed: &[&str] = &["<think>plan</think>", "</analysis>answer", ""];
+    let literal = [&["<end>-literal <think>plan"], &split[1..]].concat();
+    let (not_lit, not_any) = ("</think>(?!-literal)", "</think>(?!.*-literal)");
+    let either = "</think>\\s*</analysis>|</think>(?!-literal)";
+    let maybe = "</think>(?:\\s*</analysis>)?(?!-literal)";
+    let not_raw = r"</think\s*>(?<!raw</think>)";
+    let (both, lit) = ("</think></analysis>|</think>", "<end>-literal answer");
+    let (end, answer) = (Some("<end>(?!.*literal)"), " The answer is 42.");
+    for (pat, content, pieces, reason, want, tokens) in [
+        (not_lit, None, spaced, "plan", answer, 1),
+        (not_lit, None, tight, "plan", &answer[1..], 1),
+        (not_any, None, spaced, "plan", answer, 1),
+        (either, None, &analysis[..2], "plan", "answer", 2),
+        ("</think>", None, split, "plané more", "answer", 4),
+        (not_any, None, five, "onetwo three four five", " answer", 4),
+        (maybe, None, analysis, "plan", "answer", 2),
+        (not_raw, None, raw, "raw</think> first end", "answer", 2),
+        (both, None, closed, "plan", "answer", 2),
+        ("</think>", end, &literal[..], "plané more", lit, 4),
+    ] {
+        check_think_with_content(pat, content, pieces, reason, want, tokens);
+    }
     check_stop_tail_usage();
 }
 
@@ -565,9 +472,7 @@ fn chat_logprobs_content() {
     assert_eq!(content.len(), 1);
     assert_eq!(content[0]["token"], "hi");
     assert_eq!(content[0]["top_logprobs"].as_array().unwrap().len(), 2);
-    let mut stream_req = req;
-    stream_req["stream"] = json!(true);
-    let (s_status, sse) = call(&slot, "/v1/chat/completions", Some(stream_req));
+    let (s_status, sse) = stream(&slot, "/v1/chat/completions", req);
     assert_eq!(s_status, 200);
     assert!(sse.contains("top_logprobs"));
 }
@@ -579,16 +484,14 @@ fn thinking_off_prefills() {
     let slots = [None, Some(32)].map(|flag| inkling(&generator, "none", flag));
     let heard = |at: usize, path: &str, body: Value| {
         let got = call(&slots[at], path, Some(body)).1;
-        let asked = generator.asked.lock().unwrap().take().unwrap();
+        let asked = generator.took();
         let prompt = MockTokens.decode(&generator.prompt.lock().unwrap());
         (prompt, got, asked.thinking_budget)
     };
     let said = json!([{"role": "user", "content": "hi"}]);
     let ping = json!([{"type": "function", "function": {"name": "ping"}}]);
-    let (chat, text) = (
-        "/v1/chat/completions",
-        "0 hi<|message_model|><|content_text|>",
-    );
+    let chat = "/v1/chat/completions";
+    let text = "0 hi<|message_model|><|content_text|>";
     let routes = [
         (chat, json!({"messages": said}), ping.clone()),
         (

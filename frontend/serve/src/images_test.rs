@@ -1,4 +1,4 @@
-use crate::mocks::{MockGenerator, json, loaded};
+use crate::mocks::{MockGenerator, json, loaded, refused};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -21,8 +21,7 @@ fn pictures() {
         ("response_format", json!("url")),
     ] {
         let body = json!({"prompt": "a", field: value});
-        let (status, got) = json(&slot, "/v1/images/generations", Some(body));
-        assert_eq!((status, got["error"]["param"].as_str()), (400, Some(field)));
+        refused(&slot, "/v1/images/generations", body, field);
     }
 }
 

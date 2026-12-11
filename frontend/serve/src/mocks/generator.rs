@@ -30,6 +30,11 @@ impl MockGenerator {
             ..Self::default()
         }
     }
+
+    /// Takes the params of the last answer.
+    pub(crate) fn took(&self) -> Params {
+        self.asked.lock().unwrap().take().unwrap()
+    }
 }
 
 impl Generator for MockGenerator {

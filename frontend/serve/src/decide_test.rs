@@ -1,5 +1,5 @@
 use crate::decide::{Kind, answer, answers, questions, system, template};
-use crate::mocks::{MockGenerator, MockTokens, json, loaded};
+use crate::mocks::{MockGenerator, MockTokens, json, loaded, refused};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -85,8 +85,7 @@ fn shapes_answers() {
     let body = json!({"model": "jev", "state": {"k": 1},
         "questions": {"c": {"type": "choice", "criteria": {"x": null, "y": null}}}});
     // The prompt passes the mocks' 16-token context.
-    let (status, got) = json(&slot, "/v1/systemone", Some(body));
-    assert_eq!((status, &got["error"]["param"]), (400, &json!("state")));
+    refused(&slot, "/v1/systemone", body, "state");
     let (status, _) = json(&slot, "/v1/systemone", Some(json!({"questions": {}})));
     assert_eq!(status, 422);
 }

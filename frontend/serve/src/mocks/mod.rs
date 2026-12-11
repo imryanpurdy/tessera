@@ -177,6 +177,19 @@ pub fn json(slot: &Slot, path: &str, body: Option<Value>) -> (u16, Value) {
     (status, serde_json::from_str(&text).unwrap())
 }
 
+/// The status and events of `body` with `stream` on.
+pub(crate) fn stream(slot: &Slot, path: &str, mut body: Value) -> (u16, String) {
+    body["stream"] = Value::Bool(true);
+    call(slot, path, Some(body))
+}
+
+/// Asserts that a call fails with 400 on `param`.
+pub(crate) fn refused(slot: &Slot, path: &str, body: Value, param: &str) {
+    let (status, got) = json(slot, path, Some(body));
+    let got = (status, got["error"]["param"].as_str());
+    assert_eq!(got, (400, Some(param)), "{path}");
+}
+
 /// The JSON data of each `sse` event, apart from `[DONE]`.
 pub(crate) fn events(sse: &str) -> Vec<Value> {
     let data = sse.lines().filter_map(|l| l.strip_prefix("data: "));

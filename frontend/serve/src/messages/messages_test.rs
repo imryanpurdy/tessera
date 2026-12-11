@@ -1,6 +1,6 @@
 use super::{System, Turn, convert};
 use crate::Slot;
-use crate::mocks::{MockGenerator, call, events, json, loaded, loaded_with, tags_parser};
+use crate::mocks::{MockGenerator, call, events, json, loaded, loaded_with, stream, tags_parser};
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
 use tessera_chat::ResponseParser;
@@ -88,9 +88,7 @@ fn messages_tools_and_stream() {
         (called["name"].as_str(), &called["input"]),
         (Some("go"), &json!({"x": 1}))
     );
-    let mut streamed = body;
-    streamed["stream"] = Value::Bool(true);
-    let (status, sse) = call(&slot, "/v1/messages", Some(streamed));
+    let (status, sse) = stream(&slot, "/v1/messages", body);
     assert_eq!(status, 200);
     for ev in [
         "event: message_start\n",
@@ -106,10 +104,7 @@ fn messages_tools_and_stream() {
     for thinking in [adaptive, budgeted] {
         assert_eq!(json(&slot, "/v1/messages", Some(thinking)).0, 200);
     }
-    assert_eq!(
-        mock.asked.lock().unwrap().take().unwrap().thinking_budget,
-        Some(512)
-    );
+    assert_eq!(mock.took().thinking_budget, Some(512));
 }
 
 #[test]
@@ -192,9 +187,7 @@ fn glm53_vision_messages() {
     let (status, whole) = json(&slot, "/v1/messages", Some(img_req.clone()));
     assert_eq!(status, 200);
     assert_eq!(whole["content"], read);
-    let mut streamed = img_req.clone();
-    streamed["stream"] = Value::Bool(true);
-    let (s_status, sse) = call(&slot, "/v1/messages", Some(streamed));
+    let (s_status, sse) = stream(&slot, "/v1/messages", img_req.clone());
     assert_eq!(s_status, 200);
     assert!(sse.contains("\"type\":\"text_delta\""));
     assert!(!sse.contains("\"type\":\"thinking_delta\""));
@@ -235,26 +228,18 @@ fn glm53_vision_messages() {
 fn messages_default_think_budget() {
     use crate::mocks::chat_slot;
     let mock = Arc::new(MockGenerator::saying(&["ok"]));
-    let slot = chat_slot(mock.clone(), Some(tool_parser()));
-    let req =
-        json!({"model": "m", "max_tokens": 40, "messages": [{"role": "user", "content": "hi"}]});
-    assert_eq!(json(&slot, "/v1/messages", Some(req)).0, 200);
-    assert_eq!(
-        mock.asked.lock().unwrap().take().unwrap().thinking_budget,
-        Some(19)
-    );
-    let off = json!({"model": "m", "max_tokens": 40, "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": "hi"}]});
-    assert_eq!(json(&slot, "/v1/messages", Some(off)).0, 200);
-    assert_eq!(
-        mock.asked.lock().unwrap().take().unwrap().thinking_budget,
-        None
-    );
-    let plain = chat_slot(mock.clone(), None);
-    let no_think =
-        json!({"model": "m", "max_tokens": 40, "messages": [{"role": "user", "content": "hi"}]});
-    assert_eq!(json(&plain, "/v1/messages", Some(no_think)).0, 200);
-    assert_eq!(
-        mock.asked.lock().unwrap().take().unwrap().thinking_budget,
-        None
-    );
+    let off = json!({"type": "disabled"});
+    for (parser, thinking, want) in [
+        (Some(tool_parser()), Value::Null, Some(19)),
+        (Some(tool_parser()), off, None),
+        (None, Value::Null, None),
+    ] {
+        let slot = chat_slot(mock.clone(), parser);
+        let mut req = json!({"model": "m", "max_tokens": 40, "messages": [{"role": "user", "content": "hi"}]});
+        if !thinking.is_null() {
+            req["thinking"] = thinking;
+        }
+        assert_eq!(json(&slot, "/v1/messages", Some(req)).0, 200);
+        assert_eq!(mock.took().thinking_budget, want);
+    }
 }

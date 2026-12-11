@@ -1,5 +1,5 @@
 use crate::mocks::{
-    MockGenerator, MockTokens, call, json, loaded, loaded_as, loaded_with, tags_parser,
+    MockGenerator, MockTokens, json, loaded, loaded_as, loaded_with, refused, stream, tags_parser,
 };
 use crate::wire::{ResponseFormat, parse_args};
 use serde_json::json;
@@ -29,9 +29,7 @@ fn bad_schemas_refused() {
     let slot = loaded(&Arc::new(MockGenerator::default()), false);
     let format = json!({"type": "json_schema", "json_schema": {"schema": true}});
     let body = json!({"prompt": "a", "response_format": format});
-    let (status, error) = json(&slot, "/v1/completions", Some(body));
-    let param = &error["error"]["param"];
-    assert_eq!((status, param), (400, &json!("response_format")));
+    refused(&slot, "/v1/completions", body, "response_format");
 }
 
 #[test]
@@ -52,9 +50,8 @@ fn tool_wire_checks() {
             "messages",
         ),
     ];
-    for (body, param) in cases {
-        let (status, error) = json(&slot, "/v1/chat/completions", Some(body));
-        assert_eq!((status, &error["error"]["param"]), (400, &json!(param)));
+    for (body, want) in cases {
+        refused(&slot, "/v1/chat/completions", body, want);
     }
     let none_body = json!({"messages": hi, "tool_choice": "none", "tools": [tool]});
     assert_eq!(json(&slot, "/v1/chat/completions", Some(none_body)).0, 200);
@@ -141,11 +138,7 @@ fn clear_thinking_forwards() {
         ] {
             let body = json!({"messages": msg, "chat_template_kwargs": bad});
             for path in ["/tokenize", "/v1/chat/completions"] {
-                let (status, err) = json(&slot, path, Some(body.clone()));
-                assert_eq!(
-                    (status, &err["error"]["param"]),
-                    (400, &json!("chat_template_kwargs"))
-                );
+                refused(&slot, path, body.clone(), "chat_template_kwargs");
             }
         }
         let bad = json!({"messages": msg, "chat_template_kwargs": {"preserve_thinking": "no"}});
@@ -161,7 +154,7 @@ fn thinking_keys() {
         "thinking_frequency_penalty": 0.5, "think_end_boost": "start=8|0.5x,per1k=2,max=10",
         "sequence_penalty": "answer=1:1.5:8:10"});
     assert_eq!(json(&slot, "/v1/completions", Some(body)).0, 200);
-    let asked = mock.asked.lock().unwrap().clone().unwrap();
+    let asked = mock.took();
     let thinking = asked.thinking;
     assert!(thinking.frequency == 0.5 && thinking.boost.is_some());
     assert!(asked.sequence.answer.is_some());
@@ -174,8 +167,7 @@ fn thinking_keys() {
     ];
     for (key, value) in bad {
         let body = json!({"prompt": "a", key: value});
-        let (status, error) = json(&slot, "/v1/completions", Some(body));
-        assert_eq!((status, &error["error"]["param"]), (400, &json!(key)));
+        refused(&slot, "/v1/completions", body, key);
     }
 }
 
@@ -192,14 +184,11 @@ fn tool_choice_validation() {
         json!({"messages": hi, "tools": [tool], "tool_choice": "required", "response_format": json_object}),
     ];
     for body in bad_cases {
-        let (status, error) = json(&slot, "/v1/chat/completions", Some(body));
-        let param = &error["error"]["param"];
-        assert_eq!((status, param), (400, &json!("tool_choice")));
+        refused(&slot, "/v1/chat/completions", body, "tool_choice");
     }
     // Model without tool parser still rejects forced tool_choice on tools.
     let req_body = json!({"messages": hi, "tools": [tool], "tool_choice": tool});
-    let (status, error) = json(&slot, "/v1/chat/completions", Some(req_body));
-    assert_eq!((status, &error["error"]["param"]), (400, &json!("tools")));
+    refused(&slot, "/v1/chat/completions", req_body, "tools");
 }
 
 #[test]
@@ -210,7 +199,7 @@ fn caps_parallel_calls() {
     ]));
     let slot = loaded_with(&mock, true, Some(tags_parser(false)));
     let tool = json!({"type": "function", "function": {"name": "ping"}});
-    let mut body = json!({
+    let body = json!({
         "messages": [{"role": "user", "content": "hi"}],
         "tools": [tool],
         "parallel_tool_calls": false,
@@ -222,8 +211,7 @@ fn caps_parallel_calls() {
         .unwrap();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0]["function"]["arguments"], "{\"a\":\"one\"}");
-    body["stream"] = json!(true);
-    let (s_status, sse) = call(&slot, "/v1/chat/completions", Some(body));
+    let (s_status, sse) = stream(&slot, "/v1/chat/completions", body);
     assert_eq!(s_status, 200);
     assert!(sse.contains(r#"\"one\""#) && !sse.contains(r#"\"two\""#));
 }
@@ -255,8 +243,7 @@ fn openai_neutral_fields() {
     }
     for (key, value) in bad {
         let body = json!({"messages": hi, key: value});
-        let (status, error) = json(&slot, "/v1/chat/completions", Some(body));
-        assert_eq!((status, &error["error"]["param"]), (400, &json!(key)));
+        refused(&slot, "/v1/chat/completions", body, key);
     }
 }
 

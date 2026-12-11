@@ -1,5 +1,5 @@
 use crate::mocks::{
-    MockChat, MockGenerator, MockTokens, RULES, call, exchange, json, loaded, on_chat,
+    MockChat, MockGenerator, MockTokens, RULES, exchange, json, loaded, on_chat, stream,
 };
 use crate::ranks::Ranks;
 use crate::start::{Options, panic_message, spawn_worker, worker_name};
@@ -185,14 +185,10 @@ fn stopped_worker_errors() {
         assert_eq!((status, kind), (500, Some("api_error")));
     }
     let dropped = dead_slot(false);
-    let mut sse_chat = chat;
-    sse_chat["stream"] = json!(true);
-    let (_, sse) = call(&dropped, "/v1/chat/completions", Some(sse_chat));
+    let (_, sse) = stream(&dropped, "/v1/chat/completions", chat);
     let failed = sse.contains("\"code\":500") && sse.contains("InternalServerError");
     assert!(failed, "{sse}");
-    let mut sse_msg = msg;
-    sse_msg["stream"] = json!(true);
-    let (_, sse) = call(&dropped, "/v1/messages", Some(sse_msg));
+    let (_, sse) = stream(&dropped, "/v1/messages", msg);
     assert!(sse.contains("\"type\":\"api_error\""), "{sse}");
     let decide = json!({
         "state": "x",
