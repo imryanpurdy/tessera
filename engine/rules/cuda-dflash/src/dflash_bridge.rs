@@ -1,8 +1,8 @@
 //! Fused CUDA DFlash bridge and refine rules.
 
 use crate::kit::{
-    Kind, all_fixed, check_bridge_bounds, flag_bf16, flag_bytes, form_bf16, pack_flags,
-    peel_reshapes, plan_target,
+    Kind, Matched, TcLimits, all_fixed, check_bridge_bounds, flag_bf16, flag_bytes, form_bf16,
+    is_w_int4, pack_flags, peel_reshapes, plan_target, tc_eligible,
 };
 use tessera_graph::{Act, Op, Order, Select, Stage, View};
 use tessera_lower::form::{Load as Stored, plain, writable};
@@ -14,10 +14,16 @@ use tessera_lower::{
 const LANES: usize = 32;
 const MAX_DOT_M: usize = 32;
 const MAX_DOT_N: usize = 64;
-const W_INT4_BIT: u8 = 3;
+const TC_SMEM: usize = 24_576;
 
-fn is_w_int4(flags: u8) -> bool {
-    flag_bf16(flags, W_INT4_BIT)
+tessera_lower::knob_table! {
+    kernel "dflash_bridge_tc" as TcTune;
+    dot_tc = 1, knob 0..=1;
+    min_m = 8, knob 4..=32;
+    min_n = 8, knob 4..=64;
+    min_out = 1536, knob 128..=8192;
+    i4_min_m = 12, knob 4..=32;
+    i4_min_ctas = 48, knob 8..=256;
 }
 
 mod base {
@@ -50,12 +56,12 @@ tessera_lower::kernel_module! {
     name = self.kind.entry(),
     sizes = [self.dims[0], self.dims[1], self.dims[2], self.dims[3]],
     work = self.work_elems(),
-    guess = GUESS * 0.1,
+    guess = GUESS * if self.tc { 0.05 } else { 0.1 },
     order = Order::PerConfig,
     accepts = db_accepts,
     emits = db_emits,
     needs = db_needs(self),
-    source = PORT.source(self.tune, self.kind.entry()),
+    source = PORT.source(self.tune, self.source_entry()),
     launches = db_launches,
     load = db_load,
     load_key = load_key((
@@ -66,6 +72,7 @@ tessera_lower::kernel_module! {
         self.f[0].to_bits(),
         self.f[1].to_bits(),
         self.flags,
+        self.tc,
         self.tune,
     )),
 )]
@@ -76,6 +83,7 @@ struct DFlashBridge {
     first: usize,
     f: [f32; 2],
     flags: u8,
+    tc: bool,
     tune: base::Tune,
 }
 
@@ -91,8 +99,18 @@ impl DFlashBridge {
         }
     }
 
+    fn source_entry(&self) -> &'static str {
+        if self.tc {
+            self.kind.tc_entry()
+        } else {
+            self.kind.entry()
+        }
+    }
+
     fn warps(&self) -> usize {
-        if self.kind == Kind::RefineNorm {
+        if self.tc {
+            4
+        } else if self.kind == Kind::RefineNorm {
             self.tune
                 .rn_warps()
                 .filter(|&w| w > 0)
@@ -118,13 +136,21 @@ impl DFlashBridge {
             }
             Kind::Out => (d0 * d1 * (d2 / 4)).div_ceil(threads),
             Kind::RefineNorm => d0 * (d1 - 1) * d2,
+            Kind::Dot | Kind::GatherDot if self.tc => d0 * d1.div_ceil(16) * d2.div_ceil(8),
             Kind::Dot | Kind::GatherDot => (d0 * d1 * d2).div_ceil(warps),
         }
     }
 }
 
 fn db_needs(k: &DFlashBridge) -> Needs {
-    PORT.module.needs(k.kind.smem_bytes(k.warps()), k.threads())
+    if k.tc {
+        Needs {
+            bf16_tile: true,
+            ..PORT.module.needs(TC_SMEM, 128)
+        }
+    } else {
+        PORT.module.needs(k.kind.smem_bytes(k.warps()), k.threads())
+    }
 }
 
 fn db_accepts(k: &DFlashBridge, i: usize, f: &dyn Stored) -> bool {
@@ -241,7 +267,11 @@ fn db_load(k: &DFlashBridge, _: usize) -> Option<Load> {
     Some(Load {
         threads: k.grid_x() * threads,
         group: threads,
-        group_bytes: k.kind.smem_bytes(k.warps()) as f64,
+        group_bytes: if k.tc {
+            TC_SMEM
+        } else {
+            k.kind.smem_bytes(k.warps())
+        } as f64,
         trips,
         reads,
         written,
@@ -373,61 +403,6 @@ fn match_gather(tree: &Tree, t: T, allow_int4: bool) -> Option<(T, T, usize, usi
     }
     let first = tree.share(tbl).and_then(|s| s.first_axis0()).unwrap_or(0);
     Some((tbl, ids, tree.node(tbl).shape[0], first))
-}
-
-struct Matched {
-    kind: Kind,
-    reads: Vec<T>,
-    out_len: usize,
-    dims: [usize; 5],
-    vocab: usize,
-    first: usize,
-    f: [f32; 2],
-    flags: u8,
-    width: usize,
-    rows_hint: usize,
-    aux_bound: usize,
-}
-
-impl Matched {
-    fn new(
-        kind: Kind,
-        reads: Vec<T>,
-        out_len: usize,
-        dims: [usize; 5],
-        flags: u8,
-        width: usize,
-        rows_hint: usize,
-    ) -> Self {
-        Self {
-            kind,
-            reads,
-            out_len,
-            dims,
-            vocab: 0,
-            first: 0,
-            f: [0.0, 0.0],
-            flags,
-            width,
-            rows_hint,
-            aux_bound: 0,
-        }
-    }
-
-    fn with_table(mut self, vocab: usize, first: usize) -> Self {
-        (self.vocab, self.first) = (vocab, first);
-        self
-    }
-
-    fn with_floats(mut self, f0: f32, f1: f32) -> Self {
-        self.f = [f0, f1];
-        self
-    }
-
-    fn with_aux(mut self, aux_bound: usize) -> Self {
-        self.aux_bound = aux_bound;
-        self
-    }
 }
 
 fn match_codes(tree: &Tree, at: T) -> Option<Matched> {
@@ -962,6 +937,16 @@ fn check_dflash_bridge(
     if !ok {
         return None;
     }
+    let target = plan_target(tree, m.rows_hint);
+    let tc_t = TcTune::at(&tree.knobs, target);
+    let tc_lim = TcLimits {
+        dot_tc: tc_t.dot_tc() != 0,
+        min_m: tc_t.min_m(),
+        min_n: tc_t.min_n(),
+        min_out: tc_t.min_out(),
+        i4_min_m: tc_t.i4_min_m(),
+        i4_min_ctas: tc_t.i4_min_ctas(),
+    };
     let k = DFlashBridge {
         kind: m.kind,
         dims: m.dims,
@@ -969,7 +954,8 @@ fn check_dflash_bridge(
         first: m.first,
         f: m.f,
         flags: m.flags,
-        tune: port.tune(&tree.knobs, &plan_target(tree, m.rows_hint)),
+        tc: false,
+        tune: port.tune(&tree.knobs, &target),
     };
     let [d0, d1, d2, d3, d4] = m.dims;
     let c = [
@@ -984,6 +970,17 @@ fn check_dflash_bridge(
         m.rows_hint,
         m.aux_bound,
     ];
-    check_bridge_bounds(k.grid_x(), m.width, k.threads(), &c)
-        .then(|| Ok(vec![Draft::new(k, m.reads, m.out_len)]))
+    if !check_bridge_bounds(k.grid_x(), m.width, k.threads(), &c) {
+        return None;
+    }
+    if tc_eligible(k.kind, k.flags, k.dims, tc_lim) {
+        let k_tc = DFlashBridge { tc: true, ..k };
+        if check_bridge_bounds(k_tc.grid_x(), m.width, k_tc.threads(), &c) {
+            return Some(Ok(vec![
+                Draft::new(k_tc, m.reads.clone(), m.out_len).choice(0),
+                Draft::new(k, m.reads, m.out_len).choice(1),
+            ]));
+        }
+    }
+    Some(Ok(vec![Draft::new(k, m.reads, m.out_len)]))
 }

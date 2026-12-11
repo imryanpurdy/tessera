@@ -43,11 +43,59 @@ impl Kind {
         ENTRIES[self as usize]
     }
 
+    pub(crate) fn tc_entry(self) -> &'static str {
+        match self {
+            Self::Dot => "cuda_dflash_dot_tc",
+            Self::GatherDot => "cuda_dflash_gdot_tc",
+            _ => self.entry(),
+        }
+    }
+
     pub(crate) fn smem_bytes(self, warps: usize) -> usize {
         match self {
             Self::Codes | Self::Rms | Self::RefineNorm => warps * 4,
             _ => 0,
         }
+    }
+}
+
+pub(crate) const W_INT4_BIT: u8 = 3;
+
+pub(crate) fn is_w_int4(flags: u8) -> bool {
+    flag_bf16(flags, W_INT4_BIT)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TcLimits {
+    pub dot_tc: bool,
+    pub min_m: usize,
+    pub min_n: usize,
+    pub min_out: usize,
+    pub i4_min_m: usize,
+    pub i4_min_ctas: usize,
+}
+
+pub(crate) fn tc_eligible(kind: Kind, flags: u8, dims: [usize; 5], lim: TcLimits) -> bool {
+    let [b, m, n, k, _] = dims;
+    if !lim.dot_tc
+        || !matches!(kind, Kind::Dot | Kind::GatherDot)
+        || !flag_bf16(flags, 0)
+        || k < 128
+    {
+        return false;
+    }
+    if flag_bf16(flags, 1) {
+        m >= lim.min_m
+            && n >= lim.min_n
+            && b.saturating_mul(m).saturating_mul(n) >= lim.min_out
+            && k.is_multiple_of(8)
+    } else if kind == Kind::GatherDot && is_w_int4(flags) {
+        let ctas = b
+            .saturating_mul(m.div_ceil(16))
+            .saturating_mul(n.div_ceil(8));
+        m >= lim.i4_min_m && ctas >= lim.i4_min_ctas && k.is_multiple_of(32)
+    } else {
+        false
     }
 }
 
@@ -111,4 +159,59 @@ pub(crate) fn peel_reshapes(tree: &Tree, mut t: T) -> T {
         t = tree.node(t).args[0];
     }
     t
+}
+
+pub(crate) struct Matched {
+    pub kind: Kind,
+    pub reads: Vec<T>,
+    pub out_len: usize,
+    pub dims: [usize; 5],
+    pub vocab: usize,
+    pub first: usize,
+    pub f: [f32; 2],
+    pub flags: u8,
+    pub width: usize,
+    pub rows_hint: usize,
+    pub aux_bound: usize,
+}
+
+impl Matched {
+    pub(crate) fn new(
+        kind: Kind,
+        reads: Vec<T>,
+        out_len: usize,
+        dims: [usize; 5],
+        flags: u8,
+        width: usize,
+        rows_hint: usize,
+    ) -> Self {
+        Self {
+            kind,
+            reads,
+            out_len,
+            dims,
+            vocab: 0,
+            first: 0,
+            f: [0.0, 0.0],
+            flags,
+            width,
+            rows_hint,
+            aux_bound: 0,
+        }
+    }
+
+    pub(crate) fn with_table(mut self, vocab: usize, first: usize) -> Self {
+        (self.vocab, self.first) = (vocab, first);
+        self
+    }
+
+    pub(crate) fn with_floats(mut self, f0: f32, f1: f32) -> Self {
+        self.f = [f0, f1];
+        self
+    }
+
+    pub(crate) fn with_aux(mut self, aux_bound: usize) -> Self {
+        self.aux_bound = aux_bound;
+        self
+    }
 }
