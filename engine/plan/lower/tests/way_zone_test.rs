@@ -564,3 +564,39 @@ fn mixed_span_streams() {
     let (exact, bound) = (tree.weight_bytes(&dev.pins), tree.bytes(T(0)));
     assert!(!dev.streams(exact) && dev.streams(bound), "{exact} {bound}");
 }
+
+/// TopK-only 1D bias add stays f32 under bf16.
+#[test]
+fn biased_topk_f32() {
+    use tessera_graph::{Act, Parts, PathSeg, Select, verify};
+    use tessera_lower::form::{BF16_FORM as BF, F32_FORM as F3};
+    let f2 = |c: u64| TensorType::new(vec![Rows.into(), c.into()], DType::F32);
+    let u2 = TensorType::new(vec![Rows.into(), 8u64.into()], DType::U32);
+    let mut g = weight_only(&[288], vec![PathSeg::Field("b".into())]);
+    g.dims.push(Dim::bounded(Rows, 16));
+    let (ty, role) = (f2(288), Role::Tokens);
+    g.entries[0].inputs = vec![Port { role, ty }];
+    let r = |s| Op::Row(Row(vec![s]));
+    let x = push_node(&mut g, Op::Input { entry: 0, port: 0 }, vec![], f2(288));
+    let sc = push_node(&mut g, r(Stage::Act(Act::Sigmoid)), vec![x], f2(288));
+    let mut a = || push_node(&mut g, r(Stage::Add), vec![sc, NodeId(0)], f2(288));
+    let (a0, a1, a2, a3) = (a(), a(), a(), a());
+    let top = Op::Select(Select::TopK { k: 8u64.into() });
+    let mut tk = |v| push_node(&mut g, top.clone(), vec![v], u2.clone());
+    let (k0, k2, k3) = (tk(a0), tk(a2), tk(a3));
+    let p0 = push_node(&mut g, Op::Select(Select::Take), vec![sc, k0], f2(8));
+    let p3 = push_node(&mut g, Op::Select(Select::Take), vec![a3, k3], f2(8));
+    let (e, out) = (&mut g.entries[0], |role, node| Output { role, node });
+    e.outputs = [p0, a1, a2, p3].map(|n| out(Role::Tokens, n)).into();
+    e.outputs.extend([k0, k2].map(|n| out(Role::Keys, n)));
+    verify(&g).unwrap();
+    let pins = Pins::all(BF).activations(BF).outputs(BF).pin("b", F3);
+    let (k, p) = (Device::default().kept, Parts::even(1));
+    let t = Tree::upto(&g, 0, Wants::ALL, &[(Rows, 4)], &[], &pins, k, &p, 0).unwrap();
+    let f = |id| {
+        let i = (0..t.len()).find(|&i| t.node(T(i as u32)).from == id);
+        t.node(T(i.unwrap() as u32)).form.name()
+    };
+    let got = [sc, NodeId(0), a0, a1, a2, a3].map(f);
+    assert_eq!(got, ["bf16", "f32", "f32", "bf16", "bf16", "bf16"]);
+}
