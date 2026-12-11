@@ -218,9 +218,15 @@ fn rows_mix_slots() {
     let runs = runs();
     let pairs = runs
         .iter()
+        .enumerate()
         .flat_map(|s| recipes.iter().map(move |r| (s, r)));
-    for (settings, recipe) in pairs {
+    let mut seen = std::collections::BTreeSet::new();
+    for ((at, settings), recipe) in pairs {
         let (g, weights, mut engine) = open_on(13, 4, Steps::Plain, recipe.clone(), settings);
+        // Favors that leave the plan unchanged add nothing.
+        if !seen.insert((at, recipe.kept.name(), engine.kernels())) {
+            continue;
+        }
         // Two prompts at once, decodes side by side, then alone.
         let launches = [
             vec![row(2, 5, 0), row(2, 7, 1), row(0, 9, 0)],
