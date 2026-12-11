@@ -18,8 +18,12 @@ const HEAD: &str = r#"#include <math.h>
 typedef unsigned uint; typedef unsigned long ulong; typedef unsigned short ushort; typedef unsigned char uchar; typedef uint uint4 __attribute__((ext_vector_type(4)));
 #define local
 #define global
+#define __attribute__(x)
 #define CLK_LOCAL_MEM_FENCE 1
 #define THREADS 256
+static __thread uint sg, lane, t, ob, nblk, tid, bad_v;
+static inline uint get_sub_group_id(void) { return sg; }
+static inline uint get_sub_group_local_id(void) { return lane; }
 static inline uint4 vload4(int o, const uint *p) { return (uint4){p[4 * o], p[4 * o + 1], p[4 * o + 2], p[4 * o + 3]}; }
 static pthread_mutex_t bar_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t bar_cv = PTHREAD_COND_INITIALIZER; static int bar_cnt = 0, bar_gen = 0; static void (*bar_pre)(void), (*bar_post)(void);
 static inline void bar_wait(void) { pthread_mutex_lock(&bar_mu); int g = bar_gen; if (++bar_cnt == THREADS) { bar_cnt = 0; bar_gen++; pthread_cond_broadcast(&bar_cv); } else { while (g == bar_gen) pthread_cond_wait(&bar_cv, &bar_mu); } pthread_mutex_unlock(&bar_mu); }
@@ -40,10 +44,15 @@ const DRIVERS: &str = r#"#define PRE_FRAG 4096u
 #define POISON 0x7f807f80u
 static unsigned rng = 2463534242u; static unsigned next(void) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; }
 static void spawn(void *(*fn)(void *)) { pthread_t th[THREADS]; for (uint i = 0; i < THREADS; i++) pthread_create(&th[i], 0, fn, (void *)(size_t)i); for (uint i = 0; i < THREADS; i++) pthread_join(th[i], 0); }
-static ushort xrot[64 * 128]; static uint out[PRE_FRAG + GUARD], ref[PRE_FRAG], gw[4096], wt_sh[WT_WORDS], bad_of[THREADS]; static bool rot_out = 1;
-static __thread uint sg, lane, t, ob, nblk, wt_v[WT_WORDS], tid, bad_v; static const uint *gexp; static const uchar *gb;
-static void *rot_run(void *arg) { uint k = (uint)(size_t)arg; sg = k >> 4u; lane = k & 15u;
+static ushort xrot[64 * 128]; static uint out[PRE_FRAG + GUARD], ref[PRE_FRAG], gw[4096], wt_sh[WT_WORDS], bad_of[THREADS];
+static __thread uint wt_v[WT_WORDS]; static const uint *gexp; static const uchar *gb;
 __ROT__
+static void *rot_run(void *arg) { uint k = (uint)(size_t)arg; sg = k >> 4u; lane = k & 15u;
+    for (uint h = 0u; h < 2u; h++) {
+        uint base = h * 32u;
+        if (sg < 8u) pre_rot_repack(xrot + base * 128u, out, base);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
     return 0; }
 static int rot_main(uint rows) {
     uint nr = rows < 64u ? rows : 64u, bad = 0u, unwritten = 0u, spill = 0u;
@@ -201,8 +210,10 @@ fn harness() -> String {
         [COMMON.find("static inline float tf16(").unwrap()..COMMON.find("// Sum of two").unwrap()];
     let code = &PREFILL[PREFILL.find("// trellis.h constants.").unwrap()
         ..PREFILL.find("// Tile element order").unwrap()];
-    let rot_at = PREFILL.rfind("    if (rot_out) {").expect("repack");
-    let rot = braced(&PREFILL[rot_at..], "if (rot_out) {");
+    let rot = braced(
+        PREFILL,
+        "__attribute__((always_inline)) static inline void\npre_rot_repack(",
+    );
     let body = DRIVERS
         .replace("__ROT__", &rot)
         .replace("__STAGE__", &stage_block(PREFILL));

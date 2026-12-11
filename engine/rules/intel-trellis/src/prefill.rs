@@ -64,34 +64,56 @@ pub(crate) fn args_of(step: &Step, n: usize, tail: Vec<Arg>) -> Vec<Arg> {
     args
 }
 
-/// One source per `(k2, book, dense)` triple, launched at `entry`.
-pub(crate) fn pre_source(k2: u32, book: u32, dense: bool, entry: &'static str) -> Source {
-    type Cache = std::sync::Mutex<std::collections::HashMap<(u32, u32, bool), &'static str>>;
+/// One source per `(k2, book, dense, pair, plain)` tuple.
+pub(crate) fn pre_source_pair(
+    k2: u32,
+    book: u32,
+    dense: bool,
+    pair: bool,
+    plain: bool,
+    entry: &'static str,
+) -> Source {
+    type Key = (u32, u32, bool, bool, bool);
+    type Cache = std::sync::Mutex<std::collections::HashMap<Key, &'static str>>;
     static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
     let map = CACHE.get_or_init(Default::default);
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    let text = *guard.entry((k2, book, dense)).or_insert_with(|| {
-        let mut prefix = format!("#define TRELLIS_K2 {k2}\n#define TRELLIS_BOOK {book}\n");
-        if dense {
-            prefix.push_str("#define INTEL_TRELLIS_DENSE 1\n");
-        }
-        Box::leak(format!("{prefix}{COMMON}{PREFILL}").into_boxed_str())
-    });
+    let text = *guard
+        .entry((k2, book, dense, pair, plain))
+        .or_insert_with(|| {
+            let mut prefix = format!("#define TRELLIS_K2 {k2}\n#define TRELLIS_BOOK {book}\n");
+            if dense {
+                prefix.push_str("#define INTEL_TRELLIS_DENSE 1\n");
+            }
+            if pair {
+                prefix.push_str("#define PRE_PAIR 1\n");
+            }
+            if plain {
+                prefix.push_str("#define PRE_PLAIN 1\n");
+            }
+            Box::leak(format!("{prefix}{COMMON}{PREFILL}").into_boxed_str())
+        });
     Source::only(Backend::Intel, text, entry)
+}
+
+/// One unpaired source per `(k2, book, dense)` triple.
+pub(crate) fn pre_source(k2: u32, book: u32, dense: bool, entry: &'static str) -> Source {
+    pre_source_pair(k2, book, dense, false, false, entry)
 }
 
 /// Words the kernel's `SA_WORDS` A staging reserves.
 const SA_WORDS: usize = 4 * PRE_BM * 16 * 2 / 4;
 /// Words the kernel's `SB_WORDS` DPAS B staging reserves.
 const SB_WORDS: usize = 4 * (PRE_BN / 16) * 128;
-/// Kernel tail: row ids then mix weights, words 12288..12416.
-const SLM_TAIL_WORDS: usize = 12288 + 64 + 64;
 
-/// Shared bytes the tile kernel declares, one `local uint slm[SLM_WORDS]`.
-pub(crate) fn pre_bytes(k2: u32) -> usize {
-    // Mirrors the kernel's WT_HALF and WT_WORDS pair.
-    let wt = 2 * 256 * (k2.max(WT_MAX_K2) as usize);
-    (SA_WORDS + SB_WORDS + wt).max(SLM_TAIL_WORDS) * 4
+/// Shared bytes one tile stages inside a 32 KiB window.
+pub(crate) fn pre_bytes(k2: u32, pair: bool) -> usize {
+    let wt = 256 * k2.max(WT_MAX_K2) as usize;
+    let half = PRE_BM / 2;
+    let out = half * PRE_BN;
+    let xrot = half * PRE_BN / 2;
+    let ids = 2 * PRE_BM * if pair { 2 } else { 1 };
+    (SA_WORDS + SB_WORDS + wt).max(out + xrot + ids) * 4
 }
 
 pub(crate) fn pre_needs(bytes: usize) -> Needs {
@@ -105,7 +127,11 @@ pub(crate) fn pre_needs(bytes: usize) -> Needs {
 }
 
 pub(crate) fn prep_bytes() -> usize {
-    PRE_BM * PRE_BN * 2 + PRE_BM * 4
+    prep_bytes_pair(false)
+}
+
+pub(crate) fn prep_bytes_pair(pair: bool) -> usize {
+    PRE_BM * PRE_BN * 2 + PRE_BM * 4 * if pair { 2 } else { 1 }
 }
 
 /// Fragments one prep pass writes.
@@ -123,9 +149,25 @@ pub(crate) fn max_tiles_bm(total_rows: usize, count: usize, bm: usize) -> usize 
     (total_rows / bm + count + 1).min(total_rows.max(1))
 }
 
-/// The route kernel's own source text.
-pub(crate) fn group_source() -> Source {
-    Source::only(Backend::Intel, ROUTE, PTR_GROUP)
+/// Upper bound on paired entries a prefill pass schedules.
+pub(crate) fn max_pairs(total_rows: usize, count: usize) -> usize {
+    (total_rows / (2 * PRE_BM) + count + 1).min(total_rows.max(1))
+}
+
+/// Fragment slots one paired pass reserves.
+pub(crate) fn pair_slots(total_rows: usize, count: usize) -> usize {
+    2 * max_pairs(total_rows, count)
+}
+
+/// The route kernel's source text, paired or unpaired.
+pub(crate) fn group_source_pair(pair: bool) -> Source {
+    if !pair {
+        return Source::only(Backend::Intel, ROUTE, PTR_GROUP);
+    }
+    static PAIRED: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    let text =
+        *PAIRED.get_or_init(|| Box::leak(format!("#define PRE_PAIR 1\n{ROUTE}").into_boxed_str()));
+    Source::only(Backend::Intel, text, PTR_GROUP)
 }
 
 /// Expert row groups: `(b, off, nr)` tiles and slot order.
@@ -139,17 +181,26 @@ pub(crate) fn group_source() -> Source {
     accepts = group_accepts,
     needs = pre_needs(GROUP_SLM),
     order = Order::Any,
-    source = group_source(),
+    source = group_source_pair(self.pair),
     launches = group_launches,
     shape = group_shape(self),
     load = group_load,
-    load_key = load_key((self.total_rows, self.count, self.first, self.bm)),
+    load_key = load_key((self.total_rows, self.count, self.first, self.bm, self.pair)),
 )]
 pub(crate) struct PreGroup {
     pub total_rows: usize,
     pub count: usize,
     pub first: usize,
     pub bm: usize,
+    pub pair: bool,
+}
+
+fn group_entries(k: &PreGroup) -> usize {
+    if k.pair {
+        max_pairs(k.total_rows, k.count)
+    } else {
+        max_tiles_bm(k.total_rows, k.count, k.bm)
+    }
 }
 
 fn group_shape(_: &PreGroup) -> Shape {
@@ -167,7 +218,7 @@ fn group_launches(k: &PreGroup, step: &Step) -> Vec<Launch> {
         Arg::count(k.count),
         Arg::count(k.first),
         Arg::count(k.bm),
-        Arg::count(max_tiles_bm(k.total_rows, k.count, k.bm)),
+        Arg::count(group_entries(k)),
     ];
     vec![Launch {
         args: args_of(step, 1, tail),
@@ -176,12 +227,13 @@ fn group_launches(k: &PreGroup, step: &Step) -> Vec<Launch> {
 }
 
 fn group_load(k: &PreGroup, _: usize) -> Option<Load> {
+    let stride = usize::from(k.pair) + 3;
     Some(Load {
         threads: GROUP_THREADS,
         group: GROUP_THREADS,
         trips: k.total_rows.div_ceil(GROUP_THREADS) as f64,
         reads: vec![(4 * k.total_rows) as f64],
-        written: (4 * (1 + 3 * max_tiles_bm(k.total_rows, k.count, k.bm) + k.total_rows)) as f64,
+        written: (4 * (1 + stride * group_entries(k) + k.total_rows)) as f64,
         flight: 64.0,
         group_bytes: GROUP_SLM as f64,
         ..Load::default()
@@ -269,13 +321,13 @@ fn dtr_load(k: &DensePrep, _: usize) -> Option<Load> {
     guess = 1.0e-12,
     emits = f32_only,
     accepts = ptr_prep_accepts,
-    needs = pre_needs(prep_bytes()),
+    needs = pre_needs(prep_bytes_pair(self.pair)),
     order = Order::PerConfig,
-    source = pre_source(self.k2, self.book, false, PTR_PREP),
+    source = pre_source_pair(self.k2, self.book, false, self.pair, false, PTR_PREP),
     launches = ptr_prep_launches,
     shape = ptr_prep_shape(self),
     load = ptr_prep_load,
-    load_key = load_key((self.total_rows, self.hidden, self.count, self.first, self.repeat, self.x_bf16)),
+    load_key = load_key((self.total_rows, self.hidden, self.count, self.first, self.repeat, self.x_bf16, self.pair)),
 )]
 pub(crate) struct PickedPrep {
     pub total_rows: usize,
@@ -288,15 +340,23 @@ pub(crate) struct PickedPrep {
     pub x_bf16: bool,
     pub k2: u32,
     pub book: u32,
+    pub pair: bool,
     pub up_form: &'static dyn Stored,
     pub gate_form: &'static dyn Stored,
 }
 
+/// Grid shape shared by two-slot and single-slot picked prep.
+pub(crate) fn prep_shape(hidden: usize, total_rows: usize, count: usize, pair: bool) -> Shape {
+    let entries = if pair {
+        max_pairs(total_rows, count)
+    } else {
+        max_tiles(total_rows, count)
+    };
+    Shape::grid((hidden / BLOCK, entries), PRE_THREADS)
+}
+
 fn ptr_prep_shape(k: &PickedPrep) -> Shape {
-    Shape::grid(
-        (k.hidden / BLOCK, max_tiles(k.total_rows, k.count)),
-        PRE_THREADS,
-    )
+    prep_shape(k.hidden, k.total_rows, k.count, k.pair)
 }
 
 fn ptr_prep_accepts(k: &PickedPrep, input: usize, form: &dyn Stored) -> bool {
@@ -334,19 +394,28 @@ fn ptr_prep_launches(k: &PickedPrep, step: &Step) -> Vec<Launch> {
 }
 
 fn ptr_prep_load(k: &PickedPrep, _: usize) -> Option<Load> {
-    let tiles = max_tiles(k.total_rows, k.count);
+    let (entries, slots, stride) = if k.pair {
+        (
+            max_pairs(k.total_rows, k.count),
+            pair_slots(k.total_rows, k.count),
+            4,
+        )
+    } else {
+        let t = max_tiles(k.total_rows, k.count);
+        (t, t, 3)
+    };
     Some(Load {
-        threads: (k.hidden / BLOCK) * tiles * PRE_THREADS,
+        threads: (k.hidden / BLOCK) * entries * PRE_THREADS,
         group: PRE_THREADS,
         trips: (k.hidden / BLOCK) as f64,
         reads: vec![
             ((if k.x_bf16 { 2 } else { 4 }) * k.total_rows * k.hidden) as f64,
-            (4 * (1 + 3 * tiles + k.total_rows)) as f64,
+            (4 * (1 + stride * entries + k.total_rows)) as f64,
             (8 * k.hidden * k.count) as f64,
         ],
-        written: (4 * frag_len(tiles, k.hidden / BLOCK, 2)) as f64,
+        written: (4 * frag_len(slots, k.hidden / BLOCK, 2)) as f64,
         flight: 1024.0,
-        group_bytes: prep_bytes() as f64,
+        group_bytes: prep_bytes_pair(k.pair) as f64,
         ..Load::default()
     })
 }
@@ -360,13 +429,13 @@ fn ptr_prep_load(k: &PickedPrep, _: usize) -> Option<Load> {
     guess = 1.0e-12,
     emits = pre_emits,
     accepts = pre_accepts,
-    needs = pre_needs(pre_bytes(self.k2)),
+    needs = pre_needs(pre_bytes(self.k2, self.pair)),
     order = Order::PerConfig,
-    source = pre_source(self.k2, self.book, self.dense, PTR_PRE),
+    source = pre_source_pair(self.k2, self.book, self.dense, self.pair, self.turned == 0, PTR_PRE),
     launches = pre_launches,
     shape = pre_shape(self),
     load = pre_load,
-    load_key = load_key((self.rows, self.n, self.k, self.count, self.first, self.bits, self.turned, pre_tag(self), self.form.name(), self.cap.to_bits())),
+    load_key = load_key((self.rows, self.n, self.k, self.count, self.first, self.bits, self.turned, pre_tag(self), self.pair, self.form.name(), self.cap.to_bits())),
 )]
 pub(crate) struct PreMma {
     pub rows: usize,
@@ -384,6 +453,7 @@ pub(crate) struct PreMma {
     pub k2: u32,
     pub book: u32,
     pub dense: bool,
+    pub pair: bool,
     pub out_bf16: bool,
     pub form: &'static dyn Stored,
 }
@@ -400,6 +470,8 @@ fn pre_tag(k: &PreMma) -> u64 {
 fn pre_tiles(k: &PreMma) -> usize {
     if k.dense {
         k.rows.div_ceil(PRE_BM)
+    } else if k.pair {
+        max_pairs(k.rows, k.count)
     } else {
         max_tiles(k.rows, k.count)
     }
@@ -482,10 +554,12 @@ fn pre_launches(k: &PreMma, step: &Step) -> Vec<Launch> {
 fn pre_load(k: &PreMma, _: usize) -> Option<Load> {
     let blocks = k.k / BLOCK;
     let tiles = pre_tiles(k);
+    let slots = if k.pair { 2 * tiles } else { tiles };
+    let stride = usize::from(k.pair) + 3;
     let mut reads = vec![
-        (4 * frag_len(tiles, blocks, 1)) as f64,
+        (4 * frag_len(slots, blocks, 1)) as f64,
         k.form.bytes(k.count * k.n * k.k) as f64,
-        (4 * (1 + 3 * tiles + k.rows)) as f64,
+        (4 * (1 + stride * tiles + k.rows)) as f64,
         (4 * k.count * k.n) as f64,
     ];
     if k.post != 0 {
@@ -499,7 +573,7 @@ fn pre_load(k: &PreMma, _: usize) -> Option<Load> {
         reads,
         written: ((if k.out_bf16 { 2 } else { 4 }) * k.rows * k.n) as f64,
         flight: 1024.0,
-        group_bytes: pre_bytes(k.k2) as f64,
+        group_bytes: pre_bytes(k.k2, k.pair) as f64,
         ..Load::default()
     })
 }
@@ -677,6 +751,7 @@ fn propose_dense_pre(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         k2: plan.k2,
         book: plan.book,
         dense: true,
+        pair: false,
         out_bf16: plan.y_bf16,
         form: plan.form,
     };
@@ -738,18 +813,31 @@ pub(crate) struct PickedPlan {
     pub down_form: &'static dyn Stored,
     pub y_form: &'static dyn Stored,
     pub w_form: &'static dyn Stored,
+    pub pair: bool,
     pub reads: Vec<T>,
 }
 
 /// Drafts for the picked chain, group through mix.
 pub(crate) fn picked_drafts(plan: &PickedPlan) -> Vec<Draft> {
-    let tiles = max_tiles(plan.total_rows, plan.count);
+    let pair = plan.pair;
+    let entries = if pair {
+        max_pairs(plan.total_rows, plan.count)
+    } else {
+        max_tiles(plan.total_rows, plan.count)
+    };
+    let slots = if pair {
+        pair_slots(plan.total_rows, plan.count)
+    } else {
+        entries
+    };
+    let stride = usize::from(pair) + 3;
     let blocks = plan.hidden / BLOCK;
     let group = PreGroup {
         total_rows: plan.total_rows,
         count: plan.count,
         first: plan.first,
         bm: PRE_BM,
+        pair,
     };
     let prep = PickedPrep {
         total_rows: plan.total_rows,
@@ -762,6 +850,7 @@ pub(crate) fn picked_drafts(plan: &PickedPlan) -> Vec<Draft> {
         x_bf16: plan.x_bf16,
         k2: plan.gk2,
         book: plan.gbook,
+        pair,
         up_form: plan.up_form,
         gate_form: plan.gate_form,
     };
@@ -781,6 +870,7 @@ pub(crate) fn picked_drafts(plan: &PickedPlan) -> Vec<Draft> {
         k2: plan.uk2,
         book: plan.ubook,
         dense: false,
+        pair,
         out_bf16: false,
         form: plan.up_form,
     };
@@ -801,6 +891,7 @@ pub(crate) fn picked_drafts(plan: &PickedPlan) -> Vec<Draft> {
         k2: plan.gk2,
         book: plan.gbook,
         dense: false,
+        pair,
         out_bf16: false,
         form: plan.gate_form,
     };
@@ -820,6 +911,7 @@ pub(crate) fn picked_drafts(plan: &PickedPlan) -> Vec<Draft> {
         k2: plan.dk2,
         book: plan.dbook,
         dense: false,
+        pair,
         out_bf16: false,
         form: plan.down_form,
     };
@@ -840,7 +932,7 @@ pub(crate) fn picked_drafts(plan: &PickedPlan) -> Vec<Draft> {
         Draft::new(
             group,
             vec![Read::Node(r[0])],
-            1 + 3 * tiles + plan.total_rows,
+            1 + stride * entries + plan.total_rows,
         ),
         Draft::new(
             prep,
@@ -850,7 +942,7 @@ pub(crate) fn picked_drafts(plan: &PickedPlan) -> Vec<Draft> {
                 Read::Node(r[2]),
                 Read::Node(r[3]),
             ],
-            frag_len(tiles, blocks, 2),
+            frag_len(slots, blocks, 2),
         ),
         Draft::new(
             up,
@@ -872,7 +964,7 @@ pub(crate) fn picked_drafts(plan: &PickedPlan) -> Vec<Draft> {
                 Read::Draft(2),
                 Read::Node(r[8]),
             ],
-            frag_len(tiles, plan.ffn / BLOCK, 1),
+            frag_len(slots, plan.ffn / BLOCK, 1),
         ),
         Draft::new(
             down,

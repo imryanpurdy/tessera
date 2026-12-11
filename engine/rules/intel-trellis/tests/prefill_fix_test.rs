@@ -64,15 +64,23 @@ fn prefill_book_matrix() {
     }
     let dir = std::env::temp_dir().join(format!("tessera-prefill-book-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    for k2 in [4u32, 6] {
-        for book in [2u32, 3, 4] {
-            let text = tu::book_source(k2, book);
-            tu::ocloc_check(
-                &dir.join(format!("k{k2}b{book}")),
-                &format!("k2 {k2} book {book}"),
-                &text,
-            );
-        }
+    for (k2, book, pair, plain) in [
+        (4u32, 0u32, true, false),
+        (4, 2, false, false),
+        (4, 2, true, true),
+        (4, 3, true, false),
+        (4, 4, true, false),
+        (6, 0, true, false),
+        (6, 2, false, false),
+        (6, 2, true, false),
+        (6, 3, true, true),
+        (6, 4, true, false),
+        (8, 0, true, true),
+        (8, 2, true, false),
+    ] {
+        let text = tu::book_pair_source(k2, book, pair, plain);
+        let tag = format!("k{k2}b{book}p{}u{}", u8::from(pair), u8::from(plain));
+        tu::ocloc_check(&dir.join(&tag), &tag, &text);
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

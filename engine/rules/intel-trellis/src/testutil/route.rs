@@ -555,8 +555,9 @@ pub fn prefill_source_mix() {
         "uint hi = ek > 4u ? ((ek - 4u) < 4u ? (ek - 4u) : 4u) : 0u;",
         // B0: publish block 0 weights before the first tile stages.
         "// B0: publish block 0 weights before the first tile stages.",
-        "// B1: A/B for K 0..63, plus the next block's weights.",
-        "// B4: closes every read of sa, sb and wt[buf].",
+        "// B1: A/B for K 0..63 off this block's weight window.",
+        "// B4: closes every read of sa, sb and wt.",
+        "bool uses_extra = post_op == 1u",
         "tstoref(out, (ulong)row_id * n",
         // The single-slot prep hands `x` in for unturned scales.
         "global const float *sup = turned != 0u ? su + (ulong)e * k : su;",
@@ -638,6 +639,16 @@ pub fn ocloc_check(dir: &Path, tag: &str, src: &str) {
         .find_map(|l| l.split("grf_count:").nth(1)?.trim().parse::<u32>().ok())
         .expect("grf_count");
     assert!(grf <= 128, "{tag}: grf_count {grf} > 128");
+    for line in info.lines() {
+        if let Some(v) = line
+            .split("slm_size:")
+            .nth(1)
+            .and_then(|s| s.trim().parse::<u32>().ok())
+        {
+            assert!(v <= 32768, "{tag}: slm_size {v} > 32768");
+        }
+    }
+    assert!(!info.contains("spill_size"), "{tag}: spill in .ze_info");
     let asm = std::fs::read_dir(dir)
         .expect("out")
         .flatten()

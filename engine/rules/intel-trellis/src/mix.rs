@@ -240,6 +240,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         count: s.site.count,
         first: s.site.first,
         bm: s.bm,
+        pair: false,
     };
     let meta = 1 + 3 * s.max_t + s.site.rows;
     let reads = vec![

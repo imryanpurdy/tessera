@@ -117,7 +117,7 @@ pub fn prefill_rot_pack() {
         "#define PRE_FRAG 4096u",
         "uint row = sg * 4u + (lane >> 2u);",
         "uint quad = (lane & 3u) << 1u;",
-        "ulong woff = ((ulong)ks * 64u + row) * 8u + quad;",
+        "ulong woff = ((ulong)ks * 64u + row_base + row) * 8u + quad;",
         "ulong off = ((ulong)ks * 64u + row) * 8u + ((lane & 3u) << 1u);",
         "(lane & 3u) * 4u",
         "dstp[woff] = (uint)sp[0] | ((uint)sp[1] << 16u);",
@@ -323,9 +323,14 @@ fn ocloc_prefill(k2: u32, book: u32, mix: u32) -> Option<(PathBuf, PathBuf)> {
     Some((bin, dir))
 }
 
-/// The compiled book-matrix source for one half-width and codebook.
-pub fn book_source(k2: u32, book: u32) -> String {
-    format!("#define TRELLIS_K2 {k2}\n#define TRELLIS_BOOK {book}\n{COMMON}{ROUTE}{PRE}")
+/// Compiles one `(k2, book, pair, plain)` prefill module.
+pub fn book_pair_source(k2: u32, book: u32, pair: bool, plain: bool) -> String {
+    format!(
+        "#define TRELLIS_K2 {k2}\n#define TRELLIS_BOOK {book}\n\
+         #define PRE_PAIR {}\n#define PRE_PLAIN {}\n{COMMON}{ROUTE}{PRE}",
+        usize::from(pair),
+        usize::from(plain),
+    )
 }
 
 /// One kernel's `(slm_size, grf_count)` from `.ze_info`.
@@ -353,7 +358,7 @@ pub fn prefill_build_fits() {
             let text = String::from_utf8_lossy(&read.stdout);
             let (slm, grf) = ze_kernel(&text, "intel_ptr_pre")
                 .unwrap_or_else(|| panic!("k2={k2} book={book}: no intel_ptr_pre record"));
-            assert!(slm <= 65536, "k2={k2} book={book}: slm_size={slm}");
+            assert!(slm <= 32768, "k2={k2} book={book}: slm_size={slm}");
             assert!(grf <= 128, "k2={k2} book={book}: grf_count={grf}");
             let dump = dir.join("dump");
             let _ = std::fs::remove_dir_all(&dump);
@@ -401,7 +406,7 @@ pub fn prefill_plain_mix_off() {
         .expect("readelf");
     let text = String::from_utf8_lossy(&read.stdout);
     let (slm, grf) = ze_kernel(&text, "intel_ptr_pre").expect("record");
-    assert!(slm <= 65536 && grf <= 128);
+    assert!(slm <= 32768 && grf <= 128);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -532,8 +537,12 @@ pub fn check_glm_prefill(plan: &tessera_lower::Plan, form: &str, post: u32) {
     assert_eq!(launch.args.len(), 11, "{tag}");
     assert_eq!(arg_u32(launch, 8), 64, "{tag}: bm");
     assert_eq!(arg_u32(launch, 10), 0, "{tag}: unturned prep");
-    // One 64-row staging tile and 64 row ids.
-    assert_eq!(prep.kernel.needs().group_bytes, 16640, "{tag}");
+    // Paired prefill stages two 64-row id windows.
+    assert_eq!(prep.kernel.needs().group_bytes, 16896, "{tag}");
+    assert!(
+        intel_src(&prep.kernel.source()).contains("#define PRE_PAIR 1"),
+        "{tag}"
+    );
 
     // A mix book passes 0 and rides the widest half-width.
     let (bits, k2) = if form.starts_with("trellis_mix") {
@@ -546,6 +555,10 @@ pub fn check_glm_prefill(plan: &tessera_lower::Plan, form: &str, post: u32) {
         .iter()
         .filter(|s| s.kernel.name() == "intel_ptr_pre")
     {
+        assert_eq!(tile.kernel.needs().group_bytes, 32768, "{tag}");
+        let tsrc = intel_src(&tile.kernel.source());
+        assert!(tsrc.contains("#define PRE_PAIR 1"), "{tag}");
+        assert!(tsrc.contains("#define PRE_PLAIN 1"), "{tag}");
         let launch = &tile.launches()[0];
         assert_eq!(launch.args.len(), 17, "{tag}");
         assert_eq!(arg_u32(launch, 12), bits, "{tag}: bits");
@@ -641,13 +654,16 @@ pub fn prefill_rot_pack_matches() {
         "static inline void prep_pack",
         "static inline void prep_body",
     );
-    let rot = span(PRE, "if (rot_out)", "// Weighted sum");
+    let rot = span(PRE, "pre_rot_repack(", "// Run one tile");
     let row = "uint row = sg * 4u + (lane >> 2u);";
     assert!(prep.contains(row) && rot.contains(row), "row drifted");
     let col = "ks * 16u + (lane & 3u) * 4u";
     assert!(prep.contains(col) && rot.contains(col), "column drifted");
-    let word = "((ulong)ks * 64u + row) * 8u";
-    assert!(prep.contains(word) && rot.contains(word), "word drifted");
+    assert!(
+        prep.contains("((ulong)ks * 64u + row) * 8u")
+            && rot.contains("((ulong)ks * 64u + row_base + row) * 8u"),
+        "word drifted"
+    );
     assert!(
         prep.contains("((lane & 3u) << 1u)") && rot.contains("uint quad = (lane & 3u) << 1u;"),
         "quad drifted"

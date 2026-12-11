@@ -14,7 +14,8 @@ use crate::moe_decode::{down_flags, fc1_flags};
 use crate::prefill::{
     DTR_PREP, DensePrep, PTR_GROUP, PTR_MIX, PTR_MIX_OUT, PTR_OP_MASK, PTR_OUT_BF16, PTR_PRE,
     PTR_PREP, PTR_ROT_OUT, PTR_TILE_EXTRA, PTR_TILE_OUT, PTR_XSLOT1, PickedPlan, PreMma, WT_MAX_K2,
-    dtr_accepts, frag_len, max_tiles, max_tiles_bm, picked_drafts, pre_bytes, pre_source,
+    dtr_accepts, frag_len, max_pairs, max_tiles, max_tiles_bm, pair_slots, picked_drafts,
+    pre_bytes, pre_source,
 };
 use crate::standalone::{SinglePrep, single_prep_accepts};
 use crate::tune::{MixTune, PickedPrefillTune, PrefillTune};
@@ -45,6 +46,7 @@ fn mma(out_bf16: bool, post: u32, dense: bool) -> PreMma {
         k2,
         book,
         dense,
+        pair: false,
         out_bf16,
         form,
     }
@@ -90,6 +92,7 @@ fn picked_plan() -> PickedPlan {
         down_form,
         y_form,
         w_form,
+        pair: false,
         reads,
     }
 }
@@ -325,23 +328,25 @@ fn prefill_kernel_markers() {
 
 #[test]
 fn prefill_slm_rotated_epilogue() {
-    // RCA Part 2: out_s owns words 0..8192.
-    assert!(PREFILL.contains("#define XROT_OFF 8192u"));
-    assert!(PREFILL.contains("#define SLM_WORDS 12416u"));
+    assert!(PREFILL.contains("#define PRE_HALF_ROWS 32u"));
+    assert!(PREFILL.contains("#define XROT_OFF OUT_WORDS"));
+    assert!(PREFILL.contains("#define SLM_WORDS (SA_WORDS + SB_WORDS + WT_WORDS)"));
     assert!(PREFILL.contains("local ushort *xrot = (local ushort *)(slm + XROT_OFF);"));
     assert!(PREFILL.contains("local uint slm[SLM_WORDS];"));
-    // RCA Part 26: ids and weights sit past xrot.
-    assert!(PREFILL.contains("#define RID_OFF 12288u"));
+    assert!(PREFILL.contains("#define RID_OFF (XROT_OFF + XROT_WORDS)"));
     assert!(PREFILL.contains("local uint *sm_rids = slm + RID_OFF;"));
     assert!(PREFILL.contains("local float *sm_wts = (local float *)(slm + WTS_OFF);"));
-    // The staging mirror tracks the kernel's clamp and tail.
     assert!(PREFILL.contains("WT_HALF (256u * (TRELLIS_K2 > WT_MAX_K2"));
-    assert!(PREFILL.contains("#define WT_WORDS (2u * WT_HALF)"));
+    assert!(PREFILL.contains("#define WT_WORDS WT_HALF"));
     assert!(PREFILL.contains(&format!("#define WT_MAX_K2 {WT_MAX_K2}u")));
-    // The weight window never shrinks below the widest carried half.
-    for k2 in [2u32, 4, 6, 8, 16] {
-        let wt = 2 * 256 * k2.max(WT_MAX_K2) as usize;
-        assert_eq!(pre_bytes(k2), (2048 + 4096 + wt).max(12416) * 4);
+    assert!(PREFILL.contains("bool uses_extra = post_op == 1u"));
+    for pair in [false, true] {
+        for k2 in [2u32, 4, 6, 8, 16] {
+            let wt = 256 * k2.max(WT_MAX_K2) as usize;
+            let tail = 32 * 128 + 32 * 64 + 128 * if pair { 2 } else { 1 };
+            assert_eq!(pre_bytes(k2, pair), (2048 + 4096 + wt).max(tail) * 4);
+        }
+        assert_eq!(pre_bytes(8, pair), 32768);
     }
 }
 
@@ -351,7 +356,12 @@ fn prefill_tiles_and_fragments() {
     assert_eq!(frag_len(2, 4, 2), 4 * 4 * 4096);
     assert_eq!((max_tiles(0, 1), max_tiles(64, 1)), (1, 3));
     assert_eq!((max_tiles(128, 8), max_tiles(32, 64)), (11, 32));
-    assert!(pre_bytes(8) <= 65536 && pre_bytes(16) > pre_bytes(8));
+    assert_eq!((max_pairs(512, 8), pair_slots(512, 8)), (13, 26));
+    assert!(pre_bytes(8, true) <= 32768 && pre_bytes(16, true) > pre_bytes(8, true));
+    let mut plan = picked_plan();
+    plan.pair = true;
+    let drafts = picked_drafts(&plan);
+    assert_eq!(drafts[0].len, 1 + 4 * max_pairs(128, 8) + 128);
 }
 
 #[test]
@@ -559,6 +569,7 @@ fn prep_scale_forms() {
         turned: 1,
         k2: 4,
         book: 2,
+        pair: false,
     };
     assert!(single_prep_accepts(&single, 2, F32_FORM));
     assert!(!single_prep_accepts(&single, 2, BF16_FORM));
