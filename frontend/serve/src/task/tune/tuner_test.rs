@@ -134,13 +134,11 @@ fn schema_kinds() {
             .any(|f| f["backend"] == "cuda" && f["reads"] == true)
     );
     let n3 = find("attn_res", "min_groups_n3");
-    assert_eq!(
-        (&n3["unset"], &n3["entries"]),
-        (
-            &json!(true),
-            &json!([{"value": 3, "rows": null, "chip": "sm_100"}])
-        )
-    );
+    let e = json!([
+        {"value": 3, "rows": null, "chip": "sm_100"},
+        {"value": 3, "rows": [1, 64], "chip": "sm_121"}
+    ]);
+    assert_eq!((&n3["unset"], &n3["entries"]), (&json!(true), &e));
     let plain = find("fast_gemv_bf16", "warps");
     assert!(plain["kind"] == "plain" && plain["default"].is_null());
     let with_def = find("listed_split", "row_cap");
@@ -211,7 +209,8 @@ fn values_resolve() {
     assert_eq!(pick(at(24, "sm_121"), "warps"), (json!(4), json!("recipe")));
     let n3 = |chip| pick(at(1, chip), "min_groups_n3");
     assert_eq!(n3("sm_100"), (json!(3), json!("entry")));
-    assert_eq!(n3("sm_121"), (json!(0), json!("unset")));
+    assert_eq!(n3("sm_121"), (json!(3), json!("entry")));
+    assert_eq!(n3("sm_89"), (json!(0), json!("unset")));
     assert_eq!(values(&rules, "rocm", &Target::NONE, &knobs), json!([]));
 }
 
