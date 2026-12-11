@@ -129,9 +129,12 @@ fn mxfp8_narrow_lower() {
     for epi in [0u8, 1] {
         assert!(!lower_names(gb10, 1, &[256], 8192, epi == 0, epi).contains(&"lanes_mxfp8"));
     }
-    for (p, want) in [(sm120, "cuda_mxfp8_decode"), (gb10, "fast_gemv_mxfp8")] {
+    for (p, want, is_narrow) in [
+        (sm120, "cuda_mxfp8_decode", false),
+        (gb10, "cuda_gemv_mxfp8_narrow", true),
+    ] {
         let wide = lower_names(p, 1, &[2048], 8192, true, 0);
-        assert!(wide.contains(&want) && !wide.contains(&"cuda_gemv_mxfp8_narrow"));
+        assert!(wide.contains(&want) && wide.contains(&"cuda_gemv_mxfp8_narrow") == is_narrow);
         assert!(!lower_names(p, 2, &[256], 8192, true, 0).contains(&"cuda_gemv_mxfp8_narrow"));
         for (ns, k, bf16) in [
             (&[2048u64, 256, 256][..], 8192, true),

@@ -27,11 +27,12 @@ tessera_registry::knob_table! {
     min_blocks = 2, knob 1..=8;
     load_hint, knob 0..=2, unset;
     unroll = 8, knob 1..=8;
-    max_narrow_n = 512, knob 0..=8192;
+    max_narrow_n = 512, knob 0..=u32::MAX as u64;
     min_narrow_k = 2048, knob 256..=16384;
-    wide_narrow_max_n = 0, knob 0..=8192;
-    wide_narrow_max_n = 1536, chip "sm_121";
+    wide_narrow_max_n = 0, knob 0..=u32::MAX as u64;
+    wide_narrow_max_n = u32::MAX as usize, chip "sm_121";
     wide_narrow_min_k = 5120, knob 256..=16384;
+    wide_narrow_min_k = 4096, chip "sm_121";
 }
 
 tessera_registry::knob_table! {

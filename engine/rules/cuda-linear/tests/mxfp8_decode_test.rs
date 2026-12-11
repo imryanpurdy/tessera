@@ -179,7 +179,15 @@ fn cuda_run_case(
         "cuda_mxfp8_decode"
     };
     let pins = Pins::default().pin("w", mx8).activations(act).outputs(act);
-    let dev = Device::guess(s).pinned(pins).favoring(rule);
+    let mut dev = Device::guess(s).pinned(pins).favoring(rule);
+    let kvs: &[&str] = if entry.contains("_wide_") {
+        &["narrow_max_n=0", "narrow8_max_n=0"]
+    } else if entry.contains("_nar8_") {
+        &["narrow8_max_n=512"]
+    } else {
+        &["narrow_max_n=512", "narrow8_max_n=0"]
+    };
+    dev = with_knobs(dev, "cuda_mxfp8_decode", kvs);
     let epi = if r.is_some() { Epi::Add } else { Epi::Plain };
     let plan = run_plan(&dev, rows as u64, n as u64, k as u64, bf16, epi);
     assert_eq!((plan.steps.len(), step_entry(&plan.steps[0])), (1, entry));
