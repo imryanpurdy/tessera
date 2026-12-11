@@ -65,24 +65,34 @@ fn gathered(
     (new, true)
 }
 
-/// Whether `r` can run ragged attention on owned rows.
-fn can_own_attn(g: &Graph, r: &Region) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttnOwn {
+    None,
+    /// Replicated weights on replicated rows (tree-mask attention).
+    Replicate,
+    /// Replicated weights on row-owned slices.
+    Owned,
+}
+
+/// Whether `r` can unshard weights or own attention rows.
+fn attn_own(g: &Graph, r: &Region) -> AttnOwn {
     if r.kind != Composite::Attention {
-        return false;
+        return AttnOwn::None;
     }
-    let mut has_attend = false;
+    let (mut has_attend, mut tree) = (false, false);
     for i in r.start.0 as usize..r.end.0 as usize {
         match &g.nodes[i].op {
             Op::Attend(a) => {
-                if !a.ragged || a.tree {
-                    return false;
+                if !a.ragged {
+                    return AttnOwn::None;
                 }
+                tree |= a.tree;
                 has_attend = true;
             }
-            Op::Compact(_) => return false,
+            Op::Compact(_) => return AttnOwn::None,
             Op::Append(k) => {
                 if g.kept[*k as usize].placement != Placement::Replicated {
-                    return false;
+                    return AttnOwn::None;
                 }
             }
             Op::GroupIndex(gi) if gi.raw_state.is_some() => {
@@ -91,25 +101,31 @@ fn can_own_attn(g: &Graph, r: &Region) -> bool {
                 if g.kept[rk].placement != Placement::Replicated
                     || g.kept[gk].placement != Placement::Replicated
                 {
-                    return false;
+                    return AttnOwn::None;
                 }
             }
             op if op.facts().state.is_some() => {
                 let k = op.facts().state.expect("checked") as usize;
                 if g.kept[k].placement != Placement::Replicated {
-                    return false;
+                    return AttnOwn::None;
                 }
             }
             Op::Qsa(qsa) if qsa.block_cache.is_some() => {
                 let bk = qsa.block_cache.expect("checked") as usize;
                 if g.kept[bk].placement != Placement::Replicated {
-                    return false;
+                    return AttnOwn::None;
                 }
             }
             _ => {}
         }
     }
-    has_attend
+    if !has_attend {
+        AttnOwn::None
+    } else if tree {
+        AttnOwn::Replicate
+    } else {
+        AttnOwn::Owned
+    }
 }
 
 /// Removes dropped pass-through nodes and remaps ids.
@@ -173,10 +189,11 @@ fn weight_of(g: &Graph, mut id: NodeId) -> Option<u32> {
 
 /// Replicates weights in row-ownable attention regions and drops their sums.
 fn unshard_attn(g: &mut Graph) -> Vec<bool> {
-    let mut eligible: Vec<bool> = g.regions.iter().map(|r| can_own_attn(g, r)).collect();
-    if !eligible.iter().any(|&ok| ok) {
-        return eligible;
+    let modes: Vec<AttnOwn> = g.regions.iter().map(|r| attn_own(g, r)).collect();
+    if !modes.contains(&AttnOwn::Owned) {
+        return vec![false; g.regions.len()];
     }
+    let mut eligible: Vec<bool> = modes.iter().map(|&m| m != AttnOwn::None).collect();
     let sum = Op::Row(Row(vec![Stage::AllReduce]));
     let join = Op::Row(Row(vec![Stage::AllGather]));
     loop {
@@ -291,6 +308,14 @@ fn unshard_attn(g: &mut Graph) -> Vec<bool> {
             break;
         }
     }
+    let mut owned_attn: Vec<bool> = eligible
+        .iter()
+        .zip(&modes)
+        .map(|(&ok, &m)| ok && m == AttnOwn::Owned)
+        .collect();
+    if !owned_attn.iter().any(|&ok| ok) {
+        return owned_attn;
+    }
     let mut drop = vec![false; g.nodes.len()];
     let mut dropped = false;
     for (ri, r) in g.regions.iter().enumerate() {
@@ -311,9 +336,9 @@ fn unshard_attn(g: &mut Graph) -> Vec<bool> {
         }
     }
     if dropped {
-        compact(g, &drop, &mut eligible);
+        compact(g, &drop, &mut owned_attn);
     }
-    eligible
+    owned_attn
 }
 
 /// Whether a region's ops split their rows among ranks.

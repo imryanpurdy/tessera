@@ -207,6 +207,7 @@ pub fn config(json: &str, seqs: u64, context: u64) -> Result<Config, serde_json:
         index,
         eps: h.rms_norm_eps,
         multimodal: false,
+        tree_verify: false,
     })
 }
 

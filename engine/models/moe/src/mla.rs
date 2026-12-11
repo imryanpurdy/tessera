@@ -10,7 +10,7 @@ use tessera_trace::{
     Act, CalibTap, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Kept, Linear,
     Mask, Model, Norm, Pairs, Role, Size, Tensor, TensorType, Vector, Weights,
 };
-use tessera_trace::{pick, tokens};
+use tessera_trace::{mask_port, pick, tokens};
 
 /// Width of the low-rank query.
 const Q_LATENT: DimName = DimName::named("QLatent");
@@ -50,6 +50,8 @@ pub struct Config {
     pub eps: f32,
     /// Exposes visual embedding splice ports before layer 0.
     pub multimodal: bool,
+    /// Emits tree-mask verification and snapshot KV compaction entries.
+    pub tree_verify: bool,
 }
 
 /// The indexer's shape, and which layers run one.
@@ -90,6 +92,7 @@ impl Config {
             index: Some(index),
             eps: 1e-5,
             multimodal: false,
+            tree_verify: false,
         }
     }
 
@@ -111,6 +114,7 @@ impl Config {
             index: None,
             eps: 1e-6,
             multimodal: false,
+            tree_verify: false,
         }
     }
 
@@ -131,6 +135,7 @@ impl Config {
             index: None,
             eps: 1e-6,
             multimodal: false,
+            tree_verify: false,
         }
     }
 
@@ -275,12 +280,16 @@ struct Pass<'a> {
     m: &'a Model,
     c: &'a Config,
     positions: &'a Tensor,
+    /// RoPE logical positions. Equals `positions` outside tree verify.
+    rope_positions: &'a Tensor,
+    /// Optional `[Rows, 3]` tree ancestor mask for tree verification.
+    tree_meta: Option<&'a Tensor>,
     /// Host-backed token embeddings when `Role::Ple` replaces `embed`.
     ple: Option<&'a Tensor>,
     /// Optional visual embeddings and keep mask (`1` text, `0` visual).
     visual: Option<(&'a Tensor, &'a Tensor)>,
     /// When stepping: each row's slot, and every layer's kept rows.
-    step: Option<(&'a Tensor, Vec<Cache>)>,
+    step: Option<(&'a Tensor, &'a [Cache])>,
     /// Calibration taps recorded during tracing.
     calib: CalibTaps,
 }
@@ -296,6 +305,8 @@ pub fn forward<R: Routed>(
         m,
         c,
         positions,
+        rope_positions: positions,
+        tree_meta: None,
         ple: None,
         visual: None,
         step: None,
@@ -455,7 +466,7 @@ impl Pass<'_> {
         let feature = self.lead([]).len() as u32;
         let shape = [Heads.into(), Heads.into(), HeadDim.into()];
         let heads = Attend::new(&w.o, self.lead([]), shape);
-        let turn = |t: Tensor| t.rope(self.positions, c.rope_theta, Pairs::Adjacent);
+        let turn = |t: Tensor| t.rope(self.rope_positions, c.rope_theta, Pairs::Adjacent);
         let qa = h.matmul(&w.q_a);
         let kv = h.matmul(&w.kv_a);
         let idx_k = match read {
@@ -489,7 +500,15 @@ impl Pass<'_> {
                     .concat(&shared)
                     .reshape(self.lead([DimExpr::Const(1), LATENT + ROPE]));
                 let k = kv_row.append(&caches[l].kv, by);
-                absorbed(m, w, [&nope, &rope], &k, (scale, by), keys.as_ref())
+                absorbed(
+                    m,
+                    w,
+                    [&nope, &rope],
+                    &k,
+                    (scale, by),
+                    keys.as_ref(),
+                    self.tree_meta,
+                )
             }
         };
         let o_in = heads.merge_in(out);
@@ -509,12 +528,13 @@ impl Pass<'_> {
             .step
             .as_ref()
             .map(|(slots, caches)| (*slots, caches[l].index.as_ref().expect("an index cache")));
-        crate::kimi_k31::pick_index_keys(
+        crate::kimi_k31::pick_index_keys_tree(
             w,
-            [qr, h, self.positions],
+            [qr, h, self.positions, self.rope_positions],
             k_proj,
             &self.lead([]),
             step,
+            self.tree_meta,
             (c.rope, ix.dim, c.rope_theta, pairs, c.eps, INDEX_NOPE),
         )
     }
@@ -539,6 +559,7 @@ fn absorbed(
     keys: &Tensor,
     (scale, by): (f32, [&Tensor; 2]),
     picked: Option<&Tensor>,
+    tree_meta: Option<&Tensor>,
 ) -> Tensor {
     // Per head: key rows, then value rows, one view each.
     let set = || {
@@ -551,7 +572,17 @@ fn absorbed(
     let q = nope.permute(&swap).matmul_rows(&to_latent).permute(&swap);
     let q = q.concat(rope);
     // One key head serves every query head.
-    let out = m.attend_rows(Mask::Causal, scale, [&q, keys, keys], by, picked);
+    let out = match tree_meta {
+        Some(meta) => m.attend_tree_rows(
+            Mask::Causal,
+            scale,
+            [&q, keys, keys],
+            by,
+            [picked, None],
+            meta,
+        ),
+        None => m.attend_rows(Mask::Causal, scale, [&q, keys, keys], by, picked),
+    };
     let out = out.slice(2, 0u64, LATENT).permute(&swap);
     out.matmul_rows(&set().slice(1, NOPE, HeadDim))
         .permute(&swap)
@@ -620,6 +651,8 @@ pub fn program<R: Routed>(c: &Config) -> Graph {
         m: &m,
         c,
         positions: &ins[1],
+        rope_positions: &ins[1],
+        tree_meta: None,
         ple: None,
         visual: Some((&ins[2], &ins[3])),
         step: None,
@@ -638,6 +671,8 @@ pub fn calib_program<R: Routed>(c: &Config) -> Graph {
         m: &m,
         c,
         positions: &positions,
+        rope_positions: &positions,
+        tree_meta: None,
         ple: None,
         visual: None,
         step: None,
@@ -679,28 +714,88 @@ fn stepper_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
         kv: m.kept(kv_ty.clone()),
         index: c.indexes(l).then(|| m.kept(idx_ty.clone())),
     };
+    let caches: Vec<Cache> = (0..c.stack.layers).map(cache).collect();
     let pass = Pass {
         m: &m,
         c,
         positions: &positions,
+        rope_positions: &positions,
+        tree_meta: None,
         ple: ple.as_ref(),
         visual,
-        step: Some((&slots, (0..c.stack.layers).map(cache).collect())),
+        step: Some((&slots, &caches)),
         calib: CalibTaps::default(),
     };
     let (logits, taps) = pass.logits_taps(&body, embed.as_ref(), &tokens, &c.stack.taps);
-    if c.stack.taps.is_empty() {
-        return pick(&m, &logits, allowed.as_ref(), taps.as_ref());
+    let mut g = pick(&m, &logits, allowed.as_ref(), taps.as_ref());
+    if !c.stack.taps.is_empty() {
+        // Shared unembed entry for headless MTP drafting.
+        let [h_in] = m.entry(
+            EntryKind::Forward,
+            [port(Role::Taps, [Rows, Hidden], DType::F32)],
+        );
+        let head_logits = h_in.matmul(&body.head);
+        let head_ids = head_logits.top_k(1u64).reshape([Rows]);
+        g = m.finish([(Role::Tokens, &head_ids), (Role::Logits, &head_logits)]);
     }
-    let _ = pick(&m, &logits, allowed.as_ref(), taps.as_ref());
-    // Shared unembed entry for headless MTP drafting.
-    let [h_in] = m.entry(
-        EntryKind::Forward,
-        [port(Role::Taps, [Rows, Hidden], DType::F32)],
+    if !c.tree_verify {
+        return g;
+    }
+    // Tree-mask speculative verification entry sharing weights and KV caches.
+    let mut tports = vec![
+        port(Role::Tokens, [Rows], DType::U32),
+        port(Role::Positions, [Rows], DType::U32),
+        port(Role::Slots, [Rows], DType::U32),
+        port(Role::RopePositions, [Rows], DType::U32),
+        port(Role::TreeMeta, vec![Rows.into(), 3u64.into()], DType::U32),
+    ];
+    if host_embed {
+        tports.push(port(Role::Ple, [Rows, Hidden], DType::F32));
+    }
+    if c.multimodal {
+        push_visual(&mut tports, &[Rows.into()], false);
+    }
+    if masked {
+        tports.push(mask_port());
+    }
+    let mut tins = m.entry_many(EntryKind::Step, &tports).into_iter();
+    let mut next = || tins.next().unwrap();
+    let [ttok, tkv, tslot, trope, tmeta] = [next(), next(), next(), next(), next()];
+    let tple = host_embed.then(&mut next);
+    let tvis_owned = c.multimodal.then(|| (next(), next()));
+    let tvis = tvis_owned.as_ref().map(|(e, mk)| (e, mk));
+    let tallowed = tins.next();
+    let tpass = Pass {
+        m: &m,
+        c,
+        positions: &tkv,
+        rope_positions: &trope,
+        tree_meta: Some(&tmeta),
+        ple: tple.as_ref(),
+        visual: tvis,
+        step: Some((&tslot, &caches)),
+        calib: CalibTaps::default(),
+    };
+    let (tlogits, ttaps) = tpass.logits_taps(&body, embed.as_ref(), &ttok, &c.stack.taps);
+    let _ = pick(&m, &tlogits, tallowed.as_ref(), ttaps.as_ref());
+    // Snapshot KV compaction entry across all KV and indexer caches.
+    let [cs, csrc, cdst] = m.entry(
+        EntryKind::Step,
+        [
+            port(Role::Slots, [Rows], DType::U32),
+            port(Role::CompactSrc, [Rows], DType::U32),
+            port(Role::CompactDst, [Rows], DType::U32),
+        ],
     );
-    let head_logits = h_in.matmul(&body.head);
-    let head_ids = head_logits.top_k(1u64).reshape([Rows]);
-    m.finish([(Role::Tokens, &head_ids), (Role::Logits, &head_logits)])
+    let mut compacts = Vec::with_capacity(caches.len() * 2);
+    for cache in &caches {
+        compacts.push(m.compact_kept(&cache.kv, &cs, &csrc, &cdst));
+        if let Some(idx) = &cache.index {
+            compacts.push(m.compact_kept(idx, &cs, &csrc, &cdst));
+        }
+    }
+    let outs: Vec<(Role, &Tensor)> = compacts.iter().map(|t| (Role::CompactDst, t)).collect();
+    m.finish_many(&outs)
 }
 
 /// One cached MLA and MoE layer pass.
@@ -718,17 +813,19 @@ pub(crate) fn step_layer<R: Routed>(
 ) -> Tensor {
     let kv_ty = TensorType::new(rows([DimExpr::Const(1), LATENT + ROPE]), DType::F32);
     let idx_ty = TensorType::new(rows([INDEX_DIM.into()]), DType::F32);
-    let cache = Cache {
+    let caches = [Cache {
         kv: m.kept(kv_ty),
         index: indexer.is_some().then(|| m.kept(idx_ty)),
-    };
+    }];
     let pass = Pass {
         m,
         c,
         positions,
+        rope_positions: positions,
+        tree_meta: None,
         ple: None,
         visual: None,
-        step: Some((slots, vec![cache])),
+        step: Some((slots, &caches)),
         calib: CalibTaps::default(),
     };
     let read = match indexer {

@@ -699,6 +699,29 @@ pub trait Hooks {
         let pick = if sampling { Pick::Host } else { Pick::Top };
         self.step_verify_rows(rows, &vec![pick; rows.len()])
     }
+    /// Whether this target exposes tree verification and KV compaction.
+    fn has_tree_verify(&self) -> bool {
+        false
+    }
+    /// Runs tree-mask verification on `rows` with `rope_pos` and `tree_meta`.
+    fn step_tree_verify(
+        &mut self,
+        _rows: &[Row],
+        _rope_pos: &[u32],
+        _tree_meta: &[u32],
+        _picks: &[Pick],
+    ) -> Result<(VerifyOut, TapsBuf), Error> {
+        Err(Error::Rows)
+    }
+    /// Compacts accepted tree KV rows from `src_pos` to `dst_pos`.
+    fn compact_kv(
+        &mut self,
+        _slots: &[u32],
+        _src_pos: &[u32],
+        _dst_pos: &[u32],
+    ) -> Result<(), Error> {
+        Err(Error::Rows)
+    }
     /// Picks the final prefill anchor with optional logprobs.
     fn pick_anchor(
         &mut self,

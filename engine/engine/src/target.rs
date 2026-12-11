@@ -274,7 +274,12 @@ impl Engine {
     }
 
     /// Wraps a tap output slot on device or host.
-    fn taps_buf(&mut self, slot: Slot, rows: usize, width: usize) -> Result<TapsBuf, Error> {
+    pub(crate) fn taps_buf(
+        &mut self,
+        slot: Slot,
+        rows: usize,
+        width: usize,
+    ) -> Result<TapsBuf, Error> {
         if slot.form.name() == "f32"
             && let Some(addr) = self.runner.address(slot)
         {
@@ -463,27 +468,6 @@ impl Engine {
             tessera_run::SliceOut::Done(out) => Ok(out),
             tessera_run::SliceOut::Pending(_) => unreachable!("single slice never suspends"),
         }
-    }
-
-    /// Uploads pending page table updates for `tables`.
-    pub(crate) fn upload_tables(
-        &mut self,
-        tables: (Option<Slot>, Option<Slot>),
-    ) -> Result<(), Error> {
-        let Some(lanes) = &mut self.lanes else {
-            return Ok(());
-        };
-        if let Some(table) = tables.0 {
-            for (offset, bytes) in lanes.take_dirty() {
-                self.runner.held_mut().upload_at(table, offset, &bytes)?;
-            }
-        }
-        if let Some(idx) = tables.1 {
-            for (offset, bytes) in lanes.take_index_dirty() {
-                self.runner.held_mut().upload_at(idx, offset, &bytes)?;
-            }
-        }
-        Ok(())
     }
 
     fn can_slice_taps(&mut self, rows: &[Row], wants: Wants, slices: usize) -> bool {
@@ -894,6 +878,25 @@ impl Hooks for Engine {
         self.report();
         let out = VerifyOut::mixed((ids, logits), (vocab, span.start), picks, drawn);
         Ok((out, taps.expect("taps were asked for")))
+    }
+
+    fn has_tree_verify(&self) -> bool {
+        Engine::has_tree_verify(self)
+    }
+
+    fn step_tree_verify(
+        &mut self,
+        rows: &[Row],
+        rope_pos: &[u32],
+        tree_meta: &[u32],
+        picks: &[Pick],
+    ) -> Result<(VerifyOut, TapsBuf), Error> {
+        let (out, taps) = Engine::step_tree_verify(self, rows, rope_pos, tree_meta, picks, true)?;
+        Ok((out, taps.expect("taps were asked for")))
+    }
+
+    fn compact_kv(&mut self, slots: &[u32], src_pos: &[u32], dst_pos: &[u32]) -> Result<(), Error> {
+        Engine::compact_kv(self, slots, src_pos, dst_pos)
     }
 
     fn prefill_pick(

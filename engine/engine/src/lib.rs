@@ -17,7 +17,6 @@ use tessera_engine_hooks::{guide, kept, lanes, sample, visual};
 use tessera_graph::DimName::{
     Candidates, Context, EditWords, Picks, Rows, Segments, Seqs, VocabWords,
 };
-use tessera_graph::EntryKind;
 use tessera_lower::{Cache, Device, PEEK};
 use tessera_run::{Run, open};
 use tessera_run_device as _;
@@ -42,6 +41,7 @@ mod target;
 #[cfg(test)]
 mod target_test;
 pub mod testing;
+mod tree;
 
 pub use guide::{
     Allowed, Edit, FEW, Fault, Guide, Move, Penalties, Prefix, Program, Scoped, Stacked, Term,
@@ -145,29 +145,6 @@ fn width(g: &Graph, entry: usize, role: Role) -> Option<usize> {
     last.value(&g.dims, &|_| None).map(|n| n as usize)
 }
 
-/// The first plain and the first scoring step entries.
-fn steps(g: &Graph) -> Result<(Option<usize>, Option<usize>), Error> {
-    let (mut full, mut sparse) = (None, None);
-    for (at, e) in g.entries.iter().enumerate() {
-        if e.kind != EntryKind::Step {
-            continue;
-        }
-        let scored = e.inputs.iter().any(|p| p.role == Role::Candidates);
-        let found = if scored { &mut sparse } else { &mut full };
-        if found.is_some() {
-            continue;
-        }
-        if let Some(p) = e.inputs.iter().find(|p| !visual::fillable(p.role)) {
-            return Err(Error::Port {
-                entry: at,
-                role: p.role,
-            });
-        }
-        *found = Some(at);
-    }
-    Ok((full, sparse))
-}
-
 /// Rows in, picked rows' likeliest ids out, on one runner.
 pub struct Engine {
     graph: Graph,
@@ -200,6 +177,10 @@ pub struct Engine {
     full: usize,
     /// The step entry that picks among candidate ids, if any.
     sparse: Option<usize>,
+    /// Tree-mask speculative verify step entry, if any.
+    tree: Option<usize>,
+    /// Snapshot KV compaction step entry, if any.
+    compact: Option<usize>,
     /// Standalone unembed entry for headless MTP sharing.
     pub(crate) unembed: Option<usize>,
     /// Maximum vocab prefix width for shared unembed.
@@ -349,13 +330,17 @@ impl Engine {
         if let Some(path) = &settings.lower_report {
             tessera_lower::report_to(path);
         }
-        let (full, sparse) = steps(&graph)?;
+        let found = tree::entries(&graph)?;
+        let (full, sparse, tree, compact) = (found.full, found.sparse, found.tree, found.compact);
         let Some(full) = full else {
             tessera_graph::trim(&graph, 0)?;
             return Err(Error::Full);
         };
         let mut graph = tessera_graph::trim(&graph, full)?;
         if let Some(at) = sparse {
+            graph = tessera_graph::trim(&graph, at)?;
+        }
+        if let Some(at) = tree {
             graph = tessera_graph::trim(&graph, at)?;
         }
         let mut device = Device::guess(settings).with(recipe);
@@ -451,6 +436,8 @@ impl Engine {
             edit_cap,
             full,
             sparse,
+            tree,
+            compact,
             unembed,
             draft_vocab_cap,
             taps,
