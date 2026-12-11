@@ -78,6 +78,7 @@ tessera_registry::knob_table! {
     fuse_wide_max_rpe = 0, knob 0..=32;
     down_pipe_w = 0, knob 0..=1;
     down_btab_l1 = 0, knob 0..=1;
+    fast_math = 1, knob 0..=1;
     min_rows_per_expert = 8, chip "sm_120";
     bm16_max_rpe = 3, chip "sm_120";
     bm32_max_rpe = 6, chip "sm_120";
@@ -413,6 +414,9 @@ fn pf_source(
     }
     if let Some(ev) = b.evict.filter(|_| kind > 1) {
         defs.push(("PF_W_EVICT", ev as usize));
+    }
+    if kind == 2 {
+        defs.push(("PF_FAST_MATH", usize::from((b.down_opts & 4) != 0)));
     }
     if let Some(blk) = b.min_blocks {
         let name = ["PF_PREP_BLK", "PF_FC1_BLK", "PF_DOWN_BLK"][kind.min(3) - 1];
@@ -896,7 +900,10 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     drafts.extend([
         Draft::new(
             PfFc1 {
-                b: base(fc1_flags, fc1_min_blocks, evict),
+                b: PfBase {
+                    down_opts: u8::from(tune.fast_math() != 0) << 2,
+                    ..base(fc1_flags, fc1_min_blocks, evict)
+                },
                 forms: (m.gate.form, m.up.form),
                 codes: [(m.gk2, m.gbook), (m.uk2, m.ubook)],
                 caps: (m.up.cap, m.gate.cap),

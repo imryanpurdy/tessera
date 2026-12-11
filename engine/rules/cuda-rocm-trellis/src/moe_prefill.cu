@@ -12,6 +12,26 @@
 #endif
 using namespace tessera;
 
+#ifndef PF_FAST_MATH
+#define PF_FAST_MATH 1
+#endif
+static __device__ __forceinline__ float pf_tanh(float x) {
+#if PF_FAST_MATH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    float r;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+#else
+    return tanhf(x);
+#endif
+}
+static __device__ __forceinline__ float pf_silu(float x) {
+#if PF_FAST_MATH
+    return x * __frcp_rn(1.0f + __expf(-x));
+#else
+    return x / (1.0f + expf(-x));
+#endif
+}
+
 #if defined(PF_FORCE_FP16)
 #define PF_FN(base) base##_f16
 #else
@@ -381,12 +401,12 @@ static __device__ __forceinline__ void pf_fc1_epilogue(
 #pragma unroll
                 for (u32 i = 0u; i < 4u; i++) {
                     float gs = gv[i] * gsv[i], us = uv[i] * usv[i];
-                    if (up_soft) us = up_cap * tanhf(us * inv_ucap); else if (up_clamp) us = fminf(fmaxf(us, -up_cap), up_cap);
+                    if (up_soft) us = up_cap * pf_tanh(us * inv_ucap); else if (up_clamp) us = fminf(fmaxf(us, -up_cap), up_cap);
                     if (up_bf16) us = prim::round_bf16(us);
                     float act;
-                    if (gate_soft) { float half = (gate_cap * tanhf(gs * inv_gcap)) * 0.5f; act = (half + half * tanhf(0.5f * gs)) * us; }
-                    else if (gate_clamp) { float t = fminf(gs, gate_cap); act = (t / (1.0f + expf(-t))) * us; }
-                    else act = (gs * __frcp_rn(1.0f + __expf(-gs))) * us;
+                    if (gate_soft) { float half = (gate_cap * pf_tanh(gs * inv_gcap)) * 0.5f; act = (half + half * pf_tanh(0.5f * gs)) * us; }
+                    else if (gate_clamp) act = pf_silu(fminf(gs, gate_cap)) * us;
+                    else act = pf_silu(gs) * us;
                     if (inner_bf16) act = prim::round_bf16(act);
                     a[i] = act * dsu[i];
                 }
