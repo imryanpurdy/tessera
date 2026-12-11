@@ -2,7 +2,7 @@
 
 use crate::common::{
     LOCAL, TreeAttendSite, form_bf16, io_match, kept_stride, match_tree_attend, page_shift,
-    split_count,
+    split_count, tree_tune, wave_splits,
 };
 use tessera_codegen::kept::Layout;
 use tessera_device::{Backend, cuda_rule, needs};
@@ -48,15 +48,15 @@ fn mla_entry(kv_name: &str, k_dim: usize, out_dim: usize, wide: bool) -> Option<
     }
 }
 
-fn mla_source(entry: &'static str, wide: bool) -> Source {
+fn mla_source(entry: &'static str, wide: bool, min_blocks: Option<usize>) -> Source {
+    let base = if wide {
+        tree_mla64_text()
+    } else {
+        tree_mla_text()
+    };
+    let text = tessera_device::cuda_prefixed(base, min_blocks.map(|v| ("TREE_MLA_MIN_BLOCKS", v)));
     Source::Fixed {
-        text: ByBackend::from_fn(move |_| {
-            if wide {
-                tree_mla64_text()
-            } else {
-                tree_mla_text()
-            }
-        }),
+        text: ByBackend::from_fn(move |_| text),
         entry,
     }
 }
@@ -94,13 +94,13 @@ fn mla64_splits(rows: usize, heads: usize, keys_hint: usize) -> usize {
     emits = mla_emits,
     needs = mla_needs(self),
     order = Order::PerConfig,
-    source = mla_source(self.entry, self.wide),
+    source = mla_source(self.entry, self.wide, self.min_blocks),
     launches = mla_launches,
     load = mla_load,
     load_key = tessera_lower::load_key((
         (self.wide, self.rows, self.heads, self.k_dim, self.out_dim, self.keys),
         (self.context, self.picks, self.from_list, self.splits, self.kept.name()),
-        (self.kv_form.name(), self.q_bf16, self.sink_bf16, self.y_bf16),
+        (self.kv_form.name(), self.q_bf16, self.sink_bf16, self.y_bf16, self.min_blocks),
     )),
 )]
 struct CudaTreeMlaAttend {
@@ -124,6 +124,7 @@ struct CudaTreeMlaAttend {
     sink_bf16: bool,
     y_bf16: bool,
     entry: &'static str,
+    min_blocks: Option<usize>,
 }
 
 fn mla_accepts(k: &CudaTreeMlaAttend, input: usize, form: &dyn Stored) -> bool {
@@ -151,7 +152,7 @@ fn mla_load(k: &CudaTreeMlaAttend, _: usize) -> Option<Load> {
     };
     let threads = if k.wide { MLA64_THREADS } else { MLA_THREADS };
     let kv_rows = if k.from_list { k.picks } else { k.keys.most() };
-    let kv_bytes = k.kv_form.bytes(groups * kv_rows * k.k_dim) as f64;
+    let kv_bytes = k.kv_form.bytes(kv_rows * k.k_dim) as f64;
     let out_bytes = (if k.splits > 1 {
         4 * k.rows * k.heads * k.splits * (k.out_dim + 2)
     } else {
@@ -247,7 +248,7 @@ fn mla_launches(k: &CudaTreeMlaAttend, step: &Step) -> Vec<Launch> {
     emits = red_emits,
     needs = needs(Backend::Cuda, 0, RED_THREADS),
     order = Order::PerConfig,
-    source = mla_source("tree_attn_reduce", false),
+    source = mla_source("tree_attn_reduce", false, None),
     launches = red_launches,
 )]
 pub(crate) struct CudaTreeAttnReduce {
@@ -300,10 +301,35 @@ fn check_mla(tree: &Tree, at: T, wide: bool) -> Option<Result<Vec<Draft>, String
     } else {
         s.keys.most()
     };
+    let tune = tree_tune(tree, s.rows);
     let splits = if wide {
-        mla64_splits(s.rows, s.heads, keys_hint)
+        let base = mla64_splits(s.rows, s.heads, keys_hint);
+        let w = tune.mla64_split_wave();
+        let mk = tune.mla64_min_keys();
+        if w > 0 && keys_hint > mk.saturating_mul(3) {
+            base.max(wave_splits(
+                s.rows * (s.heads / 64),
+                keys_hint,
+                w,
+                tune.split_cap(),
+                mk,
+            ))
+        } else {
+            base
+        }
     } else {
-        split_count(s.rows, s.heads, keys_hint, 8)
+        let w = tune.mla_split_wave();
+        if w > 0 {
+            wave_splits(
+                s.rows * s.heads.div_ceil(8),
+                keys_hint,
+                w,
+                tune.split_cap(),
+                tune.split_min_keys(),
+            )
+        } else {
+            split_count(s.rows, s.heads, keys_hint, 8)
+        }
     };
     let ids = s.ids.unwrap_or(s.slots);
     let sinks = s.sinks.unwrap_or(s.q);
@@ -330,6 +356,7 @@ fn check_mla(tree: &Tree, at: T, wide: bool) -> Option<Result<Vec<Draft>, String
         sink_bf16,
         y_bf16,
         entry,
+        min_blocks: if wide { None } else { tune.mla_min_blocks() },
     };
     let out_len = s.rows * s.heads * s.out_dim;
     if splits == 1 {

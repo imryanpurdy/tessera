@@ -2,7 +2,7 @@
 
 use crate::common::{
     LOCAL, TreeAttendSite, form_bf16, io_match, kept_stride, match_tree_attend, page_shift,
-    split_count,
+    split_count, tree_tune, wave_splits,
 };
 use crate::cuda_mla::CudaTreeAttnReduce;
 use tessera_codegen::kept::Layout;
@@ -28,9 +28,13 @@ fn gqa_entry(kv_name: &str) -> Option<&'static str> {
     }
 }
 
-fn gqa_source(entry: &'static str) -> Source {
+fn gqa_source(entry: &'static str, min_blocks: Option<usize>) -> Source {
+    let text = tessera_device::cuda_prefixed(
+        tree_gqa_text(),
+        min_blocks.map(|v| ("TREE_GQA_MIN_BLOCKS", v)),
+    );
     Source::Fixed {
-        text: ByBackend::from_fn(|_| tree_gqa_text()),
+        text: ByBackend::from_fn(move |_| text),
         entry,
     }
 }
@@ -45,13 +49,13 @@ fn gqa_source(entry: &'static str) -> Source {
     emits = gqa_emits,
     needs = needs(Backend::Cuda, 0, GQA_THREADS),
     order = Order::PerConfig,
-    source = gqa_source(self.entry),
+    source = gqa_source(self.entry, self.min_blocks),
     launches = gqa_launches,
     load = gqa_load,
     load_key = tessera_lower::load_key((
         (self.rows, self.heads, self.kv_heads, self.k_dim, self.v_dim, self.keys),
         (self.context, self.picks, self.from_list, self.splits, self.kept.name()),
-        (self.kv_form.name(), self.q_bf16, self.sink_bf16, self.y_bf16),
+        (self.kv_form.name(), self.q_bf16, self.sink_bf16, self.y_bf16, self.min_blocks),
     )),
 )]
 struct CudaTreeGqaAttend {
@@ -75,6 +79,7 @@ struct CudaTreeGqaAttend {
     sink_bf16: bool,
     y_bf16: bool,
     entry: &'static str,
+    min_blocks: Option<usize>,
 }
 
 fn gqa_accepts(k: &CudaTreeGqaAttend, input: usize, form: &dyn Stored) -> bool {
@@ -97,9 +102,7 @@ fn gqa_emits(k: &CudaTreeGqaAttend, form: &dyn Stored) -> bool {
 fn gqa_load(k: &CudaTreeGqaAttend, _: usize) -> Option<Load> {
     let across = k.rows * k.heads.div_ceil(4);
     let kv_rows = if k.from_list { k.picks } else { k.keys.most() };
-    let kv_bytes = k
-        .kv_form
-        .bytes(k.rows * k.kv_heads * kv_rows * (k.k_dim + k.v_dim)) as f64;
+    let kv_bytes = k.kv_form.bytes(k.kv_heads * kv_rows * (k.k_dim + k.v_dim)) as f64;
     let out_bytes = (if k.splits > 1 {
         4 * k.rows * k.heads * k.splits * (k.v_dim + 2)
     } else {
@@ -175,7 +178,21 @@ fn check_tree_gqa(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     } else {
         s.keys.most()
     };
-    let splits = split_count(s.rows, s.heads, keys_hint, 4);
+    let tune = tree_tune(tree, s.rows);
+    let splits = {
+        let w = tune.gqa_split_wave();
+        if w > 0 {
+            wave_splits(
+                s.rows * s.heads.div_ceil(4),
+                keys_hint,
+                w,
+                tune.split_cap(),
+                tune.split_min_keys(),
+            )
+        } else {
+            split_count(s.rows, s.heads, keys_hint, 4)
+        }
+    };
     let ids = s.ids.unwrap_or(s.slots);
     let sinks = s.sinks.unwrap_or(s.q);
     let reads = [s.q, s.k, s.v, ids, s.slots, s.positions, sinks, s.tree_meta];
@@ -201,6 +218,7 @@ fn check_tree_gqa(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         sink_bf16,
         y_bf16,
         entry,
+        min_blocks: tune.gqa_min_blocks(),
     };
     let out_len = s.rows * s.heads * s.v_dim;
     if splits == 1 {

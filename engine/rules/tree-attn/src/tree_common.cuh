@@ -3,11 +3,15 @@
 #include <tessera/1/core>
 
 #define TREE_MLA_THREADS 256
+#ifndef TREE_MLA_MIN_BLOCKS
 #define TREE_MLA_MIN_BLOCKS 2
+#endif
 #define TREE_MLA64_THREADS 512
 #define TREE_MLA64_MIN_BLOCKS 1
 #define TREE_GQA_THREADS 128
+#ifndef TREE_GQA_MIN_BLOCKS
 #define TREE_GQA_MIN_BLOCKS 2
+#endif
 #define TREE_RED_THREADS 256
 #define TREE_RED_MIN_BLOCKS 2
 #define TREE_IDX_THREADS 128

@@ -6,8 +6,8 @@ use tessera_codegen::prelude::*;
 use tessera_graph::{Op, Stage};
 use tessera_lower::form::{F32_FORM, Load as Stored, kv_read, plain};
 use tessera_lower::{
-    Arg, Draft, Extent, GUESS, Kernel, Launch, Read, Shape, Source, Step, T, Term, Tree, sites,
-    small, source,
+    Arg, Draft, Extent, GUESS, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Term, Tree,
+    sites, small, source,
 };
 
 /// One thread per `(row, head)` with 64-bit tree mask.
@@ -153,6 +153,7 @@ fn cpu_tree_attend_k(
     emits = cpu_att_emits,
     source = cpu_att_source,
     launches = cpu_att_launches,
+    load = cpu_att_load,
 )]
 struct CpuTreeAttend {
     rows: usize,
@@ -196,6 +197,30 @@ fn cpu_att_source(k: &CpuTreeAttend) -> Source {
         k.v_form.name()
     );
     Source::named(body, entry)
+}
+
+fn cpu_att_load(k: &CpuTreeAttend, _: usize) -> Option<Load> {
+    let kv_rows = if k.from_list { k.picks } else { k.keys.most() }.max(1);
+    let kv_bytes = (k.k_form.bytes(k.kv_heads * kv_rows * k.k_dim)
+        + k.v_form.bytes(k.kv_heads * kv_rows * k.v_dim)) as f64;
+    let out_bytes = (4 * k.rows * k.heads * k.v_dim) as f64;
+    let dim = (k.k_dim + k.v_dim) as f64;
+    Some(Load {
+        threads: k.rows * k.heads,
+        group: 1,
+        trips: kv_rows as f64,
+        trip: Ops {
+            float: 2.0 * dim,
+            loads: dim,
+            width: 4.0,
+            fresh: 1.0,
+            ..Ops::default()
+        },
+        reads: vec![kv_bytes],
+        written: out_bytes,
+        flight: 64.0,
+        ..Load::default()
+    })
 }
 
 fn cpu_att_launches(k: &CpuTreeAttend, step: &Step) -> Vec<Launch> {

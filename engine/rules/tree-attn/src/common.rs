@@ -3,7 +3,64 @@
 use tessera_codegen::kept::{DENSE, Layout};
 use tessera_graph::{DType, Mask, Op, View};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
+use tessera_lower::module::Target;
 use tessera_lower::{Extent, T, Term, Tree};
+
+tessera_lower::knob_table! {
+    kernel "cuda_tree_attn" as TreeAttnTune;
+    mla_split_wave = 0, knob 0..=512;
+    mla_split_wave = 192, chip "sm_121";
+    mla64_split_wave = 0, knob 0..=256;
+    mla64_split_wave = 48, chip "sm_121";
+    gqa_split_wave = 0, knob 0..=1024;
+    gqa_split_wave = 576, chip "sm_121";
+    split_cap = 32, knob 1..=64;
+    split_min_keys = 128, knob 16..=512;
+    split_min_keys = 64, chip "sm_121";
+    mla64_min_keys = 128, knob 16..=512;
+    mla64_min_keys = 256, chip "sm_121";
+    mla_min_blocks, knob 1..=6, unset;
+    mla_min_blocks = 4, chip "sm_121";
+    gqa_min_blocks, knob 1..=12, unset;
+    gqa_min_blocks = 12, chip "sm_121";
+}
+
+pub(crate) fn tree_tune<'a>(tree: &'a Tree<'_>, rows: usize) -> TreeAttnTune<'a> {
+    TreeAttnTune::at(
+        &tree.knobs,
+        Target {
+            rows: rows as u64,
+            chip: &tree.chip,
+        },
+    )
+}
+
+/// Largest split count staying within the same wave count.
+pub(crate) fn wave_splits(
+    groups: usize,
+    keys_hint: usize,
+    wave: usize,
+    cap: usize,
+    min_keys: usize,
+) -> usize {
+    if keys_hint <= min_keys {
+        return 1;
+    }
+    let max_splits = (keys_hint / min_keys.max(1)).clamp(1, cap);
+    let g = groups.max(1);
+    let best_waves = g.div_ceil(wave);
+    let mut best = 1usize;
+    for s in 2..=max_splits {
+        let total = g * s;
+        if total > wave * best_waves {
+            break;
+        }
+        if total.div_ceil(wave) == best_waves {
+            best = s;
+        }
+    }
+    best
+}
 
 pub(crate) const LOCAL: &[(&str, &str)] = &[("tree_common.cuh", include_str!("tree_common.cuh"))];
 pub(crate) const RING_SHIFT: usize = 32;
