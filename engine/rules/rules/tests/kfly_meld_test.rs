@@ -128,18 +128,23 @@ fn kfly_meld_parity() {
         (6, 3072, 0, true, false, DType::F32),
         (6, 512, 64, true, true, DType::F32),
         (6, 3072, 0, true, true, DType::F32),
+        (4, 512, 64, false, false, DType::Bf16),
         (4, 512, 64, true, false, DType::Bf16),
         (4, 512, 64, true, true, DType::Bf16),
+        (17, 3072, 0, true, true, DType::Bf16),
     ] {
         let mut dev = Device::guess(&settings).on(plat.clone());
         if dt == DType::Bf16 {
-            dev = dev.pinned(Pins::default().activations(BF16_FORM).outputs(BF16_FORM));
+            dev = dev.pinned(Pins::all(BF16_FORM));
         }
         let plan = lower(&graph(mw, tl, l3, sg, dt), 0, &[(Rows, rows as u64)], &dev).unwrap();
         assert_eq!(
             (plan.steps.len(), plan.steps[0].rule),
             (1, "cuda_kfly_meld")
         );
+        if dt == DType::Bf16 && plat.bf16_tile().is_some() {
+            assert!(plan.steps[0].kernel.source().entry().ends_with("_tc"));
+        }
         let mut ws = vec![
             fill(vec![mw as usize], dt, 1.0, &mut rng),
             fill(vec![128, 128], dt, 0.25, &mut rng),
