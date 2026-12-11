@@ -16,8 +16,12 @@ tessera_lower::knob_table! {
     kernel "mhc" as MhcTune;
     sinkhorn_min_blocks, knob 1..=12, unset;
     mix_min_blocks, knob 1..=5, unset;
+    post_min_blocks, knob 1..=24, unset;
+    post_min_blocks = 8, rows 256..=u64::MAX, chip "sm_121";
     fast_pre = 1, knob 0..=1;
     pre_slots = 4, knob 1..=4;
+    stream = 0, knob 0..=1;
+    stream = 1, rows 256..=u64::MAX, chip "sm_121";
 }
 
 fn bf16_mask(flags: &[bool]) -> u8 {
@@ -97,6 +101,7 @@ struct Mhc {
     min_blocks: Option<usize>,
     fast_pre: bool,
     pre_slots: usize,
+    stream: bool,
 }
 
 fn mhc_source(k: &Mhc) -> Source {
@@ -107,6 +112,9 @@ fn mhc_source(k: &Mhc) -> Source {
             let slots = if k.fast_pre { k.pre_slots } else { 1 };
             src = with_cuda_define(src, "MHC_PRE_SLOTS", slots);
         }
+    }
+    if k.stream && matches!(k.kind, MhcKind::PostMix(..)) {
+        src = with_cuda_define(src, "MHC_STREAM", 1);
     }
     let Some(mb) = k.min_blocks else {
         return src;
@@ -179,6 +187,7 @@ impl Mhc {
             self.min_blocks,
             self.fast_pre,
             self.pre_slots,
+            self.stream,
         );
         match self.kind {
             MhcKind::Sinkhorn(iters, _, stride, off) => load_key((base, iters, stride, off)),
@@ -198,7 +207,10 @@ impl Mhc {
         kind: MhcKind,
         min_blocks: Option<usize>,
     ) -> Self {
-        let tune = port.tune(&tree.knobs, &plan_target(tree, rows));
+        let tgt = plan_target(tree, rows);
+        let tune = port.tune(&tree.knobs, &tgt);
+        let stream =
+            matches!(kind, MhcKind::PostMix(..)) && MhcTune::at(&tree.knobs, tgt).stream() != 0;
         Self {
             kind,
             rows,
@@ -208,6 +220,7 @@ impl Mhc {
             min_blocks,
             fast_pre: true,
             pre_slots: 1,
+            stream,
         }
     }
 
@@ -246,13 +259,12 @@ fn mhc_load(k: &Mhc, _: usize) -> Option<Load> {
     let (blocks, trips, rd, wr, flight) = match k.kind {
         MhcKind::Sinkhorn(it, ..) => {
             (trip.float, trip.special) = (4.0, 1.0);
-            (
+            let (b, rd, wr) = (
                 r.div_ceil(8).max(1),
-                it as f64,
                 flag_bytes(m, 0, r * 16),
                 flag_bytes(m, 1, r * 16),
-                16.0,
-            )
+            );
+            (b, it as f64, rd, wr, 16.0)
         }
         MhcKind::PostMix(dim, ..) => {
             let (v8, blks) = post_grid(r, dim, m);
@@ -267,27 +279,20 @@ fn mhc_load(k: &Mhc, _: usize) -> Option<Load> {
             (n.div_ceil(256), 1.0, (n * 2) as f64, (n * 2) as f64, 8.0)
         }
         MhcKind::PreMix(dim, _, None, _) => {
-            let v8 = k.pre_mix_vec8(dim);
-            let w = if v8 { 8 } else { 4 };
+            let w = if k.pre_mix_vec8(dim) { 8 } else { 4 };
             (trip.loads, trip.stores, trip.float, trip.width) = (4.0, 1.0, 8.0, w as f64);
-            (
+            let (blks, rd, wr) = (
                 (r * (dim / w)).div_ceil(256).max(1),
-                1.0,
                 flag_bytes(m, 0, r * 4 * dim),
                 flag_bytes(m, 3, r * dim),
-                if v8 { 32.0 } else { 16.0 },
-            )
+            );
+            (blks, 1.0, rd, wr, (w * 4) as f64)
         }
         MhcKind::PreMix(dim, _, Some(_), _) => {
             (trip.loads, trip.stores, trip.float, trip.width) = (5.0, 1.0, 12.0, 8.0);
             let rd = flag_bytes(m, 0, r * 4 * dim) + flag_bytes(m, 2, dim);
-            (
-                r.max(1),
-                (dim / 8).div_ceil(512).max(1) as f64,
-                rd,
-                flag_bytes(m, 3, r * dim),
-                24.0,
-            )
+            let trips = (dim / 8).div_ceil(512).max(1) as f64;
+            (r.max(1), trips, rd, flag_bytes(m, 3, r * dim), 24.0)
         }
     };
     Some(Load {
@@ -303,53 +308,25 @@ fn mhc_load(k: &Mhc, _: usize) -> Option<Load> {
 }
 
 fn mhc_launches(k: &Mhc, step: &Step) -> Vec<Launch> {
-    let r = k.rows;
+    let (r, c, v) = (k.rows, Arg::count, Arg::value::<f32>);
     let (n_rd, extra, blocks): (usize, Vec<Arg>, usize) = match &k.kind {
         MhcKind::Sinkhorn(it, eps, st, of) => (
             1,
-            vec![
-                Arg::count(r),
-                Arg::count(*it),
-                Arg::value(eps),
-                Arg::count(*st),
-                Arg::count(*of),
-            ],
+            vec![c(r), c(*it), v(eps), c(*st), c(*of)],
             r.div_ceil(8).max(1),
         ),
-        MhcKind::PostMix(dim, sc, fu, it, se, st, of) => (
-            4,
-            vec![
-                Arg::count(r),
-                Arg::count(*dim),
-                Arg::value(sc),
-                Arg::count(usize::from(*fu)),
-                Arg::count(*it),
-                Arg::value(se),
-                Arg::count(*st),
-                Arg::count(*of),
-            ],
-            post_grid(r, *dim, k.bf16).1,
-        ),
-        MhcKind::ScaleBias => (3, vec![Arg::count(r)], (r * 24).max(1).div_ceil(256)),
-        MhcKind::PreMix(dim, hc, Some(ne), st) => (
-            3,
-            vec![
-                Arg::count(r),
-                Arg::count(*dim),
-                Arg::value(hc),
-                Arg::value(ne),
-                Arg::count(*st),
-            ],
-            r.max(1),
-        ),
+        MhcKind::PostMix(dim, sc, fu, it, se, st, of) => {
+            let f = usize::from(*fu);
+            let args = vec![c(r), c(*dim), v(sc), c(f), c(*it), v(se), c(*st), c(*of)];
+            (4, args, post_grid(r, *dim, k.bf16).1)
+        }
+        MhcKind::ScaleBias => (3, vec![c(r)], (r * 24).max(1).div_ceil(256)),
+        MhcKind::PreMix(dim, hc, Some(ne), st) => {
+            (3, vec![c(r), c(*dim), v(hc), v(ne), c(*st)], r.max(1))
+        }
         MhcKind::PreMix(dim, hc, None, st) => (
             2,
-            vec![
-                Arg::count(r),
-                Arg::count(*dim),
-                Arg::value(hc),
-                Arg::count(*st),
-            ],
+            vec![c(r), c(*dim), v(hc), c(*st)],
             (r * (*dim / if k.pre_mix_vec8(*dim) { 8 } else { 4 }))
                 .div_ceil(256)
                 .max(1),
@@ -358,7 +335,7 @@ fn mhc_launches(k: &Mhc, step: &Step) -> Vec<Launch> {
     let mut args: Vec<Arg> = (0..n_rd).map(|i| step.read(i)).collect();
     args.push(step.out());
     args.extend(extra);
-    args.push(Arg::count(usize::from(k.bf16)));
+    args.push(c(usize::from(k.bf16)));
     vec![Launch {
         args,
         shape: Shape::grid((blocks, 1), k.threads()),
@@ -513,7 +490,14 @@ fn propose_post_mix(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec
         form_bf16(tree.node(comb_in).form)?,
         form_bf16(writable(end.form))?,
     ]);
-    let mb = MhcTune::at(&tree.knobs, plan_target(tree, rows)).mix_min_blocks();
+    let tgt = plan_target(tree, rows);
+    let mhc_t = MhcTune::at(&tree.knobs, tgt);
+    let has = |k| tree.knobs.at("mhc", k, &tgt).is_some();
+    let mb = if has("mix_min_blocks") && !has("post_min_blocks") {
+        mhc_t.mix_min_blocks()
+    } else {
+        mhc_t.post_min_blocks().or_else(|| mhc_t.mix_min_blocks())
+    };
     let kind = MhcKind::PostMix(dim, scale, fused, sh_it, sh_eps, sh_st, sh_off);
     Some(vec![Draft::new(
         Mhc::tuned(tree, rows, mask, port, kind, mb),

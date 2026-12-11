@@ -57,6 +57,22 @@ TESSERA_FN float4 mhc_load4(const void* p, u64 idx, u32 bf16) {
     uint2 v = *reinterpret_cast<const uint2*>(static_cast<const u16*>(p) + idx);
     return mhc_u2_f4(v.x, v.y);
 }
+TESSERA_FN uint4 mhc_ld_u4(const void* p) {
+#if defined(MHC_STREAM)
+    return __ldcs(reinterpret_cast<const uint4*>(p));
+#else
+    return *reinterpret_cast<const uint4*>(p);
+#endif
+}
+TESSERA_FN float4 mhc_ld_s4(const void* p, u64 idx, u32 bf16) {
+#if defined(MHC_STREAM)
+    if (bf16 == 0u) return __ldcs(reinterpret_cast<const float4*>(static_cast<const float*>(p) + idx));
+    uint2 v = __ldcs(reinterpret_cast<const uint2*>(static_cast<const u16*>(p) + idx));
+    return mhc_u2_f4(v.x, v.y);
+#else
+    return mhc_load4(p, idx, bf16);
+#endif
+}
 TESSERA_FN void mhc_store4(void* p, u64 idx, float4 v, u32 bf16) {
     if (bf16 != 0u) *reinterpret_cast<uint2*>(static_cast<u16*>(p) + idx) = mhc_f4_u2(v);
     else *reinterpret_cast<float4*>(static_cast<float*>(p) + idx) = v;
@@ -150,9 +166,9 @@ extern "C" __global__ MHC_POST_BOUNDS void tessera_mhc_post_mix(
         u32 d8 = j << 3u;
         const u16* hp = static_cast<const u16*>(hyper) + u64(row) * 4ull * u64(dim) + u64(d8);
         u16* op = static_cast<u16*>(out) + u64(row) * 4ull * u64(dim) + u64(d8);
-        uint4 yu = *reinterpret_cast<const uint4*>(static_cast<const u16*>(y) + u64(row) * u64(dim) + u64(d8));
-        uint4 h0 = *reinterpret_cast<const uint4*>(hp), h1 = *reinterpret_cast<const uint4*>(hp + dim);
-        uint4 h2 = *reinterpret_cast<const uint4*>(hp + 2ull * dim), h3 = *reinterpret_cast<const uint4*>(hp + 3ull * dim);
+        uint4 yu = mhc_ld_u4(static_cast<const u16*>(y) + u64(row) * u64(dim) + u64(d8));
+        uint4 h0 = mhc_ld_u4(hp), h1 = mhc_ld_u4(hp + dim);
+        uint4 h2 = mhc_ld_u4(hp + 2ull * dim), h3 = mhc_ld_u4(hp + 3ull * dim);
         float4 yl = mhc_u2_f4(yu.x, yu.y), yh = mhc_u2_f4(yu.z, yu.w);
         float4 h0l = mhc_u2_f4(h0.x, h0.y), h1l = mhc_u2_f4(h1.x, h1.y);
         float4 h2l = mhc_u2_f4(h2.x, h2.y), h3l = mhc_u2_f4(h3.x, h3.y);
@@ -170,10 +186,10 @@ extern "C" __global__ MHC_POST_BOUNDS void tessera_mhc_post_mix(
         }
     } else {
         u32 d4 = j << 2u;
-        float4 yv = mhc_load4(y, u64(row) * u64(dim) + u64(d4), yb);
+        float4 yv = mhc_ld_s4(y, u64(row) * u64(dim) + u64(d4), yb);
         u64 hb = u64(row) * 4ull * u64(dim) + u64(d4);
-        float4 h0 = mhc_load4(hyper, hb + 0ull * u64(dim), hb_f), h1 = mhc_load4(hyper, hb + 1ull * u64(dim), hb_f);
-        float4 h2 = mhc_load4(hyper, hb + 2ull * u64(dim), hb_f), h3 = mhc_load4(hyper, hb + 3ull * u64(dim), hb_f);
+        float4 h0 = mhc_ld_s4(hyper, hb + 0ull * u64(dim), hb_f), h1 = mhc_ld_s4(hyper, hb + 1ull * u64(dim), hb_f);
+        float4 h2 = mhc_ld_s4(hyper, hb + 2ull * u64(dim), hb_f), h3 = mhc_ld_s4(hyper, hb + 3ull * u64(dim), hb_f);
         #pragma unroll
         for (u32 i = 0u; i < 4u; i++) {
             float pi = sm_p[i];
