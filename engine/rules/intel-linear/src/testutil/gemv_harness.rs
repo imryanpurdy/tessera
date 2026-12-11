@@ -456,31 +456,31 @@ pub fn gemv_rowchunk_gate() {
             ),
         ),
     ];
+    let clang = |cmd: &mut Command, what: &str| {
+        let out = cmd.output().expect("run clang");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{what}:\n{err}");
+    };
+    let flags = ["-O2", "-fno-fast-math", "-ffp-contract=off"];
     let mut objs = Vec::new();
     for (name, text) in units {
         let cl = dir.join(format!("{name}.cl"));
+        let ll = dir.join(format!("{name}.ll"));
         let obj = dir.join(format!("{name}.o"));
         std::fs::write(&cl, text).expect("write cl");
-        let out = Command::new("clang")
-            .args([
-                "-x",
-                "cl",
-                "-cl-std=CL2.0",
-                "-O2",
-                "-fno-fast-math",
-                "-ffp-contract=off",
-                "-c",
-            ])
-            .arg(&cl)
-            .arg("-o")
-            .arg(&obj)
-            .output()
-            .expect("compile cl");
-        assert!(
-            out.status.success(),
-            "clang {name}:\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        // Host targets may lack fp16 and the SPIR kernel convention.
+        let ext = ["-Xclang", "-cl-ext=+cl_khr_fp16", "-S", "-emit-llvm"];
+        let mut front = Command::new("clang");
+        front
+            .args(["-x", "cl", "-cl-std=CL2.0"])
+            .args(ext)
+            .args(flags);
+        clang(front.arg(&cl).arg("-o").arg(&ll), &format!("clang {name}"));
+        let ir = std::fs::read_to_string(&ll).expect("read ll");
+        std::fs::write(&ll, ir.replace("spir_kernel ", "")).expect("write ll");
+        let mut back = Command::new("clang");
+        back.args(flags).arg("-c").arg(&ll).arg("-o").arg(&obj);
+        clang(&mut back, &format!("clang {name}.ll"));
         objs.push(obj);
     }
     let drv = dir.join("driver.c");
