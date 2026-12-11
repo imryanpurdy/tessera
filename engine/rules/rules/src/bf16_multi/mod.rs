@@ -23,10 +23,15 @@ tessera_registry::knob_table! {
     kernel "cuda_bf16_multi" as MultiTune;
     warps = 8, knob 1..=16;
     narrow_warps = 4, knob 1..=16;
-    narrow_max_n = 512, knob 0..=1024;
+    narrow_warps = 8, chip "sm_121";
+    narrow_max_n = 512, knob 0..=(u32::MAX as u64);
+    narrow_max_n = u32::MAX as usize, chip "sm_121";
+    swiglu_narrow_max_n = 0, knob 0..=(u32::MAX as u64);
+    swiglu_narrow_max_n = u32::MAX as usize, chip "sm_121";
     narrow_min_k = 1024, knob 256..=131072;
     min_blocks = 2, knob 1..=16;
     unroll_max_rows = 4, knob 1..=8;
+    unroll_max_rows = 8, chip "sm_121";
 }
 
 tessera_lower::knob_table! {
@@ -121,7 +126,11 @@ fn multi_needs(k: &Bf16Multi) -> Needs {
         (if k.swiglu { 64 } else { 32 }, 256)
     } else {
         (
-            if k.narrow { k.warps * k.rows * 4 } else { 0 },
+            if k.narrow {
+                k.warps * k.rows * if k.swiglu { 8 } else { 4 }
+            } else {
+                0
+            },
             k.warps * 32,
         )
     };
@@ -163,8 +172,10 @@ fn multi_source(k: &Bf16Multi) -> Source {
         return Source::rocm(text, entry);
     }
     let entry = match (k.swiglu, k.narrow, k.x_bf16) {
-        (true, _, false) => "bm_swiglu_f32",
-        (true, _, true) => "bm_swiglu_bf16",
+        (true, false, false) => "bm_swiglu_f32",
+        (true, false, true) => "bm_swiglu_bf16",
+        (true, true, false) => "bm_swiglu_narrow_f32",
+        (true, true, true) => "bm_swiglu_narrow_bf16",
         (false, false, false) => "bm_wide_f32",
         (false, false, true) => "bm_wide_bf16",
         (false, true, false) => "bm_narrow_f32",
@@ -284,7 +295,11 @@ fn multi_load(k: &Bf16Multi, _: usize) -> Option<Load> {
             written += (k.rows * k.ns[i] * y_w) as f64;
         }
     }
-    let trips = k.k.div_ceil(if k.narrow { k.warps * 256 } else { 256 }) as f64;
+    let trips = if k.narrow {
+        (k.k as f64 / (k.warps * 256) as f64).max(1.0)
+    } else {
+        k.k.div_ceil(256) as f64
+    };
     let r = k.rows as f64;
     let dual = if k.swiglu { 2.0 } else { 1.0 };
     Some(Load {
@@ -303,7 +318,7 @@ fn multi_load(k: &Bf16Multi, _: usize) -> Option<Load> {
         written,
         flight: 512.0 * dual,
         group_bytes: if k.narrow {
-            (k.warps * k.rows * 4) as f64
+            (k.warps * k.rows * if k.swiglu { 8 } else { 4 }) as f64
         } else {
             0.0
         },
@@ -492,13 +507,20 @@ fn match_swiglu(tree: &Tree, at: T, rocm: bool) -> Option<Draft> {
             continue;
         }
         let target = crate::plan_target(tree, rows);
-        let (base_warps, min_blocks, coop, max_groups, rocm_waves) = if rocm {
+        let (narrow, warps, min_blocks, coop, max_groups, rocm_waves) = if rocm {
             let rt = RocmMultiTune::at(&tree.knobs, target);
             let c = rows == 1 && gk >= rt.coop_min_k() && gn <= rt.coop_max_n();
-            (rt.warps(), 0, c, rt.swiglu_max_groups(), rt.waves_per_eu())
+            let w = rt.warps().min(if gn <= 1024 { 2 } else { 4 });
+            (false, w, 0, c, rt.swiglu_max_groups(), rt.waves_per_eu())
         } else {
             let tune = MultiTune::at(&tree.knobs, target);
-            (tune.warps(), tune.min_blocks(), false, usize::MAX, None)
+            let narrow = gn <= tune.swiglu_narrow_max_n() && gk >= tune.narrow_min_k();
+            let w = if narrow {
+                tune.narrow_warps().min((gk / 256).max(1))
+            } else {
+                tune.warps().min(if gn <= 1024 { 2 } else { 4 })
+            };
+            (narrow, w, tune.min_blocks(), false, usize::MAX, None)
         };
         let kernel = Bf16Multi {
             rows,
@@ -508,11 +530,11 @@ fn match_swiglu(tree: &Tree, at: T, rocm: bool) -> Option<Draft> {
             a: [1.0; MAX_OUTS],
             b: [1.0; MAX_OUTS],
             k: gk,
-            narrow: false,
+            narrow,
             swiglu: true,
             x_bf16,
             y_mask: u32::from(y_bf16),
-            warps: base_warps.min(if gn <= 1024 { 2 } else { 4 }),
+            warps,
             min_blocks,
             rocm,
             coop,
@@ -547,7 +569,11 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
     } else {
         let t = MultiTune::at(&tree.knobs, target);
         let narrow = total_n <= t.narrow_max_n() && k >= t.narrow_min_k();
-        let w = if narrow { t.narrow_warps() } else { t.warps() };
+        let w = if narrow {
+            t.narrow_warps().min((k / 256).max(1))
+        } else {
+            t.warps()
+        };
         let u2 = rows > 1 && rows <= t.unroll_max_rows();
         (narrow, w, t.min_blocks(), false, usize::MAX, None, u2)
     };
