@@ -38,7 +38,7 @@ fn inject_entry(gated: bool, flags: u8, n_inj: usize) -> &'static str {
     emits = pni_emits,
     emits_at = pni_emits_at,
     needs = needs(if self.rocm { Backend::Rocm } else { Backend::Cuda }, NORM_INJ_SMEM, NORM_THREADS),
-    source = hc_source(self.tune, "HCP_NORM_INJ_WAVES", self.rocm_waves, inject_entry(self.gated, self.flags, self.n_inj), self.slots),
+    source = hc_source(self.tune, "HCP_NORM_INJ_WAVES", self.rocm_waves, inject_entry(self.gated, self.flags, self.n_inj), self.slots, NORM_THREADS, Some(self.flags)),
     launches = pni_launches,
     load = pni_load,
     load_key = load_key((
