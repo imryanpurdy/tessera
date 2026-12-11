@@ -22,9 +22,11 @@ const QSA_BATCH_SMEM: usize = 17_600;
 tessera_registry::knob_table! {
     kernel "fast_qsa";
     score_batch = SCORE_BATCH, knob 1..=1024;
+    score_batch = 512, chip "sm_121";
     keys_min_blocks, knob 1..=12, unset;
     min_blocks, knob 1..=4, unset;
     tc_min_blocks, knob 1..=5, unset;
+    tc_min_blocks = 5, chip "sm_121";
 }
 
 tessera_lower::knob_table! {

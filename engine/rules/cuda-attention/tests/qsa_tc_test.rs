@@ -66,6 +66,19 @@ fn qsa_tc_selection() {
     assert_eq!(qsa_entry(&long, &sz, &dev), TC);
     let no_tile = bf("sm_61").favoring("fast_qsa").requiring_favored(true);
     assert_eq!(qsa_entry(&long, &sz, &no_tile), V2);
+    // sm_121 defaults: score_batch=512 and QSA_TC_MIN_BLOCKS=5.
+    let g1k = ragged_qsa(1, 4096, 1024, 512, true);
+    let sz1k = [(Seqs, 1), (Context, 4096), (Rows, 1024)];
+    let p121 = lower(&g1k, 0, &sz1k, &bf("sm_121")).unwrap();
+    let p90 = lower(&g1k, 0, &sz1k, &bf("sm_90")).unwrap();
+    let s121 = find_step(&p121, "fast_qsa_batch");
+    let s90 = find_step(&p90, "fast_qsa_batch");
+    assert_eq!(s121.kernel.launches(s121).len(), 4);
+    assert_eq!(s90.kernel.launches(s90).len(), 8);
+    let Source::Fixed { text, .. } = s121.kernel.source() else {
+        panic!("expected fixed QSA source");
+    };
+    assert!(text[Backend::Cuda].contains("#define QSA_TC_MIN_BLOCKS 5"));
 }
 
 #[test]
