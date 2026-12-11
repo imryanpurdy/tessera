@@ -230,3 +230,31 @@ fn glm53_vision_messages() {
         ])
     );
 }
+
+#[test]
+fn messages_default_think_budget() {
+    use crate::mocks::chat_slot;
+    let mock = Arc::new(MockGenerator::saying(&["ok"]));
+    let slot = chat_slot(mock.clone(), Some(tool_parser()));
+    let req =
+        json!({"model": "m", "max_tokens": 40, "messages": [{"role": "user", "content": "hi"}]});
+    assert_eq!(json(&slot, "/v1/messages", Some(req)).0, 200);
+    assert_eq!(
+        mock.asked.lock().unwrap().take().unwrap().thinking_budget,
+        Some(19)
+    );
+    let off = json!({"model": "m", "max_tokens": 40, "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": "hi"}]});
+    assert_eq!(json(&slot, "/v1/messages", Some(off)).0, 200);
+    assert_eq!(
+        mock.asked.lock().unwrap().take().unwrap().thinking_budget,
+        None
+    );
+    let plain = chat_slot(mock.clone(), None);
+    let no_think =
+        json!({"model": "m", "max_tokens": 40, "messages": [{"role": "user", "content": "hi"}]});
+    assert_eq!(json(&plain, "/v1/messages", Some(no_think)).0, 200);
+    assert_eq!(
+        mock.asked.lock().unwrap().take().unwrap().thinking_budget,
+        None
+    );
+}

@@ -465,8 +465,17 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
     let images = crate::reorder_images(images, &order).map_err(Fail::bad)?;
     let off = (think == Some(false), !tools.is_empty());
     let asked = input.thinking_budget.or(enabled_budget);
-    let thinking_budget = crate::skip_thinking(model, off, &mut rendered, asked);
+    let mut thinking_budget = crate::skip_thinking(model, off, &mut rendered, asked);
     let (thinking, content) = crate::answer::prompt_state(parser.as_ref(), &rendered);
+    if thinking_budget.is_none()
+        && think != Some(false)
+        && parser.as_ref().is_some_and(|p| {
+            let m = p.markers();
+            !m.think_open.is_empty() && !m.think_close.is_empty()
+        })
+    {
+        thinking_budget = u32::try_from((input.max_tokens / 2).saturating_sub(1)).ok();
+    }
     let prompt = model
         .tokens
         .encode_chat(&rendered)
