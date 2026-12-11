@@ -25,10 +25,10 @@ pub fn xe2_selection() {
         let pins = Pins::all(named(fname).unwrap());
         let dev = Device::default().on(plat.clone()).pinned(pins);
         let bf16 = dev.clone().with_compute(Compute::Bf16);
-        for m in [9u64, 32, 128] {
+        for m in [17u64, 32, 128] {
             assert!(has_prefix(&g, &[(Rows, m)], &bf16, "intel_mm_"), "{fname}");
         }
-        let below = if *fname == "mxfp8" { 1u64 } else { 8u64 };
+        let below = 16u64;
         assert!(
             !has_prefix(&g, &[(Rows, below)], &bf16, "intel_mm_"),
             "{fname} at m={below}"
@@ -61,7 +61,7 @@ pub fn xe2_plan_rows_scope() {
         let s = format!("intel_mm:min_m=64,rows={r},chip=0xe223");
         assert_eq!(check(&g_mm, r64, &bf16, &s, "intel_mm_"), want);
     }
-    let g_gemv = freeze_local_rows(linear(&[Dim::bounded(Rows, 64)], 256, 256), 2);
+    let g_gemv = freeze_local_rows(linear(&[Dim::bounded(Rows, 64)], 128, 256), 2);
     for (r, want) in [(16, false), (2, true)] {
         let s = format!("intel_gemv:max_m=1,rows={r},chip=0xe223");
         assert_eq!(check(&g_gemv, r16, &bf16, &s, "intel_gemv_"), want);
@@ -516,7 +516,7 @@ pub fn bf16_floor_gap() {
         .pinned(Pins::all(bf16).activations(bf16).outputs(bf16))
         .with_compute(Compute::Bf16);
     let g = linear(&[Dim::bounded(Rows, 64)], 2560, 2560);
-    for m in [9u64, 16, 17, 32, 64] {
+    for m in [17u64, 32, 64] {
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
         let names = names(&plan);
         assert!(
@@ -529,16 +529,71 @@ pub fn bf16_floor_gap() {
         );
         assert!(names.len() <= 2, "m={m} lowered to {names:?}");
     }
+    for m in [1u64, 4, 8, 9, 16] {
+        let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+        let names = names(&plan);
+        assert!(
+            names[0].starts_with("intel_gemv_bf16"),
+            "bf16 m={m} must lower to intel_gemv_bf16, got {names:?}"
+        );
+    }
     let f32_dev = Device::default()
         .on(b70_platform())
         .pinned(Pins::all(bf16))
         .with_compute(Compute::Bf16);
-    for m in [1u64, 4, 8] {
+    for m in [1u64, 4, 8, 9, 16] {
         let plan = lower(&g, 0, &[(Rows, m)], &f32_dev).unwrap();
         let names = names(&plan);
         assert!(
             names[0].starts_with("intel_gemv_bf16"),
             "m={m} must lower to intel_gemv_bf16, got {names:?}"
         );
+    }
+}
+
+/// Narrow short-K shapes stay on GEMV.
+pub fn gemv_narrow_coop_lowering() {
+    let forms = [
+        "bf16", "f16", "fp8", "f32", "int4_g32", "q4_0", "q8_0", "mxfp8",
+    ];
+    let shapes = [
+        (1u64, 64usize, 512usize),
+        (1, 700, 128),
+        (1, 4096, 512),
+        (2, 128, 256),
+    ];
+    for form_name in forms {
+        let form = named(form_name).unwrap();
+        let dev = Device::default().on(b70_platform()).pinned(Pins::all(form));
+        for &(m, n, k) in &shapes {
+            let g = linear(&[Dim::bounded(Rows, m.max(64))], k as u64, n as u64);
+            let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+            let got = names(&plan);
+            assert!(
+                got.iter().any(|name| name.starts_with("intel_gemv_")),
+                "{form_name} {m}x{n}x{k}: expected intel_gemv_*, got {got:?}"
+            );
+        }
+    }
+    let bf16 = named("bf16").unwrap();
+    for k in [256u64, 512, 2048] {
+        let g = linear(&[Dim::bounded(Rows, 64)], k, 128);
+        for (label, pins) in [
+            ("f32_io", Pins::all(bf16)),
+            ("bf16_io", Pins::all(bf16).activations(bf16).outputs(bf16)),
+        ] {
+            let dev = Device::default()
+                .on(b70_platform())
+                .pinned(pins)
+                .with_compute(Compute::Bf16);
+            for m in [1u64, 2, 4, 8, 16] {
+                let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+                let got = names(&plan);
+                assert!(
+                    got[0].starts_with("intel_gemv_bf16"),
+                    "bf16 {label} {m}x128x{k}: expected intel_gemv_bf16*, got {got:?}"
+                );
+            }
+        }
     }
 }

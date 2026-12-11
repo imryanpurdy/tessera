@@ -21,7 +21,7 @@ const RED_THREADS: usize = 256;
 
 tessera_registry::knob_table! {
     kernel "intel_mm";
-    min_m = 9, knob 1..=64;
+    min_m = 17, knob 1..=64;
     // Scaled forms ride XMX tiles under the bf16 floor.
 
     // Tile::R16 covers m = 2..8.
@@ -457,9 +457,12 @@ fn check_mm(tree: &Tree, mat: T) -> Option<Result<IntelSite, String>> {
             )));
         }
     };
-    // Scaled forms pay the XMX tile at fewer rows.
+    // MXFP8 shares the GEMV row floor for parity.
     let (m_floor, m_knob) = if kind == MmForm::Mxfp8 {
-        (tune.min_m_scaled(), "min_m_scaled")
+        let gate = crate::gemv::Tune::at(&tree.knobs, tessera_lower::plan_target(tree, m))
+            .mxfp8_mm_min_m()
+            .max(tune.min_m_scaled());
+        (gate, "mxfp8_mm_min_m")
     } else {
         (tune.min_m(), "min_m")
     };
@@ -494,6 +497,11 @@ fn check_mm(tree: &Tree, mat: T) -> Option<Result<IntelSite, String>> {
 
 fn mm_site(tree: &Tree, mat: T) -> Option<IntelSite> {
     check_mm(tree, mat)?.ok()
+}
+
+/// True when `intel_mm` accepts this site.
+pub(crate) fn mm_site_accepts(tree: &Tree, mat: T) -> bool {
+    check_mm(tree, mat).is_some_and(|r| r.is_ok())
 }
 
 /// Merge Split-K partial planes with the fused epilogue.
