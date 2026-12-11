@@ -37,6 +37,7 @@ tessera_registry::knob_table! {
     m8_min_blocks, knob 1..=6, unset;
     m8_min_blocks = 4, chip "sm_121";
     m16_min_blocks, knob 1..=5, unset;
+    m16_min_blocks = 4, chip "sm_121";
     sk_m8_min_blocks, knob 1..=6, unset;
     sk_m8_min_blocks = 4, chip "sm_121";
     sk_m16_min_blocks, knob 1..=5, unset;
