@@ -31,6 +31,7 @@ tessera_device::device_module!(
 tessera_lower::knob_table! {
     kernel "cuda_int8_g" as Tune;
     warps = 4, knob 1..=8;
+    warps = 8, rows 1..=1, chip "sm_121";
     rn = 4, knob 1..=8;
     g128_rn, knob 1..=8, unset;
     g128_rn = 2, rows 7..=8, chip "sm_121";
