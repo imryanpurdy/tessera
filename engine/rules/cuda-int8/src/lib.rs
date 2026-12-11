@@ -32,6 +32,8 @@ tessera_lower::knob_table! {
     kernel "cuda_int8_g" as Tune;
     warps = 4, knob 1..=8;
     rn = 4, knob 1..=8;
+    g128_rn, knob 1..=8, unset;
+    g128_rn = 2, rows 7..=8, chip "sm_121";
     min_rows = 9, knob 2..=4096;
     swizzle = 8, knob 1..=64;
 }
@@ -174,7 +176,10 @@ fn kernel_load(k: &Int8G, _: usize) -> Option<Load> {
     // Tiles re-read x per output tile, w per row tile.
     let (reads, trips, trip) = match k.tall {
         true => (
-            vec![w_bytes * (down as f64).sqrt(), x_bytes * across as f64],
+            vec![
+                w_bytes * (down as f64).sqrt(),
+                x_bytes * (across as f64).sqrt(),
+            ],
             (k.k / 16) as f64,
             Ops {
                 bf16_flops: (2 * TILE[0] * TILE[1] * 16 / threads) as f64,
@@ -236,6 +241,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         if !fits {
             return None;
         }
+        let rn = if group == 128 {
+            tune.g128_rn().unwrap_or(tune.rn())
+        } else {
+            tune.rn()
+        };
         let kernel = Int8G {
             m: site.m,
             n: site.n,
@@ -243,7 +253,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             group,
             io: [site.x_bf16, site.y_bf16],
             warps: tune.warps(),
-            rn: tune.rn(),
+            rn,
             swizzle: tune.swizzle(),
             tall,
             form: site.form,
