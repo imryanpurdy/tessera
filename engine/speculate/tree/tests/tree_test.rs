@@ -1,14 +1,14 @@
 //! Unit, property, and 100k-draw parity tests for SpecTree.
 
-use tessera_engine_hooks::gumbel::GumbelKey;
+use tessera_engine_hooks::gumbel::{GumbelKey, decode_lattice};
 use tessera_engine_hooks::sample::{Sampler, Sampling, ThinkLimit, Weights};
 use tessera_engine_hooks::{Allowed, Edit, Request};
 use tessera_speculate_tree::eval::{direct_chi2, eval_gain, gumbel_chi2, residual_chi2};
 use tessera_speculate_tree::{
     DEFAULT_BUDGET, DEFAULT_DEPTH, DEFAULT_GUMBEL_TAU, DEFAULT_WIDTH, MAX_TREE_NODES, MarkovStep,
     ROOT_PARENT, ResidualTree, SampledVerify, SpecTree, TreeConfig, TreeError, TreeVerify,
-    build_gumbel, build_logits, build_markov, verify_direct, verify_greedy, verify_gumbel,
-    verify_residual, verify_sampled,
+    build_gumbel, build_logits, build_markov, build_markov_gumbel, verify_direct, verify_greedy,
+    verify_gumbel, verify_residual, verify_sampled,
 };
 
 fn step(candidates: Vec<(u32, f32)>) -> MarkovStep {
@@ -102,6 +102,9 @@ fn mla_mask_compact() {
         kv[dst] = kv[src];
     }
     assert_eq!(&kv[px..px + path.len()], &want[..]);
+    let deep = SpecTree::linear(0, &(1..35u32).collect::<Vec<_>>()).unwrap();
+    let meta = deep.meta_u32(7);
+    assert!(meta.len() == deep.len() * 3 && meta[34 * 3..35 * 3] == [7, u32::MAX, 0b111]);
 }
 
 #[test]
@@ -167,34 +170,18 @@ fn gumbel_exact_parity() {
         draft_temp_cap,
     };
     let k1 = gk(samp(1.0, 1.0, 1, 0.0, 0), 0, None);
+    let c1 = TreeConfig::budgeted(2, 1);
     assert_eq!(
-        build_gumbel(
-            9,
-            &[1.0, 0.99],
-            2,
-            k1,
-            Some(&[1]),
-            &TreeConfig::budgeted(2, 1)
-        )
-        .tokens()[1],
+        build_gumbel(9, &[1.0, 0.99], 2, k1, Some(&[1]), &c1).tokens()[1],
         0
     );
     let s2 = samp(1.0, 1.0, 0, 0.0, 0);
-    let t2 = build_gumbel(
-        9,
-        &[0.0, -3.485_339],
-        2,
-        gk(s2, 0, None),
-        None,
-        &TreeConfig::budgeted(2, 2),
-    );
-    let mut row2 = [0.0f32, -3.485_339];
-    assert_eq!(
-        t2.tokens()[1],
-        Sampler::new(s2)
-            .with_gumbel(true)
-            .draw_row(&mut row2, None, &[])
-    );
+    let (mut row2, cfg2) = ([0.0f32, -3.485_339], TreeConfig::budgeted(2, 2));
+    let t2 = build_gumbel(9, &row2, 2, gk(s2, 0, None), None, &cfg2);
+    let draw2 = Sampler::new(s2)
+        .with_gumbel(true)
+        .draw_row(&mut row2, None, &[]);
+    assert_eq!(t2.tokens()[1], draw2);
     let sampling = samp(0.8, 0.95, 6, 0.02, 42);
     let trows = [
         [2.0f32, 2.1, 1.3, 0.5, -0.1, -0.6, -1.0, -1.5],
@@ -228,6 +215,45 @@ fn gumbel_exact_parity() {
             sa.gumbel_key(0).map(|k| k.pos)
         );
     }
+    // Verify build_markov_gumbel matches decode_lattice and greedy fallback.
+    let cands = [1u32, 2, 3, 4, 5, 6, 2, 3, 4];
+    let sc = [
+        1.2f32, 1.5, 0.4, 0.2, 0.9, 1.1, 0.8, 0.3, 1.0, 0.5, 1.4, 0.7, 1.3, 0.6, 0.9, 0.2, 0.4,
+        1.6, 0.7, 0.3, 1.2, 1.1, 0.8, 0.5, 0.9, 1.0, 0.4,
+    ];
+    let ms: Vec<_> = (0..3)
+        .map(|d| MarkovStep {
+            candidates: cands[d * 3..d * 3 + 3]
+                .iter()
+                .map(|&id| (id, 0.0))
+                .collect(),
+            is_logits: true,
+            conf: None,
+            transitions: Some(
+                (0..3)
+                    .map(|p| sc[(d * 3 + p) * 3..(d * 3 + p) * 3 + 3].to_vec())
+                    .collect(),
+            ),
+            backbone: None,
+        })
+        .collect();
+    for cap in [None, Some(0.5)] {
+        let (k, bc) = (gk(sampling, 99, cap), TreeConfig::budgeted(10, 3));
+        let (lin, br) = (
+            build_markov_gumbel(0, &ms, k, &TreeConfig::linear(4)),
+            build_markov_gumbel(0, &ms, k, &bc),
+        );
+        let want = decode_lattice(&cands, &sc, 3, 3, &[Some(k)])[0].0.clone();
+        assert!(lin.tokens()[1..] == want && br.validate().is_ok() && br.len() == 10);
+    }
+    let (z, bc) = (
+        gk(samp(0.0, 1.0, 0, 0.0, 1), 1, None),
+        TreeConfig::budgeted(8, 3),
+    );
+    assert_eq!(
+        build_markov_gumbel(0, &ms, z, &bc),
+        build_markov(0, &ms, &bc)
+    );
 }
 
 #[test]
@@ -262,26 +288,22 @@ fn rules_fixed_prefix() {
         (Allowed::One(2), ed),
         (Allowed::Except(vec![1, 2]), vec![]),
     ];
-    let out = verify_sampled(&tr, &mut lt, 6, &mut st, &rules, 1, Some(2)).unwrap();
+    let mut out = verify_sampled(&tr, &mut lt, 6, &mut st, &rules, 1, Some(2)).unwrap();
     let (acc, bonus) = sb.verify(&[1, 2], &mut lb, 6, &rules, 1);
-    assert_eq!(
-        (
-            out.verify.accepted_tokens.len(),
-            out.verify.bonus,
-            out.logprobs.len()
-        ),
-        (acc, bonus, 2)
+    let (al, bl, ll) = (
+        out.verify.accepted_tokens.len(),
+        out.verify.bonus,
+        out.logprobs.len(),
     );
-    let oov = verify_sampled(
-        &SpecTree::root_only(0),
-        &mut [0.0],
-        1,
-        &mut Sampler::new(req.sampling),
-        &[(Allowed::One(99), vec![])],
-        0,
-        None,
-    );
-    assert!(matches!(oov, Err(TreeError::Geometry)));
+    assert_eq!((al, bl, ll), (acc, bonus, 2));
+    let r0 = SpecTree::root_only(0);
+    let mut s0 = Sampler::new(req.sampling);
+    let bad = [(Allowed::One(99), vec![])];
+    assert!(matches!(
+        verify_sampled(&r0, &mut [0.0], 1, &mut s0, &bad, 0, None),
+        Err(TreeError::Geometry)
+    ));
+    out.logprobs.clear();
 }
 
 #[test]

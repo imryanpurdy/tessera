@@ -7,9 +7,11 @@ use tessera_engine_hooks::lanes::{Lanes, decode_patches, encode_patches};
 use tessera_engine_hooks::sample::plan::WalkPlan;
 use tessera_engine_hooks::sample::{Sampler, Target, accept, take_lp};
 use tessera_engine_hooks::{
-    Error, Event, GumbelKey, Head, Hooks, Reason, Request, Row, TapsBuf, TokenLogprob,
+    Error, Event, GumbelKey, Head, Hooks, Pick, Reason, Request, Row, TapsBuf, TokenLogprob,
+    VerifyOut,
 };
 use tessera_speculate_core::guided::{GuidedSeq, MAX_FF_BLOCK};
+use tessera_speculate_tree::{MAX_TREE_NODES, SpecTree, TreeConfig, verify_greedy, verify_sampled};
 
 /// Wire tag identifying an SPMD speculative request header.
 const SPEC_REQ_TAG: u32 = 1;
@@ -17,6 +19,8 @@ const SPEC_REQ_TAG: u32 = 1;
 const SPEC_REQ_GUMBEL_TAG: u32 = 2;
 /// Wire tag identifying an SPMD speculative request header with `draft_temp_cap`.
 const SPEC_REQ_CAP_TAG: u32 = 3;
+/// Wire tag for an SPMD speculative request with tree config.
+const SPEC_REQ_TREE_TAG: u32 = 4;
 
 /// Rounds between cross-rank FNV-1a determinism and stop checks.
 const SYNC_EVERY: usize = 64;
@@ -47,12 +51,13 @@ pub(crate) fn span(
     }
 }
 
-/// Speculative request with chunk limit, coupling, and temperature cap.
+/// Speculative request with chunk limit, coupling, cap, and tree config.
 pub(crate) struct SpecReq {
     pub(crate) request: Request,
     pub(crate) chunk: Option<usize>,
     pub(crate) gumbel: bool,
     pub(crate) draft_temp_cap: Option<f32>,
+    pub(crate) tree: Option<TreeConfig>,
 }
 
 /// Mapped context limit for slot zero on fixed-pool paged targets.
@@ -99,7 +104,19 @@ pub(crate) fn start_req(
     if target.rank() == Some(0) {
         let patches = target.lanes().map(Lanes::pending).unwrap_or_default();
         let mut w = Writer(Vec::new());
-        if let Some(cap) = spec_req.draft_temp_cap {
+        if let Some(tree) = spec_req.tree {
+            let flags =
+                u32::from(spec_req.gumbel) | (u32::from(spec_req.draft_temp_cap.is_some()) << 1);
+            w.u32(SPEC_REQ_TREE_TAG)
+                .u32(spec_req.chunk.unwrap_or(0) as u32)
+                .u32(flags)
+                .u32(spec_req.draft_temp_cap.unwrap_or(0.0).to_bits())
+                .u32(tree.budget as u32)
+                .u32(tree.max_width as u32)
+                .u32(tree.max_depth as u32)
+                .u32(tree.temp.to_bits())
+                .u32(tree.gumbel_tau.to_bits());
+        } else if let Some(cap) = spec_req.draft_temp_cap {
             w.u32(SPEC_REQ_CAP_TAG)
                 .u32(spec_req.chunk.unwrap_or(0) as u32)
                 .u32(u32::from(spec_req.gumbel))
@@ -128,9 +145,9 @@ fn decode_req<T>(
 ) -> Option<DecodedReq<T>> {
     let mut r = Reader(bytes);
     let tag = r.u32()?;
-    let (chunk, gumbel, draft_temp_cap) = match tag {
-        SPEC_REQ_TAG => (r.u32()? as usize, false, None),
-        SPEC_REQ_GUMBEL_TAG => (r.u32()? as usize, true, None),
+    let (chunk, gumbel, draft_temp_cap, tree) = match tag {
+        SPEC_REQ_TAG => (r.u32()? as usize, false, None, None),
+        SPEC_REQ_GUMBEL_TAG => (r.u32()? as usize, true, None, None),
         SPEC_REQ_CAP_TAG => {
             let chunk = r.u32()? as usize;
             let gumbel = r.u32()? != 0;
@@ -138,7 +155,37 @@ fn decode_req<T>(
             if !cap.is_finite() || cap < 0.0 {
                 return None;
             }
-            (chunk, gumbel, Some(cap))
+            (chunk, gumbel, Some(cap), None)
+        }
+        SPEC_REQ_TREE_TAG => {
+            let chunk = r.u32()? as usize;
+            let flags = r.u32()?;
+            let gumbel = (flags & 1) != 0;
+            let raw_cap = f32::from_bits(r.u32()?);
+            let cap = if (flags & 2) != 0 {
+                if !raw_cap.is_finite() || raw_cap < 0.0 {
+                    return None;
+                }
+                Some(raw_cap)
+            } else {
+                None
+            };
+            let budget = r.u32()? as usize;
+            let max_width = r.u32()? as usize;
+            let max_depth = r.u32()? as usize;
+            let temp = f32::from_bits(r.u32()?);
+            let gumbel_tau = f32::from_bits(r.u32()?);
+            if budget <= 1 || !temp.is_finite() || !gumbel_tau.is_finite() {
+                return None;
+            }
+            let cfg = TreeConfig {
+                budget: budget.min(MAX_TREE_NODES),
+                max_width: max_width.max(1),
+                max_depth,
+                temp,
+                gumbel_tau,
+            };
+            (chunk, gumbel, cap, Some(cfg))
         }
         _ => return None,
     };
@@ -150,6 +197,7 @@ fn decode_req<T>(
         chunk: (chunk > 0).then_some(chunk),
         gumbel,
         draft_temp_cap,
+        tree,
     };
     r.is_empty().then_some((req, patches, policy))
 }
@@ -228,6 +276,13 @@ pub(crate) struct Prefilled<'p> {
     pub(crate) taps: TapsBuf,
 }
 
+/// Solo drafter proposal: none, linear chain, or speculative tree.
+pub(crate) enum DraftProposal {
+    None,
+    Linear(Vec<u32>),
+    Tree(SpecTree),
+}
+
 /// Drafter driven by the solo speculative loop.
 pub(crate) trait SoloDraft {
     /// Draft state for one request.
@@ -254,6 +309,20 @@ pub(crate) trait SoloDraft {
         meta: DraftMeta,
         gkey: Option<GumbelKey>,
     ) -> Result<Option<Vec<u32>>, Error>;
+
+    /// Proposes a linear chain or speculative tree after the anchor.
+    fn draft_proposal(
+        &mut self,
+        target: &mut dyn Hooks,
+        state: &mut Self::State,
+        meta: DraftMeta,
+        gkey: Option<GumbelKey>,
+    ) -> Result<DraftProposal, Error> {
+        Ok(match self.draft(target, state, meta, gkey)? {
+            Some(v) => DraftProposal::Linear(v),
+            None => DraftProposal::None,
+        })
+    }
 
     /// Takes the verified tokens and their taps.
     fn advance(
@@ -471,7 +540,67 @@ pub(crate) fn run_solo<D: SoloDraft>(
                 1
             };
             let gkey = st.sampler.gumbel_key(0);
-            let drafts = drafter.draft(target, &mut state, (start, anchor, draft_rem), gkey)?;
+            let proposal =
+                drafter.draft_proposal(target, &mut state, (start, anchor, draft_rem), gkey)?;
+            if let DraftProposal::Tree(ref tree) = proposal
+                && target.has_tree_verify()
+                && guided.is_none()
+                && request.min_tokens == 0
+            {
+                let need_taps = remaining > 1;
+                let tr =
+                    verify_tree_round(target, tree, start, sampling, &request, &mut st, need_taps)?;
+                if tr.spec_n > 0 && lead && !st.stopped {
+                    st.stopped = !st.stats.record_emit(tr.spec_n, tr.spec_acc, emit);
+                }
+                for v in [start as u32, tree.len() as u32] {
+                    fnv_u32(&mut st.hash, v);
+                }
+                for &tok in tree.tokens() {
+                    fnv_u32(&mut st.hash, tok);
+                }
+                for v in [tr.spec_acc as u32, tr.bonus] {
+                    fnv_u32(&mut st.hash, v);
+                }
+                let mut step_lps = tr.step_lps;
+                let mut ended = None;
+                for (idx, &id) in tr.posterior.iter().enumerate() {
+                    let lp = step_lps.get_mut(idx).and_then(Option::take);
+                    ended = st.take(&request, (id, lp), lead, emit);
+                    if ended.is_some() {
+                        break;
+                    }
+                }
+                fnv_u32(&mut st.hash, st.sim_emitted as u32);
+                round += 1;
+                if ended.is_some() {
+                    break 'run ended;
+                }
+                if !ranked && st.stopped {
+                    return Ok(st.stats);
+                }
+                if ranked && round.is_multiple_of(SYNC_EVERY) && target.sync(st.stopped, st.hash)? {
+                    return Ok(st.stats);
+                }
+                let commit = tr.posterior.len();
+                let mut discard = SpecStats::default();
+                if let Some(kept) = tr.taps {
+                    let s = if lead && !st.stopped {
+                        &mut st.stats
+                    } else {
+                        &mut discard
+                    };
+                    let meta = (start, (tr.spec_n, tr.spec_acc), commit, tr.verify_ms);
+                    drafter.advance(target, &mut state, meta, (&tr.posterior, kept), s, None)?;
+                }
+                start += commit;
+                anchor = tr.bonus;
+                continue;
+            }
+            let drafts = match proposal {
+                DraftProposal::Linear(v) => Some(v),
+                DraftProposal::None | DraftProposal::Tree(_) => None,
+            };
             let unguided_cap = remaining
                 .saturating_sub(1)
                 .min(max_ctx.saturating_sub(start + 1));
@@ -630,6 +759,94 @@ pub(crate) fn run_solo<D: SoloDraft>(
     }
     target.sync(st.stopped, st.hash)?;
     Ok(st.stats)
+}
+
+/// Output of one tree-mask verification and KV compaction round.
+struct TreeRound {
+    posterior: Vec<u32>,
+    spec_n: usize,
+    spec_acc: usize,
+    bonus: u32,
+    step_lps: Vec<Option<TokenLogprob>>,
+    taps: Option<TapsBuf>,
+    verify_ms: f64,
+}
+
+/// Runs tree-mask verification, exact selection, and snapshot KV compaction.
+fn verify_tree_round(
+    target: &mut dyn Hooks,
+    tree: &SpecTree,
+    start: usize,
+    sampling: bool,
+    request: &Request,
+    st: &mut LoopState,
+    need_taps: bool,
+) -> Result<TreeRound, Error> {
+    let n_nodes = tree.len();
+    let mut tree_rows = Vec::with_capacity(n_nodes);
+    span(&mut tree_rows, 0, start, tree.tokens().iter().copied());
+    let rope_pos: Vec<u32> = tree
+        .depths()
+        .iter()
+        .map(|&d| (start + usize::from(d)) as u32)
+        .collect();
+    let meta = tree.meta_u32(start as u32);
+    let pick = if sampling { Pick::Host } else { Pick::Top };
+    let picks = vec![pick; n_nodes];
+    let t0 = Instant::now();
+    let (vout, raw_taps) = target.step_tree_verify(&tree_rows, &rope_pos, &meta, &picks)?;
+    let (tv, step_lps) = if sampling {
+        let VerifyOut::Logits(mut logits, vocab) = vout else {
+            return Err(Error::Scores);
+        };
+        let sv = verify_sampled(
+            tree,
+            &mut logits,
+            vocab,
+            &mut st.sampler,
+            &[],
+            0,
+            request.logprobs,
+        )
+        .map_err(|_| Error::Rows)?;
+        (sv.verify, sv.logprobs)
+    } else {
+        let VerifyOut::Ids(ids) = vout else {
+            return Err(Error::Scores);
+        };
+        let tv = verify_greedy(tree, &ids, 0).map_err(|_| Error::Rows)?;
+        (tv, Vec::new())
+    };
+    let moves = tree
+        .compact_moves(&tv.accepted_indices, start)
+        .map_err(|_| Error::Rows)?;
+    // Gather accepted taps before compact_kv replans and invalidates device slots.
+    let taps = if need_taps {
+        let tap_w = target.tap_width().ok_or(Error::Taps)?;
+        Some(raw_taps.select_rows(target.runner(), &tv.accepted_indices, tap_w)?)
+    } else {
+        None
+    };
+    if !moves.is_empty() {
+        let slots = vec![0u32; moves.len()];
+        let src: Vec<u32> = moves.iter().map(|&(s, _)| s as u32).collect();
+        let dst: Vec<u32> = moves.iter().map(|&(_, d)| d as u32).collect();
+        target.compact_kv(&slots, &src, &dst)?;
+    }
+    let verify_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let spec_n = tree.max_depth();
+    let spec_acc = tv.accepted_tokens.len();
+    let bonus = tv.bonus;
+    let posterior = tv.accepted_tokens.into_iter().chain([bonus]).collect();
+    Ok(TreeRound {
+        posterior,
+        spec_n,
+        spec_acc,
+        bonus,
+        step_lps,
+        taps,
+        verify_ms,
+    })
 }
 
 /// Takes answer token `id`, and moves the guide past it.

@@ -11,6 +11,7 @@ tessera-engine-comm = { workspace = true }
 tessera-engine-hooks = { workspace = true }
 tessera-speculate-core = { workspace = true }
 tessera-speculate-draft = { workspace = true }
+tessera-speculate-tree = { workspace = true }
 tessera-engine-settings = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-kv = { workspace = true }

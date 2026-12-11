@@ -614,6 +614,9 @@ fn open(
     {
         config.multimodal = true;
     }
+    if step.is_some() && overrides.is_some_and(Overrides::uses_tree_verify) {
+        config.tree_verify = true;
+    }
     let target_vocab = overrides.and_then(Overrides::target_vocab);
     let offer: Box<dyn Offer> = match width {
         Some(w) if tessera_checkpoint::exlr8::is_release(dir) => {

@@ -429,3 +429,8 @@ fn host_embed_gpu_variants() {
 fn dflash_suffix_stitch() {
     tessera_speculate_cases::testing::run_suffix_checks();
 }
+
+#[test]
+fn mla_kfly_tree_parity() {
+    tessera_speculate_cases::testing::run_tree_checks();
+}

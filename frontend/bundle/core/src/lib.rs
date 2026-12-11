@@ -315,6 +315,7 @@ pub struct Overrides {
     files: serde_json::Map<String, serde_json::Value>,
     trust_template: bool,
     device_embed: bool,
+    tree_verify: bool,
     vision_path: Option<PathBuf>,
     target_vocab: Option<PathBuf>,
     embed_shape: Option<arch::Shape>,
@@ -336,6 +337,11 @@ impl Overrides {
     /// Keeps untied token embeddings on device.
     pub fn device_embed(&mut self) {
         self.device_embed = true;
+    }
+
+    /// Enables tree-mask verification entries on supported target graphs.
+    pub fn enable_tree_verify(&mut self) {
+        self.tree_verify = true;
     }
 
     /// Sets an explicit sidecar vision checkpoint path override.
@@ -375,6 +381,10 @@ impl Overrides {
         self.device_embed
     }
 
+    pub fn uses_tree_verify(&self) -> bool {
+        self.tree_verify
+    }
+
     /// Overridden chat template from `tokenizer_config.json`, if set.
     pub fn chat_template(&self) -> Option<&str> {
         let cfg = self.files.get("tokenizer_config.json")?;
@@ -400,11 +410,7 @@ impl Overrides {
         };
         Self {
             files: self.files.iter().filter_map(keep).collect(),
-            trust_template: self.trust_template,
-            device_embed: self.device_embed,
-            vision_path: self.vision_path.clone(),
-            target_vocab: self.target_vocab.clone(),
-            embed_shape: self.embed_shape,
+            ..self.clone()
         }
     }
 

@@ -511,13 +511,23 @@ pub(super) fn draft_path<'a>(
 fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
     let draft_dir = draft_path(load.given("--draft"), &o.model);
-    let dual_arx = o.slots == 1 && o.knobs().get("spec", "dflash_overlap").unwrap_or(1) != 0;
+    let tree_budget = if o.slots == 1 {
+        o.knobs().get("spec", "tree_budget").unwrap_or(0).min(64)
+    } else {
+        0
+    };
+    let dual_arx = o.slots == 1
+        && tree_budget <= 1
+        && o.knobs().get("spec", "dflash_overlap").unwrap_or(1) != 0;
     let b = begin(load, &settings, (false, dual_arx))?;
     let dedicated_sum = matches!(&b.links, Some((_, Grids::DualSums(..), _)));
     let (target_links, draft_links) = split_links(b.links);
     let (start, rules, manifest) = (b.start, b.rules, b.manifest);
     let at = [o.slots as u64, o.max_model_len as u64];
-    let config = config_with_vision(o, &settings);
+    let mut config = config_with_vision(o, &settings);
+    if tree_budget > 1 {
+        config.enable_tree_verify();
+    }
     let (mut drafter, target, block, draft_k) = {
         let p = [&o.model, draft_dir];
         let pair = phase(&o.progress, "read model", |_| {
@@ -530,7 +540,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         (d, pair.target, pair.block, max_k)
     };
     tessera_engine::trim_heap();
-    let v = o.slots * (load.count("--spec-len", draft_k).min(draft_k) + 1);
+    let v = (o.slots * (load.count("--spec-len", draft_k).min(draft_k) + 1)).max(tree_budget);
     let res = (v, drafter.held_bytes(), |p| drafter.peak_bytes(p));
     let (mut engine, mut target, recipe) = open_target(load, target_links, target, &settings, res)?;
     target.weights = Weights::Held(Vec::new());
@@ -542,7 +552,9 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     );
     let kv_on = attach_kv(o, &settings, &mut engine)?;
     let shape = recipe.shape.with_legacy(&settings.legacy_knobs);
-    let max_rows = (o.slots * (draft_k + 1)).min(shape.rank_thresholds().0);
+    let max_rows = (o.slots * (draft_k + 1))
+        .max(tree_budget)
+        .min(shape.rank_thresholds().0);
     check_lowering(o, &mut engine, Some(max_rows))?;
     warm_drafter(o, &engine, &mut drafter)?;
     let (batched, s) = (o.slots > 1, &settings);

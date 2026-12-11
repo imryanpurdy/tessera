@@ -1,21 +1,22 @@
 //! Shared SPMD speculative entry macro and re-exports.
 
+use crate::solo::{DraftProposal, Prefilled, SoloDraft, SpecReq, run_solo, solo_max_ctx};
 pub(crate) use crate::solo::{FNV_SEED, fnv_u32, span};
-use crate::solo::{Prefilled, SoloDraft, SpecReq, run_solo, solo_max_ctx};
 use crate::spec_len::SpecStats;
 use crate::spec_len::{DFlashState, DFlashTiming, SkipEvent, SpecLen};
 use crate::suffix::{DFlashSuffix, MtpPolicy};
 use std::time::Instant;
-use tessera_engine_hooks::{Error, Event, GumbelKey, Hooks, Request, TapsBuf};
+use tessera_engine_hooks::{Error, Event, GumbelKey, Hooks, TapsBuf};
 use tessera_lower::Slot;
 use tessera_run::Error as RunError;
 use tessera_speculate_draft::Drafter;
+use tessera_speculate_tree::{MarkovStep, TreeConfig, build_markov, build_markov_gumbel};
 
 macro_rules! spec_entry {
     (
         $ty:ty,
         $policy:ty,
-        $field:ident $(=> $setter:ident)? $(, gumbel = $gumbel:ident $(, draft_temp_cap = $cap:ident)?)?,
+        $field:ident $(=> $setter:ident)? $(, gumbel = $gumbel:ident $(, draft_temp_cap = $cap:ident $(, tree = $tree:ident)?)?)?,
         |$this:ident, $target:ident, $req:ident, $p:ident, $emit:ident| $body:expr
     ) => {
         impl<'a> $ty {
@@ -65,15 +66,21 @@ macro_rules! spec_entry {
                 let mut gumbel = false;
                 #[allow(unused_mut, unused_assignments)]
                 let mut draft_temp_cap = None;
+                #[allow(unused_mut, unused_assignments)]
+                let mut tree = None;
                 $(
                     gumbel = $this.$gumbel;
-                    $(draft_temp_cap = $this.$cap;)?
+                    $(
+                        draft_temp_cap = $this.$cap;
+                        $(tree = $this.$tree;)?
+                    )?
                 )?
                 let mut $req = $crate::solo::SpecReq {
                     request,
                     chunk: $this.prefill_chunk,
                     gumbel,
                     draft_temp_cap,
+                    tree,
                 };
                 $this.target.settle()?;
                 if !$crate::solo::start_req($this.target, &mut $req, emit, |w| $p.encode(w))? {
@@ -101,6 +108,7 @@ struct DFlashCtx<'a> {
     pol: Option<MtpPolicy>,
     dims: [usize; 6],
     overlap: bool,
+    tree: Option<TreeConfig>,
     timing: DFlashTiming,
     last_anchor: Option<u32>,
 }
@@ -110,15 +118,15 @@ impl<'a> DFlashCtx<'a> {
         t: &dyn Hooks,
         dr: &'a mut Drafter,
         policy: &SpecLen,
-        req: &Request,
-        chunk: Option<usize>,
+        req: &SpecReq,
         (pol, overlap): (MtpPolicy, bool),
     ) -> Self {
         let drop = dr
             .sliding_window()
-            .map_or(0, |w| req.tokens.len().saturating_sub(w));
+            .map_or(0, |w| req.request.tokens.len().saturating_sub(w));
         let mapped = solo_max_ctx(t);
-        let max_rows = chunk
+        let max_rows = req
+            .chunk
             .unwrap_or(tessera_engine_settings::FAST_MAX_ROWS)
             .min(mapped);
         let dims = [
@@ -129,12 +137,20 @@ impl<'a> DFlashCtx<'a> {
             drop,
             max_rows,
         ];
+        let tree = req.tree.filter(|c| {
+            c.budget > 1
+                && t.has_tree_verify()
+                && dr.has_lattice()
+                && req.request.guide.is_none()
+                && req.request.min_tokens == 0
+        });
         Self {
             dr,
             pol: Some(pol),
             dims,
             overlap,
-            timing: DFlashTiming::new(t.rank(), req.guide.is_some(), policy),
+            tree,
+            timing: DFlashTiming::new(t.rank(), req.request.guide.is_some(), policy),
             last_anchor: None,
         }
     }
@@ -177,7 +193,7 @@ impl SoloDraft for DFlashCtx<'_> {
         start: usize,
         n_rows: usize,
     ) -> Result<bool, Error> {
-        if !self.overlap {
+        if !self.overlap || self.tree.is_some() {
             return Ok(false);
         }
         let [block, _, _, d_ctx, drop, _] = self.dims;
@@ -329,6 +345,108 @@ impl SoloDraft for DFlashCtx<'_> {
         Ok(picked)
     }
 
+    fn draft_proposal(
+        &mut self,
+        t: &mut dyn Hooks,
+        st: &mut DFlashSuffix,
+        (start, anchor, rem): (usize, u32, usize),
+        gkey: Option<GumbelKey>,
+    ) -> Result<DraftProposal, Error> {
+        let Some(tcfg) = self.tree else {
+            return Ok(match self.draft(t, st, (start, anchor, rem), gkey)? {
+                Some(v) => DraftProposal::Linear(v),
+                None => DraftProposal::None,
+            });
+        };
+        if rem == 0 {
+            let _ = self.draft(t, st, (start, anchor, 0), gkey)?;
+            return Ok(DraftProposal::None);
+        }
+        let dr = &mut *self.dr;
+        let [block, tap_w, max_ctx, d_ctx, drop, max_rows] = self.dims;
+        let (d_start, w) = (start - drop, dr.draft_wants_beam(gkey.is_none()));
+        let fits = start + block <= max_ctx && d_start + block <= d_ctx;
+        let room = rem.saturating_sub(1).min(max_ctx.saturating_sub(start + 1));
+        let slim = room
+            .min(t.exact_tail_slack())
+            .min(max_rows.saturating_sub(1));
+        let bypassed = st.try_bypass(dr.runner_mut(), t.runner(), tap_w, fits, rem, slim)?;
+        dr.note_stage(st.state.taps.take_stats());
+        if let Some(v) = bypassed {
+            dr.drain_overlap()?;
+            dr.ttt.clear_cached([0]);
+            self.last_anchor = None;
+            return Ok(DraftProposal::Linear(v));
+        }
+        let budget = tcfg.budget.min(max_ctx.saturating_sub(start));
+        let max_k = if gkey.is_none() {
+            dr.max_draft_k(false).min(st.state.spec.max_k())
+        } else {
+            dr.draft_k()
+        };
+        let avail = max_k.min(room);
+        let ready = st
+            .state
+            .prepare_draft(dr.runner_mut(), t.runner(), tap_w, fits, rem, avail)?;
+        dr.note_stage(st.state.taps.take_stats());
+        if ready.is_none() || budget < 2 {
+            dr.drain_overlap()?;
+            dr.ttt.clear_cached([0]);
+            self.last_anchor = None;
+            return Ok(DraftProposal::None);
+        }
+        let t0 = Instant::now();
+        let (out, flushed) = if d_start == st.state.taps.ctx_pos() {
+            (dr.run_cached_query(0, anchor, d_start, w)?, 0)
+        } else {
+            Self::flush_once(t, dr, &mut st.state, tap_w, (anchor, d_start), w)?
+        };
+        let Some((k, cands, scores)) = dr.read_draft_lattice(&out)? else {
+            dr.ttt.clear_cached([0]);
+            self.last_anchor = None;
+            return Ok(DraftProposal::None);
+        };
+        if flushed <= block {
+            self.timing
+                .observe_draft(&mut st.state.spec, t0.elapsed().as_secs_f64() * 1e3);
+        }
+        let depth_n = avail.min(dr.draft_k()).min(tcfg.max_depth);
+        let steps: Vec<MarkovStep> = (0..depth_n)
+            .map(|d| {
+                let c_row = &cands[d * k..(d + 1) * k];
+                let candidates = c_row.iter().map(|&id| (id, 0.0)).collect();
+                let transitions = (0..k)
+                    .map(|p| scores[(d * k + p) * k..(d * k + p + 1) * k].to_vec())
+                    .collect();
+                MarkovStep {
+                    candidates,
+                    is_logits: true,
+                    conf: None,
+                    transitions: Some(transitions),
+                    backbone: None,
+                }
+            })
+            .collect();
+        let cfg = TreeConfig {
+            budget,
+            max_depth: depth_n,
+            ..tcfg
+        };
+        let tree = match gkey {
+            Some(gk) => build_markov_gumbel(anchor, &steps, gk, &cfg),
+            None => build_markov(anchor, &steps, &cfg),
+        };
+        st.state.last_lp = None;
+        st.suffix.reset_round();
+        if tree.len() <= 1 {
+            dr.ttt.clear_cached([0]);
+            self.last_anchor = None;
+            return Ok(DraftProposal::None);
+        }
+        self.last_anchor = Some(anchor);
+        Ok(DraftProposal::Tree(tree))
+    }
+
     fn advance(
         &mut self,
         t: &mut dyn Hooks,
@@ -390,14 +508,7 @@ pub(crate) fn run_dflash_req(
     drop_all_stages(drafter);
     let _ = drafter.drain_overlap();
     drafter.ttt.reset_slot(0);
-    let mut ctx = DFlashCtx::new(
-        target,
-        drafter,
-        policy,
-        &req.request,
-        req.chunk,
-        (pol, overlap),
-    );
+    let mut ctx = DFlashCtx::new(target, drafter, policy, &req, (pol, overlap));
     let res = run_solo(target, &mut ctx, req, emit);
     let timing = ctx.timing;
     let _ = drafter.drain_overlap();

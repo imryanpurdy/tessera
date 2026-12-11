@@ -6,6 +6,7 @@ use crate::spec_loop::{run_dflash_req, spec_entry};
 use crate::suffix::{MtpPolicy, SuffixCfg};
 use tessera_engine_hooks::{Error, Hooks};
 use tessera_speculate_draft::Drafter;
+use tessera_speculate_tree::TreeConfig;
 
 /// DFlash speculative decoding over a target and drafter pair.
 pub struct Speculate<'a> {
@@ -16,6 +17,7 @@ pub struct Speculate<'a> {
     gumbel_coupled: bool,
     draft_temp_cap: Option<f32>,
     dflash_overlap: bool,
+    tree: Option<TreeConfig>,
 }
 
 impl<'a> Speculate<'a> {
@@ -38,6 +40,7 @@ impl<'a> Speculate<'a> {
             gumbel_coupled: false,
             draft_temp_cap: None,
             dflash_overlap: true,
+            tree: None,
         })
     }
 
@@ -53,6 +56,7 @@ impl<'a> Speculate<'a> {
         self.gumbel_coupled = knob("spec", "gumbel_coupled").unwrap_or(0) != 0;
         self.draft_temp_cap = draft_temp_cap_of(knob("spec", "draft_temp_cap").unwrap_or(0));
         self.dflash_overlap = knob("spec", "dflash_overlap").unwrap_or(1) != 0;
+        self.tree = TreeConfig::from_knobs(&knob).filter(|c| c.budget > 1);
         self
     }
 }
@@ -63,6 +67,7 @@ spec_entry!(
     policy,
     gumbel = gumbel_coupled,
     draft_temp_cap = draft_temp_cap,
+    tree = tree,
     |s, t, req, pol, emit| {
         let (sp, ov) = (&mut s.policy.spec, s.dflash_overlap);
         run_dflash_req(t, s.drafter, sp, req, (pol, ov), emit)

@@ -20,6 +20,9 @@ pub(crate) use tessera_speculate_core::dfly::DflyCopy as D2dCopy;
 use tessera_speculate_core::dfly::fill_d2d;
 use tessera_speculate_core::ple::{PleState, agree_ple_mode};
 
+/// Raw KFly lattice `(k, candidates, scores)` for solo slot 0.
+type DraftLattice = (usize, Vec<u32>, Vec<f32>);
+
 /// Shared runner, plan cache and profile state for drafters.
 pub struct DraftCore {
     pub graph: Graph,
@@ -70,18 +73,13 @@ impl DraftCore {
         let slots = graph
             .dims
             .iter()
-            .find(|d| d.name == Seqs)
-            .map_or(1, |d| d.size.max() as usize);
-        let mut device = Device::guess(settings).with(recipe);
-        if let Some(place) = place {
-            device = place.device(device);
-        }
+            .find_map(|d| (d.name == Seqs).then(|| d.size.max() as usize))
+            .unwrap_or(1);
+        let base_dev = Device::guess(settings).with(recipe);
+        let placed = place.map_or(base_dev.clone(), |p| p.device(base_dev));
         let (alloc_rows, min_pool_pages, max_pool_pages) =
-            tessera_engine_hooks::lanes::dynamic_kv_bounds(recipe, slots, context, &device);
-        let device = match alloc_rows {
-            Some(r) => device.with_kept_alloc(Some(r)),
-            None => device,
-        };
+            tessera_engine_hooks::lanes::dynamic_kv_bounds(recipe, slots, context, &placed);
+        let device = placed.with_kept_alloc(alloc_rows);
         let (mut plans, first) = (
             Cache::default(),
             Self::init_sizes(&graph, slots, first_rows),
@@ -594,6 +592,11 @@ impl Drafter {
         self.has_conf
     }
 
+    /// Whether this drafter emits a candidate transition lattice.
+    pub fn has_lattice(&self) -> bool {
+        self.selector_k.is_some()
+    }
+
     /// Number of drafter launches executed so far.
     pub fn launches(&self) -> u64 {
         self.core.launches
@@ -759,6 +762,29 @@ impl Drafter {
             .read_draft_coupled(outputs, &[None])?
             .pop()
             .expect("one draft"))
+    }
+
+    /// Reads raw lattice `(k, candidates, scores)` for solo slot 0.
+    pub fn read_draft_lattice(&mut self, outputs: &[Slot]) -> Result<Option<DraftLattice>, Error> {
+        let Some(k) = self.selector_k else {
+            return Ok(None);
+        };
+        let n = self.draft_k;
+        let c_slot = self
+            .slot_by_role(outputs, Role::Candidates)
+            .ok_or(Error::Rows)?;
+        let s_slot = self.slot_by_role(outputs, Role::Taps).ok_or(Error::Rows)?;
+        let mut cands = self.core.runner.ids(c_slot)?;
+        self.d2t.remap(&mut cands);
+        let raw = self.core.runner.read(s_slot)?;
+        let scores = raw.floats().map_err(tessera_run::Error::from)?;
+        let want_c = n.checked_mul(k).ok_or(Error::Rows)?;
+        let want_s = want_c.checked_mul(k).ok_or(Error::Rows)?;
+        if cands.len() < want_c || scores.len() < want_s {
+            return Err(Error::Rows);
+        }
+        cands.truncate(want_c);
+        Ok(Some((k, cands, scores[..want_s].to_vec())))
     }
 
     pub fn read_draft_coupled(

@@ -35,6 +35,8 @@ tessera_registry::knob_table! {
     beam_chain_conf = BEAM_CHAIN_CONF, knob 0..=100;
     beam_fork_gap = BEAM_FORK_GAP, knob 0..=1000;
     pack_prefill = 1, knob 0..=1;
+    tree_budget = 0, knob 0..=64;
+    tree_width = 4, knob 1..=16;
 }
 
 /// Reads `kernel:name` from the recipe of the target.

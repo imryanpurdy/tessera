@@ -30,6 +30,16 @@ fn reads_or_fails() {
     assert_eq!(read(&Overrides::new(files)).unwrap(), 2560);
     let none = Overrides::default().merged("config.json", absent);
     assert!(none.unwrap_err().to_string().contains("[config.\""));
+    let mut tv = Overrides::default();
+    assert!(!tv.uses_tree_verify());
+    tv.enable_tree_verify();
+    assert!(tv.uses_tree_verify() && tv.under("draft").uses_tree_verify());
+    tv.set_embed_shape(crate::arch::Shape {
+        max_tokens: 16,
+        seqs: 1,
+        rows: 16,
+    });
+    assert_eq!(tv.embed_shape().map(|s| s.rows), Some(16));
 }
 
 #[test]
