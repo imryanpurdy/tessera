@@ -5,12 +5,13 @@ use tessera_graph::Order;
 use tessera_linear::io::x_accepts;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Coded;
-use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Read, Shape, Step, T, Tree, load_key};
+use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Read, Step, T, Tree, load_key};
 use tessera_mem::trellis::parse_mix_half;
 
 use crate::prefill::{
     PRE_BM, PRE_BN, PRE_THREADS, PTR_OP_MASK, PTR_OTHER_BF16, PTR_PREP1, PreGroup, PreMma,
-    WT_MAX_K2, args_of, frag_len, max_tiles, pre_needs, pre_source, prep_bytes,
+    WT_MAX_K2, args_of, frag_len, max_pairs, max_tiles, pair_slots, pre_needs, pre_source_pair,
+    prep_bytes_pair, prep_shape,
 };
 use crate::tune::PickedPrefillTune;
 use crate::{BLOCK, INTEL_LACKS, parse_book, prefill_half_ok};
@@ -24,13 +25,13 @@ use crate::{BLOCK, INTEL_LACKS, parse_book, prefill_half_ok};
     guess = 1.0e-12,
     emits = f32_only,
     accepts = single_prep_accepts,
-    needs = pre_needs(prep_bytes()),
+    needs = pre_needs(prep_bytes_pair(self.pair)),
     order = Order::PerConfig,
-    source = pre_source(self.k2, self.book, false, PTR_PREP1),
+    source = pre_source_pair(self.k2, self.book, false, self.pair, self.turned == 0, PTR_PREP1),
     launches = single_prep_launches,
-    shape = single_prep_shape(self),
+    shape = prep_shape(self.hidden, self.total_rows, self.count, self.pair),
     load = single_prep_load,
-    load_key = load_key((self.total_rows, self.hidden, self.count, self.repeat, self.su_first, self.x_bf16, self.turned)),
+    load_key = load_key((self.total_rows, self.hidden, self.count, self.repeat, self.su_first, self.x_bf16, self.turned, self.pair)),
 )]
 pub(crate) struct SinglePrep {
     pub total_rows: usize,
@@ -42,13 +43,7 @@ pub(crate) struct SinglePrep {
     pub turned: u32,
     pub k2: u32,
     pub book: u32,
-}
-
-fn single_prep_shape(k: &SinglePrep) -> Shape {
-    Shape::grid(
-        (k.hidden / BLOCK, max_tiles(k.total_rows, k.count)),
-        PRE_THREADS,
-    )
+    pub pair: bool,
 }
 
 pub(crate) fn single_prep_accepts(k: &SinglePrep, input: usize, form: &dyn Stored) -> bool {
@@ -83,28 +78,37 @@ fn single_prep_launches(k: &SinglePrep, step: &Step) -> Vec<Launch> {
     ];
     vec![Launch {
         args: args_of(step, 2, tail),
-        shape: single_prep_shape(k),
+        shape: prep_shape(k.hidden, k.total_rows, k.count, k.pair),
     }]
 }
 
 fn single_prep_load(k: &SinglePrep, _: usize) -> Option<Load> {
-    let tiles = max_tiles(k.total_rows, k.count);
+    let (entries, slots, stride) = if k.pair {
+        (
+            max_pairs(k.total_rows, k.count),
+            pair_slots(k.total_rows, k.count),
+            4,
+        )
+    } else {
+        let t = max_tiles(k.total_rows, k.count);
+        (t, t, 3)
+    };
     Some(Load {
-        threads: (k.hidden / BLOCK) * tiles * PRE_THREADS,
+        threads: (k.hidden / BLOCK) * entries * PRE_THREADS,
         group: PRE_THREADS,
         trips: (k.hidden / BLOCK) as f64,
         reads: vec![
             ((if k.x_bf16 { 2 } else { 4 }) * k.total_rows * k.hidden) as f64,
-            (4 * (1 + 3 * tiles + k.total_rows)) as f64,
+            (4 * (1 + stride * entries + k.total_rows)) as f64,
             if k.turned != 0 {
                 (8 * k.hidden * k.count) as f64
             } else {
                 0.0
             },
         ],
-        written: (4 * frag_len(tiles, k.hidden / BLOCK, 1)) as f64,
+        written: (4 * frag_len(slots, k.hidden / BLOCK, 1)) as f64,
         flight: 1024.0,
-        group_bytes: prep_bytes() as f64,
+        group_bytes: prep_bytes_pair(k.pair) as f64,
         ..Load::default()
     })
 }
@@ -157,12 +161,25 @@ fn propose_standalone_pre(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } else {
         0
     };
-    let tiles = max_tiles(site.rows, site.count);
+    // Pair same-expert tiles once routed rows reach prefill scale.
+    let pair = PickedPrefillTune::of(&tree.knobs).pair() != 0 && site.rows >= 8 * PRE_BM;
+    let entries = if pair {
+        max_pairs(site.rows, site.count)
+    } else {
+        max_tiles(site.rows, site.count)
+    };
+    let slots = if pair {
+        pair_slots(site.rows, site.count)
+    } else {
+        entries
+    };
+    let stride = usize::from(pair) + 3;
     let group = PreGroup {
         total_rows: site.rows,
         count: site.count,
         first: site.first,
         bm: PRE_BM,
+        pair,
     };
     let prep = SinglePrep {
         total_rows: site.rows,
@@ -174,6 +191,7 @@ fn propose_standalone_pre(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         turned,
         k2,
         book,
+        pair,
     };
     let mma = PreMma {
         rows: site.rows,
@@ -191,6 +209,7 @@ fn propose_standalone_pre(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         k2,
         book,
         dense: false,
+        pair,
         out_bf16: site.y_bf16,
         form: site.form,
     };
@@ -204,11 +223,15 @@ fn propose_standalone_pre(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         mma_reads.push(Read::Node(o));
     }
     Some(vec![
-        Draft::new(group, vec![Read::Node(ids)], 1 + 3 * tiles + site.rows),
+        Draft::new(
+            group,
+            vec![Read::Node(ids)],
+            1 + stride * entries + site.rows,
+        ),
         Draft::new(
             prep,
             vec![Read::Node(x), Read::Draft(0), Read::Node(su)],
-            frag_len(tiles, site.k / BLOCK, 1),
+            frag_len(slots, site.k / BLOCK, 1),
         ),
         Draft::new(mma, mma_reads, site.rows * site.n),
     ])

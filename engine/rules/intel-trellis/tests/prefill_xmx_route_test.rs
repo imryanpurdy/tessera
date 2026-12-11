@@ -114,6 +114,35 @@ fn glm_prefill_xmx() {
 }
 
 #[test]
+fn pair_prefill_gate() {
+    let g = picked_trellis([72, 8, 4096, 2048], false, true, 0);
+    let form = named("trellis_mix_pmcgx").expect("a trellis form");
+    let check = |rows: u64, knob: Option<&str>, want_pair: bool| {
+        let mut dev = Device::default()
+            .on(tu::b70(64 << 30))
+            .pinned(Pins::default().pin("w", form));
+        if let Some(k) = knob {
+            dev.knobs.parse(k).expect("knob");
+        }
+        let plan = lower(&g, 0, &[(Rows, rows)], &dev).expect("a plan");
+        let pre = plan
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == "intel_ptr_pre")
+            .expect("intel_ptr_pre");
+        assert_eq!(pre.kernel.needs().group_bytes, 32768);
+        assert_eq!(
+            tu::intel_src(&pre.kernel.source()).contains("#define PRE_PAIR 1"),
+            want_pair,
+            "rows={rows} knob={knob:?}"
+        );
+    };
+    check(64, None, true);
+    check(32, None, false);
+    check(64, Some("intel_picked_trellis_prefill:pair=0"), false);
+}
+
+#[test]
 fn half_widths_refused() {
     for form in ["trellis_k1p5_pmul1x_f16", "trellis_k4p5_pmul1x_f16"] {
         let g = linear(&[Dim::bounded(Rows, 1024)], 4096, 1408);

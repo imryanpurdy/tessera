@@ -9,7 +9,7 @@ use tessera_lower::{
     load_key,
 };
 
-use crate::prefill::{PickedPlan, WT_MAX_K2, picked_drafts};
+use crate::prefill::{PRE_BM, PickedPlan, WT_MAX_K2, picked_drafts};
 use crate::tune::PickedPrefillTune;
 use crate::{BLOCK, DOWN_ENTRY, FC1_ENTRY, INTEL_LACKS, THREADS, down_meta, fc1_meta, parse_book};
 use tessera_mem::trellis::parse_mix_half;
@@ -610,6 +610,8 @@ fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         down_form: c.down.form,
         y_form: tree.node(at).form,
         w_form: tree.node(c.w).form,
+        // Pair same-expert tiles once routed rows reach prefill scale.
+        pair: tune.pair() == 1 && c.total_rows >= 8 * PRE_BM,
         reads: vec![
             c.ids,
             c.x,

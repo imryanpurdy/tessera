@@ -25,6 +25,22 @@
 #ifndef WT_MAX_K2
 #define WT_MAX_K2 8u
 #endif
+// Pair two same-expert 64-row tiles per weight decode.
+#ifndef PRE_PAIR
+#define PRE_PAIR 0
+#endif
+// Plain experts omit WHT and per-channel scale epilogue.
+#ifndef PRE_PLAIN
+#define PRE_PLAIN 0
+#endif
+#if PRE_PAIR
+#define PRE_TILES 2u
+#else
+#define PRE_TILES 1u
+#endif
+#if PRE_PAIR && defined(INTEL_TRELLIS_DENSE)
+#error "PRE_PAIR is picked-only"
+#endif
 
 #ifndef INTEL_TRELLIS_PTR_PREP
 #define INTEL_TRELLIS_PTR_PREP intel_ptr_prep
@@ -336,27 +352,49 @@ kernel void INTEL_TRELLIS_PTR_PREP(global const float *x, global const uint *met
     uint t = get_group_id(1);
     uint num_t = meta[0];
     if (t >= num_t || bm != PREP_ROWS) return;
-    uint max_t = min(rows, (rows / bm) + count + 1u);
     global const uint *tiles = meta + 1u;
+    uint nblk = k >> 7;
+#if PRE_PAIR
+    uint max_p = min(rows, rows / (2u * bm) + count + 1u);
+    uint b = tiles[4u * t];
+    uint off = tiles[4u * t + 1u];
+    uint nr = tiles[4u * t + 2u];
+    uint nr1 = tiles[4u * t + 3u];
+    global const uint *order = tiles + 4u * max_p;
+    ulong slot_stride = (ulong)(2u * max_p) * nblk * PRE_FRAG;
+    ulong tile_off = ((ulong)(2u * t) * nblk + c0) * PRE_FRAG;
+#else
+    uint max_t = min(rows, (rows / bm) + count + 1u);
     uint b = tiles[3u * t];
     uint off = tiles[3u * t + 1u];
     uint nr = tiles[3u * t + 2u];
-    if (b >= count) return;
+    uint nr1 = 0u;
     global const uint *order = tiles + 3u * max_t;
-    local uint sm_rids[PREP_ROWS];
+    ulong slot_stride = (ulong)max_t * nblk * PRE_FRAG;
+    ulong tile_off = ((ulong)t * nblk + c0) * PRE_FRAG;
+#endif
+    if (b >= count) return;
+    local uint sm_rids[PREP_ROWS * PRE_TILES];
     local ushort xsm[PREP_ROWS * 128u];
     uint tid = get_local_id(0);
-    if (tid < nr) sm_rids[tid] = order[off + tid] / repeat;
+    if (tid < nr + nr1) sm_rids[tid] = order[off + tid] / repeat;
     barrier(CLK_LOCAL_MEM_FENCE);
     (void)first;
     uint e = b;
-    uint nblk = k >> 7;
-    ulong slot_stride = (ulong)max_t * nblk * PRE_FRAG;
-    ulong tile_off = ((ulong)t * nblk + c0) * PRE_FRAG;
     prep_body(x, sm_rids, su_up + (ulong)e * k, 1u, x_bf, out, tile_off, nr, k, c0, xsm);
+    if (nr1 > 0u) {
+        barrier(CLK_LOCAL_MEM_FENCE);
+        prep_body(x, sm_rids + nr, su_up + (ulong)e * k, 1u, x_bf, out,
+                  tile_off + (ulong)nblk * PRE_FRAG, nr1, k, c0, xsm);
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
     prep_body(x, sm_rids, su_gate + (ulong)e * k, 1u, x_bf, out, tile_off + slot_stride,
               nr, k, c0, xsm);
+    if (nr1 > 0u) {
+        barrier(CLK_LOCAL_MEM_FENCE);
+        prep_body(x, sm_rids + nr, su_gate + (ulong)e * k, 1u, x_bf, out,
+                  tile_off + slot_stride + (ulong)nblk * PRE_FRAG, nr1, k, c0, xsm);
+    }
 }
 
 // Single-slot picked prep: one projection's A fragments.
@@ -370,24 +408,40 @@ kernel void INTEL_TRELLIS_PTR_PREP1(global const float *x, global const uint *me
     uint t = get_group_id(1);
     uint num_t = meta[0];
     if (t >= num_t || bm != PREP_ROWS) return;
-    uint max_t = min(rows, (rows / bm) + count + 1u);
     global const uint *tiles = meta + 1u;
+    uint nblk = k >> 7;
+#if PRE_PAIR
+    uint max_p = min(rows, rows / (2u * bm) + count + 1u);
+    uint b = tiles[4u * t];
+    uint off = tiles[4u * t + 1u];
+    uint nr = tiles[4u * t + 2u];
+    uint nr1 = tiles[4u * t + 3u];
+    global const uint *order = tiles + 4u * max_p;
+    ulong tile_off = ((ulong)(2u * t) * nblk + c0) * PRE_FRAG;
+#else
+    uint max_t = min(rows, (rows / bm) + count + 1u);
     uint b = tiles[3u * t];
     uint off = tiles[3u * t + 1u];
     uint nr = tiles[3u * t + 2u];
-    if (b >= count) return;
+    uint nr1 = 0u;
     global const uint *order = tiles + 3u * max_t;
-    local uint sm_rids[PREP_ROWS];
+    ulong tile_off = ((ulong)t * nblk + c0) * PRE_FRAG;
+#endif
+    if (b >= count) return;
+    local uint sm_rids[PREP_ROWS * PRE_TILES];
     local ushort xsm[PREP_ROWS * 128u];
     uint tid = get_local_id(0);
-    if (tid < nr) sm_rids[tid] = order[off + tid] / repeat;
+    if (tid < nr + nr1) sm_rids[tid] = order[off + tid] / repeat;
     barrier(CLK_LOCAL_MEM_FENCE);
     uint e = b;
-    uint nblk = k >> 7;
-    ulong tile_off = ((ulong)t * nblk + c0) * PRE_FRAG;
     // Unturned sites hand `x` in as unread `su`.
     global const float *sup = turned != 0u ? su + (ulong)e * k : su;
     prep_body(x, sm_rids, sup, turned, x_bf, out, tile_off, nr, k, c0, xsm);
+    if (nr1 > 0u) {
+        barrier(CLK_LOCAL_MEM_FENCE);
+        prep_body(x, sm_rids + nr, sup, turned, x_bf, out,
+                  tile_off + (ulong)nblk * PRE_FRAG, nr1, k, c0, xsm);
+    }
 }
 
 // Dense prep: per-channel suh scale, same A fragments.
@@ -417,13 +471,21 @@ kernel void INTEL_TRELLIS_DTR_PREP(global const float *x, global const float *su
 #define SA_WORDS (MM_KSTEPS * MM_BM * 16u * 2u / 4u)
 #define SB_WORDS (MM_KSTEPS * (MM_BN / 16u) * 128u)
 #define WT_HALF (256u * (TRELLIS_K2 > WT_MAX_K2 ? TRELLIS_K2 : WT_MAX_K2))
-#define WT_WORDS (2u * WT_HALF)
-#define RID_WORDS 64u
-#define WTS_WORDS 64u
-#define XROT_OFF 8192u // rotated epilogue staging above out_s
-#define RID_OFF 12288u // row ids land past the xrot tail
-#define WTS_OFF (RID_OFF + RID_WORDS) // mix weights follow the ids
-#define SLM_WORDS 12416u // WTS_OFF plus the weight tail
+// Single weight buffer keeps total SLM within 32 KiB.
+#define WT_WORDS WT_HALF
+// Turn 32 epilogue rows per half inside 32 KiB.
+#define PRE_HALF_ROWS 32u
+#define OUT_WORDS (PRE_HALF_ROWS * MM_BN)
+#define XROT_OFF OUT_WORDS
+#define XROT_WORDS (PRE_HALF_ROWS * MM_BN / 2u)
+#define RID_WORDS (PRE_TILES * 64u)
+#define WTS_WORDS (PRE_TILES * 64u)
+#define RID_OFF (XROT_OFF + XROT_WORDS)
+#define WTS_OFF (RID_OFF + RID_WORDS)
+#define SLM_WORDS (SA_WORDS + SB_WORDS + WT_WORDS)
+#if (WTS_OFF + WTS_WORDS) > SLM_WORDS
+#error "epilogue outgrows MMA window"
+#endif
 
 // Flat copy of a 64-K A fragment half.
 static inline void stage_a_x(local ushort *sa, global const uint *src, uint tid) {
@@ -507,6 +569,183 @@ static inline void mix_add_f32(global float *p, float v) {
 #endif
 }
 
+// Publish one 32-row half as a down A fragment.
+__attribute__((always_inline)) static inline void
+pre_rot_repack(local ushort *xrot, global uint *dstp, uint row_base) {
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    uint row = sg * 4u + (lane >> 2u);
+    uint quad = (lane & 3u) << 1u;
+#pragma unroll
+    for (uint ks = 0u; ks < 8u; ks++) {
+        local const ushort *sp = xrot + row * 128u + ks * 16u + (lane & 3u) * 4u;
+        ulong woff = ((ulong)ks * 64u + row_base + row) * 8u + quad;
+        dstp[woff] = (uint)sp[0] | ((uint)sp[1] << 16u);
+        dstp[woff + 1u] = (uint)sp[2] | ((uint)sp[3] << 16u);
+    }
+}
+
+// Run one tile through the 32-row epilogue window.
+__attribute__((always_inline)) static inline void
+pre_post_pair(float8 acc[2][2], local uint *slm, uint turned, uint post, float cap,
+              uint nr, uint row0, uint rid0, ulong slot, uint n, uint nblk, uint ob,
+              uint raw, uint col_lane, global const float *sv, global const float *extra,
+              global const float *aux, global float *out) {
+    local float *out_s = (local float *)slm;
+    local ushort *xrot = (local ushort *)(slm + XROT_OFF);
+    local uint *sm_rids = slm + RID_OFF;
+    local float *sm_wts = (local float *)(slm + WTS_OFF);
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    uint sg_r = (sg / 4u) * 16u;
+    uint sg_c = (sg % 4u) * 32u;
+    bool mix_out = (post & PTR_MIX_OUT) != 0u;
+    bool rot_out = (post & PTR_ROT_OUT) != 0u;
+    bool tile_out = (post & PTR_TILE_OUT) != 0u;
+    bool tile_extra = (post & PTR_TILE_EXTRA) != 0u;
+    bool out_bf = (post & PTR_OUT_BF16) != 0u;
+    uint post_op = post & PTR_OP_MASK;
+
+    (void)turned;
+#if PRE_PLAIN
+    {
+        bool ex_bf = (post & PTR_OTHER_BF16) != 0u;
+#pragma unroll
+        for (uint mi = 0u; mi < 2u; mi++) {
+#pragma unroll
+            for (uint ni = 0u; ni < 2u; ni++) {
+                uint col = (ob << 7u) + sg_c + ni * 16u + lane;
+#pragma unroll
+                for (uint r = 0u; r < 8u; r++) {
+                    uint row = sg_r + mi * 8u + r;
+                    if (row < nr) {
+                        uint row_id = tile_out ? (row0 + row) : sm_rids[rid0 + row];
+                        float v = acc[mi][ni][r];
+                        // A gated post-op scales by the broadcast vector.
+                        if (post_op == 1u) v *= tloadf(extra, (ulong)col, ex_bf);
+                        tstoref(out, (ulong)row_id * n + col, v, out_bf);
+                    }
+                }
+            }
+        }
+        return;
+    }
+#else
+    uint hown = sg / 8u;
+    global const float *svp = sv + (ulong)raw * n + col_lane;
+    global uint *dstp = (global uint *)out + (slot * nblk + ob) * PRE_FRAG;
+    for (uint h = 0u; h < 2u && (h == 0u || rot_out || nr > PRE_HALF_ROWS); h++) {
+        uint base = h * PRE_HALF_ROWS;
+        if (hown == h) {
+#pragma unroll
+            for (uint mi = 0u; mi < 2u; mi++) {
+#pragma unroll
+                for (uint ni = 0u; ni < 2u; ni++) {
+                    uint col = sg_c + ni * 16u + lane;
+#pragma unroll
+                    for (uint r = 0u; r < 8u; r++) {
+                        out_s[(sg_r + mi * 8u + r - base) * 128u + col] = acc[mi][ni][r];
+                    }
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (hown == h) {
+            for (uint j = 0u; j < 4u; j++) {
+                uint r = sg * 4u + j;
+                float v[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                if (r < nr) {
+#pragma unroll
+                    for (uint i = 0u; i < 8u; i++) {
+                        v[i] = out_s[(r - base) * 128u + lane + 16u * i];
+                    }
+                    wht128_simd16(v, T_INV_SQRT128);
+#pragma unroll
+                    for (uint i = 0u; i < 8u; i++) v[i] *= svp[16u * i];
+                    if (post_op != 0u) {
+                        bool uses_extra = post_op == 1u || post_op == 2u || post_op == 4u ||
+                                          post_op == 7u;
+                        global const float *exv = 0;
+                        if (uses_extra) {
+                            uint ex_row = tile_extra ? (row0 + r) : sm_rids[rid0 + r];
+                            exv = extra + (ulong)ex_row * n + col_lane;
+                        }
+                        if (post_op == 1u) {
+#pragma unroll
+                            for (uint i = 0u; i < 8u; i++) v[i] *= exv[16u * i];
+                        } else if (post_op == 2u) {
+#pragma unroll
+                            for (uint i = 0u; i < 8u; i++) {
+                                float xv = v[i];
+                                v[i] = (xv / (1.0f + exp(-xv))) * exv[16u * i];
+                            }
+                        } else if (post_op == 3u) {
+                            float inv = 1.0f / cap;
+#pragma unroll
+                            for (uint i = 0u; i < 8u; i++) v[i] = cap * tanh(v[i] * inv);
+                        } else if (post_op == 4u) {
+                            float inv = 1.0f / cap;
+#pragma unroll
+                            for (uint i = 0u; i < 8u; i++) {
+                                float hh = (cap * tanh(v[i] * inv)) * 0.5f;
+                                v[i] = (hh + hh * tanh(0.5f * v[i])) * exv[16u * i];
+                            }
+                        } else if (post_op == 5u) {
+#pragma unroll
+                            for (uint i = 0u; i < 8u; i++) {
+                                float rel = fmax(v[i], 0.0f);
+                                v[i] = rel * rel;
+                            }
+                        } else if (post_op == 6u) {
+#pragma unroll
+                            for (uint i = 0u; i < 8u; i++) v[i] = fmin(fmax(v[i], -cap), cap);
+                        } else if (post_op == 7u) {
+#pragma unroll
+                            for (uint i = 0u; i < 8u; i++) {
+                                float g = fmin(v[i], cap);
+                                v[i] = (g / (1.0f + exp(-g))) * exv[16u * i];
+                            }
+                        }
+                    }
+                }
+                if (rot_out) {
+                    if (r < nr) {
+                        global const float *su_np = aux + (ulong)raw * n + col_lane;
+#pragma unroll
+                        for (uint i = 0u; i < 8u; i++) v[i] *= su_np[16u * i];
+                        wht128_simd16(v, T_INV_SQRT128);
+                    }
+#pragma unroll
+                    for (uint i = 0u; i < 8u; i++) {
+                        xrot[(r - base) * 128u + lane + 16u * i] = f2bf(v[i]);
+                    }
+                } else if (r < nr) {
+                    if (mix_out) {
+                        float wtv = sm_wts[rid0 + r];
+                        global float *dst = out + (ulong)sm_rids[rid0 + r] * n + col_lane;
+#pragma unroll
+                        for (uint i = 0u; i < 8u; i++) mix_add_f32(dst + 16u * i, v[i] * wtv);
+                    } else {
+                        uint row_id = tile_out ? (row0 + r) : sm_rids[rid0 + r];
+                        ulong obase = (ulong)row_id * n + col_lane;
+#pragma unroll
+                        for (uint i = 0u; i < 8u; i++) {
+                            tstoref(out, obase + 16u * i, v[i], out_bf);
+                        }
+                    }
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (rot_out) {
+            if (sg < 8u) pre_rot_repack(xrot, dstp, base);
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+#endif
+}
+
 // DPAS BF16 trellis MMA plus picked_post epilogue.
 __attribute__((intel_reqd_sub_group_size(16)))
 __attribute__((reqd_work_group_size(256, 1, 1)))
@@ -531,6 +770,9 @@ kernel void INTEL_TRELLIS_PTR_PRE(global const float *xpre_f, global const uchar
     uint ob = get_group_id(0);
     uint t = get_group_id(1);
     uint num_t, max_t, b, off, nr;
+#if PRE_PAIR
+    uint nr1;
+#endif
     global const uint *rids;
 #if defined(INTEL_TRELLIS_DENSE)
     num_t = (rows + MM_BM - 1u) / MM_BM;
@@ -544,22 +786,37 @@ kernel void INTEL_TRELLIS_PTR_PRE(global const float *xpre_f, global const uchar
     num_t = meta[0];
     // Grid.y runs to max_t, so guard before the entry read.
     if (ob >= nblk || t >= num_t) return;
+  #if PRE_PAIR
+    uint max_p = min(rows, rows / (2u * MM_BM) + count + 1u);
+    max_t = 2u * max_p;
+    b = meta[1u + 4u * t];
+    off = meta[2u + 4u * t];
+    nr = meta[3u + 4u * t];
+    nr1 = meta[4u + 4u * t];
+    rids = meta + 1u + 4u * max_p + off;
+  #else
     max_t = min(rows, (rows / MM_BM) + count + 1u);
     b = meta[1u + 3u * t];
     off = meta[2u + 3u * t];
     nr = meta[3u + 3u * t];
     rids = meta + 1u + 3u * max_t + off;
+  #endif
 #endif
     uint k_top = (post >> PTR_KTOP_SHIFT) & 0xFFFFu;
     uint col_lane = (ob << 7) + lane;
+#if PRE_PAIR
+    uint nrp = nr + nr1;
+#else
+    uint nrp = nr;
+#endif
 
     if (b >= count) {
         // Exhausted expert: zero its rows.
         if ((post & (PTR_ROT_OUT | PTR_MIX_OUT)) != 0u) return;
-        if (tid < nr) sm_rids[tid] = rids[tid];
+        if (tid < nrp) sm_rids[tid] = rids[tid];
         barrier(CLK_LOCAL_MEM_FENCE);
         uint colz = (ob << 7) + (tid & 127u);
-        for (uint r = tid >> 7u; r < nr; r += 2u) {
+        for (uint r = tid >> 7u; r < nrp; r += 2u) {
             tstoref(out, (ulong)sm_rids[r] * n + colz, 0.0f,
                     (post & PTR_OUT_BF16) != 0u);
         }
@@ -581,17 +838,7 @@ kernel void INTEL_TRELLIS_PTR_PRE(global const float *xpre_f, global const uchar
     bool tile_out = (post & PTR_TILE_OUT) != 0u;
     bool tile_extra = (post & PTR_TILE_EXTRA) != 0u;
     uint post_op = post & PTR_OP_MASK;
-    // Ops 1, 2, 4 and 7 read `extra`.
     bool ex_ops = post_op == 1u || post_op == 2u || post_op == 4u || post_op == 7u;
-    // Row ids reach SLM unless tiles index `extra`.
-    if ((!tile_out || (ex_ops && !tile_extra)) && (!rot_out || !tile_extra)) {
-        if (tid < nr) {
-            uint rid = rids[tid];
-            sm_rids[tid] = mix_out ? (rid / k_top) : rid;
-            if (mix_out) sm_wts[tid] = aux[rid];
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-    }
 
     uint side = *(global const uint *)(w + 8u);
     bool input_side = (side & T_SIDE_MASK) == T_INPUT_SIDE;
@@ -612,168 +859,88 @@ kernel void INTEL_TRELLIS_PTR_PRE(global const float *xpre_f, global const uchar
 #pragma unroll
         for (uint ni = 0u; ni < 2u; ni++) acc[mi][ni] = (float8)(0.0f);
     }
+#if PRE_PAIR
+    float8 acc1[2][2];
+#pragma unroll
+    for (uint mi = 0u; mi < 2u; mi++) {
+#pragma unroll
+        for (uint ni = 0u; ni < 2u; ni++) acc1[mi][ni] = (float8)(0.0f);
+    }
+#endif
 
     uint nw[8];
     blk_load_k2(gb, tid, ek, nw);
     blk_store_k2(nw, tid, ek, wt);
     // B0: publish block 0 weights before the first tile stages.
     barrier(CLK_LOCAL_MEM_FENCE);
-    uint buf = 0u;
     for (uint c0 = 0u; c0 < blk_total; c0++) {
+#if PRE_PAIR
+        ulong abase = ((ulong)(2u * t) * blk_total + c0) * PRE_FRAG;
+        ulong abase1 = abase + (ulong)blk_total * PRE_FRAG;
+#else
         ulong abase = ((ulong)t * blk_total + c0) * PRE_FRAG;
-        // B1: A/B for K 0..63, plus the next block's weights.
-        if (c0 + 1u < blk_total) {
-            prefetch((const __global char *)(gb + sG), 1);
-            blk_load_k2(gb + sG, tid, ek, nw);
-            blk_store_k2(nw, tid, ek, wt + (buf ^ 1u) * WT_HALF);
-        }
+#endif
+        if (c0 + 1u < blk_total) prefetch((const __global char *)(gb + sG), 1);
+        // B1: A/B for K 0..63 off this block's weight window.
         stage_a_x(sa, xpre + abase, tid);
-        stage_b_trellis(sb, wt + buf * WT_HALF, 0u, tid, ek);
+        stage_b_trellis(sb, wt, 0u, tid, ek);
         barrier(CLK_LOCAL_MEM_FENCE);
         pre_mma(acc, sa, sb, sg_r, sg_c, sg_nb);
         // B2: A/B reads for K 0..63 are done.
         barrier(CLK_LOCAL_MEM_FENCE);
+#if PRE_PAIR
+        if (nr1 > 0u) {
+            stage_a_x(sa, xpre + abase1, tid);
+            barrier(CLK_LOCAL_MEM_FENCE);
+            pre_mma(acc1, sa, sb, sg_r, sg_c, sg_nb);
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+#endif
         // B3: the second 64-K half.
         stage_a_x(sa, xpre + abase + 2048ul, tid);
-        stage_b_trellis(sb, wt + buf * WT_HALF, 4u, tid, ek);
+        stage_b_trellis(sb, wt, 4u, tid, ek);
         barrier(CLK_LOCAL_MEM_FENCE);
         pre_mma(acc, sa, sb, sg_r, sg_c, sg_nb);
-        // B4: closes every read of sa, sb and wt[buf].
+        // B4: closes every read of sa, sb and wt.
         barrier(CLK_LOCAL_MEM_FENCE);
-        gb += sG;
-        buf ^= 1u;
-    }
-
-    if (turned == 0u) {
-        bool out_bf = (post & PTR_OUT_BF16) != 0u;
-        bool ex_bf = (post & PTR_OTHER_BF16) != 0u;
-#pragma unroll
-        for (uint mi = 0u; mi < 2u; mi++) {
-#pragma unroll
-            for (uint ni = 0u; ni < 2u; ni++) {
-                uint col = (ob << 7u) + sg_c + ni * 16u + lane;
-#pragma unroll
-                for (uint r = 0u; r < 8u; r++) {
-                    uint row = sg_r + mi * 8u + r;
-                    if (row < nr) {
-                        uint row_id = tile_out ? (off + row) : sm_rids[row];
-                        float v = acc[mi][ni][r];
-                        // A gated post-op scales by the broadcast vector.
-                        if (post_op == 1u) v *= tloadf(extra, (ulong)col, ex_bf);
-                        tstoref(out, (ulong)row_id * n + col, v, out_bf);
-                    }
-                }
-            }
-        }
-        return;
-    }
-
-    local float *out_s = (local float *)slm;
-#pragma unroll
-    for (uint mi = 0u; mi < 2u; mi++) {
-#pragma unroll
-        for (uint ni = 0u; ni < 2u; ni++) {
-            uint col = sg_c + ni * 16u + lane;
-#pragma unroll
-            for (uint r = 0u; r < 8u; r++) {
-                out_s[(sg_r + mi * 8u + r) * 128u + col] = acc[mi][ni][r];
-            }
-        }
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    local ushort *xrot = (local ushort *)(slm + XROT_OFF);
-    global const float *svp = sv + (ulong)raw * n + col_lane;
-    for (uint j = 0u; j < 4u; j++) {
-        uint r = sg * 4u + j;
-        float v[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        if (r < nr) {
-#pragma unroll
-            for (uint i = 0u; i < 8u; i++) v[i] = out_s[r * 128u + lane + 16u * i];
-            wht128_simd16(v, T_INV_SQRT128);
-#pragma unroll
-            for (uint i = 0u; i < 8u; i++) v[i] *= svp[16u * i];
-            if (ex_ops) {
-                uint ex_row = tile_extra ? (off + r) : sm_rids[r];
-                global const float *exv = extra + (ulong)ex_row * n + col_lane;
-                if (post_op == 1u) {
-#pragma unroll
-                    for (uint i = 0u; i < 8u; i++) v[i] *= exv[16u * i];
-                } else if (post_op == 2u) {
-#pragma unroll
-                    for (uint i = 0u; i < 8u; i++) {
-                        float xv = v[i];
-                        v[i] = (xv / (1.0f + exp(-xv))) * exv[16u * i];
-                    }
-                } else if (post_op == 4u) {
-                    float inv = 1.0f / cap;
-#pragma unroll
-                    for (uint i = 0u; i < 8u; i++) {
-                        float h = (cap * tanh(v[i] * inv)) * 0.5f;
-                        v[i] = (h + h * tanh(0.5f * v[i])) * exv[16u * i];
-                    }
-                } else {
-#pragma unroll
-                    for (uint i = 0u; i < 8u; i++) {
-                        float g = fmin(v[i], cap);
-                        v[i] = (g / (1.0f + exp(-g))) * exv[16u * i];
-                    }
-                }
-            } else if (post_op == 3u) {
-                float inv = 1.0f / cap;
-#pragma unroll
-                for (uint i = 0u; i < 8u; i++) v[i] = cap * tanh(v[i] * inv);
-            } else if (post_op == 5u) {
-#pragma unroll
-                for (uint i = 0u; i < 8u; i++) {
-                    float rel = fmax(v[i], 0.0f);
-                    v[i] = rel * rel;
-                }
-            } else if (post_op == 6u) {
-#pragma unroll
-                for (uint i = 0u; i < 8u; i++) v[i] = fmin(fmax(v[i], -cap), cap);
-            }
-        }
-        if (rot_out) {
-            if (r < nr) {
-                global const float *su_np = aux + (ulong)raw * n + col_lane;
-#pragma unroll
-                for (uint i = 0u; i < 8u; i++) v[i] *= su_np[16u * i];
-                wht128_simd16(v, T_INV_SQRT128);
-            }
-#pragma unroll
-            for (uint i = 0u; i < 8u; i++) {
-                xrot[r * 128u + lane + 16u * i] = f2bf(v[i]);
-            }
+#if PRE_PAIR
+        if (nr1 > 0u) {
+            stage_a_x(sa, xpre + abase1 + 2048ul, tid);
             barrier(CLK_LOCAL_MEM_FENCE);
-        } else if (r < nr) {
-            if (mix_out) {
-                float wtv = sm_wts[r];
-                global float *dst = out + (ulong)sm_rids[r] * n + col_lane;
-#pragma unroll
-                for (uint i = 0u; i < 8u; i++) mix_add_f32(dst + 16u * i, v[i] * wtv);
-            } else {
-                uint row_id = tile_out ? (off + r) : sm_rids[r];
-                ulong base = (ulong)row_id * n + col_lane;
-                bool out_bf = (post & PTR_OUT_BF16) != 0u;
-#pragma unroll
-                for (uint i = 0u; i < 8u; i++) tstoref(out, base + 16u * i, v[i], out_bf);
-            }
+            pre_mma(acc1, sa, sb, sg_r, sg_c, sg_nb);
+            barrier(CLK_LOCAL_MEM_FENCE);
         }
+#endif
+        if (c0 + 1u < blk_total) {
+            blk_load_k2(gb + sG, tid, ek, nw);
+            blk_store_k2(nw, tid, ek, wt);
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        gb += sG;
     }
-    if (rot_out) {
+
+    // Load row ids and mix weights into freed SLM.
+    bool need_extra_ids = !tile_extra && ex_ops;
+    if ((!tile_out && !rot_out) || need_extra_ids) {
+        if (tid < nrp) {
+            uint rid = rids[tid];
+            sm_rids[tid] = mix_out ? (rid / k_top) : rid;
+            if (mix_out) sm_wts[tid] = aux[rid];
+        }
         barrier(CLK_LOCAL_MEM_FENCE);
-        global uint *dstp = (global uint *)out + ((ulong)t * nblk + ob) * PRE_FRAG;
-        uint row = sg * 4u + (lane >> 2u);
-        uint quad = (lane & 3u) << 1u;
-#pragma unroll
-        for (uint ks = 0u; ks < 8u; ks++) {
-            local const ushort *sp = xrot + row * 128u + ks * 16u + (lane & 3u) * 4u;
-            ulong woff = ((ulong)ks * 64u + row) * 8u + quad;
-            dstp[woff] = (uint)sp[0] | ((uint)sp[1] << 16u);
-            dstp[woff + 1u] = (uint)sp[2] | ((uint)sp[3] << 16u);
-        }
     }
+
+#if PRE_PAIR
+    pre_post_pair(acc, slm, turned, post, cap, nr, off, 0u, 2ul * t, n, nblk, ob,
+                  raw, col_lane, sv, extra, aux, out);
+    if (nr1 > 0u) {
+        pre_post_pair(acc1, slm, turned, post, cap, nr1, off + nr, nr, 2ul * t + 1ul,
+                      n, nblk, ob, raw, col_lane, sv, extra, aux, out);
+    }
+#else
+    pre_post_pair(acc, slm, turned, post, cap, nr, off, 0u, (ulong)t, n, nblk, ob,
+                  raw, col_lane, sv, extra, aux, out);
+#endif
 }
 
 // Weighted sum of per-expert partials into token outputs.
