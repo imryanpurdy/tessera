@@ -162,6 +162,7 @@ fn group_index_cuda_parity() {
         (HEADS, BF16_FORM, 0.99),
         (32, BF16_FORM, 0.99),
         (HEADS, FP8_FORM, 0.95),
+        (32, FP8_FORM, 0.95),
     ] {
         check_group_index_parity(heads, kept_form, min_overlap);
     }
