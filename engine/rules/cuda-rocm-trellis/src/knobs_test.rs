@@ -206,6 +206,12 @@ fn scoped_trellis_knobs() {
                 gmr
             )
         );
+        if chip == "sm_120" {
+            assert_eq!(
+                (dm.max_rows(), dm.max_rows_per_expert(), dm.group_min_rows()),
+                (32, 2, 2)
+            );
+        }
         if chip == "sm_121" {
             assert_eq!(
                 (

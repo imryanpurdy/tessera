@@ -111,17 +111,31 @@ fn decode_moe_selection() {
     assert_ne!(p1.order(), Order::Any);
     assert!(!explain(&g, 0, &[(Rows, 1)], &dev).unwrap().has_fallbacks());
 
-    // Ungrouped for rows=2..3, grouped for rows=4..8.
+    // sm_120 groups at rows>=2 up to max_rows=32.
     for m in [2u64, 3, 4, 5, 8] {
-        let want = if m < 4 { &k3_u[..] } else { &k3_g[..] };
         let p = low(&g, m, &dev);
         assert_eq!(
             (plan_entries(&p), p.steps.len()),
-            (want.to_vec(), want.len()),
+            (k3_g.to_vec(), k3_g.len()),
             "m={m}"
         );
     }
-    assert!(plan_entries(&low(&g, 9, &dev)).is_empty());
+    assert_eq!(plan_entries(&low(&g, 9, &dev)), k3_g);
+    assert!(plan_entries(&low(&g, 33, &dev)).is_empty());
+
+    // sm_90 stays ungrouped for rows=2..3, max_rows=8.
+    let mut d90 = dev.clone();
+    d90.platform.arch = "sm_90".into();
+    for m in [2u64, 3, 4, 5, 8] {
+        let want = if m < 4 { &k3_u[..] } else { &k3_g[..] };
+        let p = low(&g, m, &d90);
+        assert_eq!(
+            (plan_entries(&p), p.steps.len()),
+            (want.to_vec(), want.len()),
+            "sm_90 m={m}"
+        );
+    }
+    assert!(plan_entries(&low(&g, 9, &d90)).is_empty());
 
     let mut d121 = dev.clone();
     d121.platform.arch = "sm_121".into();
@@ -267,7 +281,7 @@ fn decode_moe_knobs() {
         (("group_min_rows", 2), 2, s_g),
         (("group_min_rows", 9), 8, s_u),
         (("dual_ob_min_rows", 1), 1, d_u),
-        (("dual_ob_min_rows", 2), 2, d_u),
+        (("dual_ob_min_rows", 2), 2, d_g),
         (("dual_ob_min_rows", 2), 4, d_g),
         (("compact_one", 0), 4, s_g),
         (("compact_one", 1), 4, s_g),
