@@ -125,16 +125,18 @@ fn conv_knobs_lower() {
     assert!(step(&gs, 2048, bad, "conv_span_cuda").is_none());
 
     // Short batches respect span_rows and conv_rows_cuda:min_blocks.
-    let (_, rwt) = src(&gsh, 32, &["conv_rows_cuda:min_blocks=4"], "conv_rows_cuda");
+    assert!(step(&gsh, 28, &[], "conv_span_cuda").is_some());
+    assert!(step(&gsh, 24, &[], "conv_span_cuda").is_none());
+    let (_, rwt) = src(&gsh, 24, &["conv_rows_cuda:min_blocks=4"], "conv_rows_cuda");
     assert!(rwt.contains("#define CC_ROWS_BLK 4"));
-    assert!(step(&gsh, 32, &["conv_span_cuda:span_rows=16"], "conv_span_cuda").is_some());
+    assert!(step(&gsh, 24, &["conv_span_cuda:span_rows=16"], "conv_span_cuda").is_some());
 
     // Scoped knobs honor plan Rows and chip, ignoring mismatches.
-    let s1 = "conv_span_cuda:span_rows=16,rows=32..32,chip=sm_121";
-    let s2 = "conv_span_cuda:span_rows=16,rows=32..32,chip=sm_120";
-    assert!(step(&gsh, 32, &[s1], "conv_span_cuda").is_some());
-    assert!(step(&gsh, 24, &[s1], "conv_span_cuda").is_none());
-    assert!(step(&gsh, 32, &[s2], "conv_span_cuda").is_none());
+    let s1 = "conv_span_cuda:span_rows=16,rows=24..24,chip=sm_121";
+    let s2 = "conv_span_cuda:span_rows=16,rows=24..24,chip=sm_120";
+    assert!(step(&gsh, 24, &[s1], "conv_span_cuda").is_some());
+    assert!(step(&gsh, 16, &[s1], "conv_span_cuda").is_none());
+    assert!(step(&gsh, 24, &[s2], "conv_span_cuda").is_none());
     let has = |g, r, sp, nm, def| {
         cuda_src(step(g, r, &[sp], nm).unwrap().kernel.source())
             .1
@@ -156,12 +158,12 @@ fn conv_knobs_lower() {
         "conv_span_cuda",
         "#define CC_SPAN_BLK 4"
     ));
-    let r1 = "conv_rows_cuda:min_blocks=4,rows=32..32,chip=sm_121";
+    let r1 = "conv_rows_cuda:min_blocks=4,rows=24..24,chip=sm_121";
     let r2 = "conv_rows_cuda:min_blocks=4,rows=16..16,chip=sm_121";
-    assert!(has(&gsh, 32, r1, "conv_rows_cuda", "#define CC_ROWS_BLK 4"));
+    assert!(has(&gsh, 24, r1, "conv_rows_cuda", "#define CC_ROWS_BLK 4"));
     assert!(!has(
         &gsh,
-        32,
+        24,
         r2,
         "conv_rows_cuda",
         "#define CC_ROWS_BLK 4"

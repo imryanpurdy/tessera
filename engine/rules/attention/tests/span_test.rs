@@ -261,7 +261,12 @@ fn cuda_conv_parity() {
             let weights = static_w.as_slice();
             let want = run_kept(&g, weights, &mut store, 0, &inputs).unwrap();
             let plan = lower(&g, 0, &sizes(at.len()), &dev).unwrap();
-            let want_name = match (at.len() >= 65, w_bf16) {
+            let span_rows = if dev.platform.arch == "sm_121" {
+                28
+            } else {
+                65
+            };
+            let want_name = match (at.len() >= span_rows, w_bf16) {
                 (true, true) => "conv_span_cuda_bf16",
                 (true, false) => "conv_span_cuda",
                 (false, true) => "conv_rows_cuda_bf16",

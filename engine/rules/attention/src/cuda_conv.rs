@@ -24,6 +24,7 @@ const ROWS_SMEM: usize = 576;
 tessera_registry::knob_table! {
     kernel "conv_span_cuda" as SpanTune;
     span_rows = SPAN_ROWS, knob 1..=65;
+    span_rows = 28, chip "sm_121";
     warps = DEFAULT_WARPS, knob 1..=16;
     rtile = RTILE, knob 4..=64;
     min_blocks, knob 1..=16, unset;
