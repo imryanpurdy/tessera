@@ -75,6 +75,13 @@ fn cuda_epi_selection() {
     for (k, n) in [(2048, 8192), (2048, 4096), (4096, 2048), (2048, 512)] {
         check_ent(k, n, 2048, None, false, false, &d86, wide);
     }
+    let gb10 = cuda_plat("sm_121", 48, 273e9, 99 * 1024);
+    let d121 = Device::default()
+        .on(gb10)
+        .pinned(Pins::default().pin("w", BF16_FORM));
+    check_ent(6144, 128, 4096, None, false, true, &d121, wide);
+    check_ent(6144, 256, 4096, None, false, true, &d121, wide);
+    check_ent(6144, 512, 4096, None, false, true, &d121, big);
 }
 #[test]
 fn cuda_epi_gpu_parity() {

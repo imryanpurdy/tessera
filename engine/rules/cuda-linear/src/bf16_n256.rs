@@ -37,6 +37,8 @@ tessera_registry::knob_table! {
     kernel "cuda_mm_bf16_n256" as Bf16N256Tune;
     evict, knob 0..=1, unset;
     min_rows = MIN_ROWS, knob 16..=4096;
+    bf16_max_rows = MAX_M, knob 256..=4_294_967_167;
+    bf16_max_rows = 6144, chip "sm_121";
     min_n = MIN_N, knob 16..=256;
     max_n_tile = MAX_N_TILE, knob 16..=256;
     target_groups = TARGET_GROUPS, knob 1..=1024;
@@ -210,6 +212,9 @@ fn pick_site_for<const TARGET: usize>(tree: &Tree, mat: T) -> Option<Bf16N256Sit
         chip: &tree.chip,
     };
     let tune = Bf16N256Tune::at(&tree.knobs, target);
+    if b.x_bf16 && b.n == MAX_N_TILE && b.m > tune.bf16_max_rows() {
+        return None;
+    }
     let base_ks = pick_sk(b.m, b.n, b.k, tune.target_groups());
     let ks = if TARGET == 0 {
         base_ks

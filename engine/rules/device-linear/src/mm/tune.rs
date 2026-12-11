@@ -25,6 +25,10 @@ tessera_registry::knob_table! {
     bf64_min_blocks, knob 1..=3, unset;
     bf128_min_blocks, knob 1..=2, unset;
     bf128x128_min_blocks, knob 1..=2, unset;
+    bf128_min_n = 256, knob 128..=1024;
+    bf128_min_n = 128, chip "sm_121";
+    bf128x128_min_n = 256, knob 128..=4096;
+    bf128x128_min_n = 384, chip "sm_121";
 }
 
 tessera_registry::knob_table! {

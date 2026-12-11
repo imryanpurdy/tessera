@@ -93,38 +93,42 @@ impl MmKind {
         }
     }
 
-    fn entry(self) -> &'static str {
+    fn entry_blk(self) -> (&'static str, &'static str) {
         use MmKind::*;
         match self {
-            Bf16 => "tessera_mm_bf16",
-            Bf16Split => "tessera_mm_bf16_ks2",
-            Bf16SplitK => "tessera_mm_bf16_sk",
-            Bf16Tall => "tessera_mm_bf64",
-            Bf16TallSplit => "tessera_mm_bf64_sk",
-            Bf16Wide => "tessera_mm_bf128",
-            Bf16Big => "tessera_mm_bf128x128",
-            Mxint8 => "tessera_mm_mxi8",
-            Mxint8Split => "tessera_mm_mxi8_sk",
-            Mxint8Big => "tessera_mm_mxi8_128",
-            Mxfp8 => "tessera_mm_mxfp8_r8",
-            Mxfp8Split => "tessera_mm_mxfp8_r8_sk",
-            Mxfp8Wide => "tessera_mm_mxfp8_r16",
-            Mxfp8WideSplit => "tessera_mm_mxfp8_r16_sk",
-            Mxfp8Mid => "tessera_mm_mxfp8_r32",
-            Mxfp8MidSplit => "tessera_mm_mxfp8_r32_sk",
-            Mxfp8Tall => "tessera_mm_mxfp8_r64",
-            Mxfp8TallSplit => "tessera_mm_mxfp8_r64_sk",
-            Mxfp8TallDbuf => "tessera_mm_mxfp8_r64_dbuf",
-            Mxfp8TallDbufSplit => "tessera_mm_mxfp8_r64_dbuf_sk",
-            Int4 => "tessera_mm_int4_r8",
-            Int4Split => "tessera_mm_int4_r8_sk",
-            Int4Wide => "tessera_mm_int4_r16",
-            Int4WideSplit => "tessera_mm_int4_r16_sk",
-            Int4Tall => "tessera_mm_int4_r64",
-            Int4TallSplit => "tessera_mm_int4_r64_sk",
-            F32Narrow => "tessera_mm_f32_narrow",
-            Bf16Narrow => "tessera_mm_bf16_narrow",
+            Bf16 => ("tessera_mm_bf16", "MM_BF16_BLK"),
+            Bf16Split => ("tessera_mm_bf16_ks2", "MM_BF16_KS2_BLK"),
+            Bf16SplitK => ("tessera_mm_bf16_sk", "MM_BF16_SK_BLK"),
+            Bf16Tall => ("tessera_mm_bf64", "MM_BF64_BLK"),
+            Bf16TallSplit => ("tessera_mm_bf64_sk", "MM_BF64_SK_BLK"),
+            Bf16Wide => ("tessera_mm_bf128", "MM_BF128_BLK"),
+            Bf16Big => ("tessera_mm_bf128x128", "MM_BF128X128_BLK"),
+            Mxint8 => ("tessera_mm_mxi8", "MM_MXI8_BLK"),
+            Mxint8Split => ("tessera_mm_mxi8_sk", "MM_MXI8_SK_BLK"),
+            Mxint8Big => ("tessera_mm_mxi8_128", "MM_MXI8_BIG_BLK"),
+            Mxfp8 => ("tessera_mm_mxfp8_r8", "MM_MX_R8_BLK"),
+            Mxfp8Split => ("tessera_mm_mxfp8_r8_sk", "MM_MX_R8_SK_BLK"),
+            Mxfp8Wide => ("tessera_mm_mxfp8_r16", "MM_MX_R16_BLK"),
+            Mxfp8WideSplit => ("tessera_mm_mxfp8_r16_sk", "MM_MX_R16_SK_BLK"),
+            Mxfp8Mid => ("tessera_mm_mxfp8_r32", "MM_MX_R32_BLK"),
+            Mxfp8MidSplit => ("tessera_mm_mxfp8_r32_sk", "MM_MX_R32_SK_BLK"),
+            Mxfp8Tall => ("tessera_mm_mxfp8_r64", "MM_MX_R64_BLK"),
+            Mxfp8TallSplit => ("tessera_mm_mxfp8_r64_sk", "MM_MX_R64_SK_BLK"),
+            Mxfp8TallDbuf => ("tessera_mm_mxfp8_r64_dbuf", "MM_MX_R64_DBUF_BLK"),
+            Mxfp8TallDbufSplit => ("tessera_mm_mxfp8_r64_dbuf_sk", "MM_MX_R64_DBUF_SK_BLK"),
+            Int4 => ("tessera_mm_int4_r8", "MM_I4_R8_BLK"),
+            Int4Split => ("tessera_mm_int4_r8_sk", "MM_I4_R8_SK_BLK"),
+            Int4Wide => ("tessera_mm_int4_r16", "MM_I4_R16_BLK"),
+            Int4WideSplit => ("tessera_mm_int4_r16_sk", "MM_I4_R16_SK_BLK"),
+            Int4Tall => ("tessera_mm_int4_r64", "MM_I4_R64_BLK"),
+            Int4TallSplit => ("tessera_mm_int4_r64_sk", "MM_I4_R64_SK_BLK"),
+            F32Narrow => ("tessera_mm_f32_narrow", "MM_F32_NARROW_BLK"),
+            Bf16Narrow => ("tessera_mm_bf16_narrow", "MM_BF16_NARROW_BLK"),
         }
+    }
+
+    fn entry(self) -> &'static str {
+        self.entry_blk().0
     }
 
     fn in_bf16_mm(self) -> bool {
@@ -164,7 +168,7 @@ impl MmKind {
         rms_eps: Option<f32>,
         form: &dyn Stored,
     ) -> tessera_lower::Source {
-        let blk_def = blk.map(|v| (mm_blk_def(self), v as usize));
+        let blk_def = blk.map(|v| (self.entry_blk().1, v as usize));
         if self.in_bf16_mm() {
             let mut defs = io_defs(blk_def, xb, yb, ob);
             if w_f16 {
@@ -328,40 +332,6 @@ impl MmKind {
     fn is_fused_split(self) -> bool {
         use MmKind::*;
         matches!(self, Mxfp8Split | Mxfp8WideSplit | Mxfp8MidSplit)
-    }
-}
-
-fn mm_blk_def(kind: MmKind) -> &'static str {
-    use MmKind::*;
-    match kind {
-        Bf16 => "MM_BF16_BLK",
-        Bf16Split => "MM_BF16_KS2_BLK",
-        Bf16SplitK => "MM_BF16_SK_BLK",
-        Bf16Tall => "MM_BF64_BLK",
-        Bf16TallSplit => "MM_BF64_SK_BLK",
-        Bf16Wide => "MM_BF128_BLK",
-        Bf16Big => "MM_BF128X128_BLK",
-        Mxint8 => "MM_MXI8_BLK",
-        Mxint8Split => "MM_MXI8_SK_BLK",
-        Mxint8Big => "MM_MXI8_BIG_BLK",
-        Mxfp8 => "MM_MX_R8_BLK",
-        Mxfp8Split => "MM_MX_R8_SK_BLK",
-        Mxfp8Wide => "MM_MX_R16_BLK",
-        Mxfp8WideSplit => "MM_MX_R16_SK_BLK",
-        Mxfp8Mid => "MM_MX_R32_BLK",
-        Mxfp8MidSplit => "MM_MX_R32_SK_BLK",
-        Mxfp8Tall => "MM_MX_R64_BLK",
-        Mxfp8TallSplit => "MM_MX_R64_SK_BLK",
-        Mxfp8TallDbuf => "MM_MX_R64_DBUF_BLK",
-        Mxfp8TallDbufSplit => "MM_MX_R64_DBUF_SK_BLK",
-        Int4 => "MM_I4_R8_BLK",
-        Int4Split => "MM_I4_R8_SK_BLK",
-        Int4Wide => "MM_I4_R16_BLK",
-        Int4WideSplit => "MM_I4_R16_SK_BLK",
-        Int4Tall => "MM_I4_R64_BLK",
-        Int4TallSplit => "MM_I4_R64_SK_BLK",
-        F32Narrow => "MM_F32_NARROW_BLK",
-        Bf16Narrow => "MM_BF16_NARROW_BLK",
     }
 }
 
@@ -743,7 +713,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             let big = x_bf16
                 && n.is_multiple_of(16)
                 && m >= 256
-                && n >= 256
+                && n >= bf16_tune.bf128x128_min_n()
                 && m.div_ceil(128) * n.div_ceil(128) >= 48;
             let knd = match (ks > 1, big) {
                 (true, _) => MmKind::Bf16TallSplit,
@@ -929,11 +899,13 @@ pub(crate) fn propose_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 fn bf128_site(tree: &Tree, mat: T) -> Option<MmSite> {
     let mut site = mm_site(tree, mat)?;
+    let tune = Bf16Tune::at(&tree.knobs, crate::plan_target(tree, site.m));
+    let min_n = if site.x_bf16 { tune.bf128_min_n() } else { 512 };
     if !matches!(site.form.name(), "bf16" | "f16")
         || site.kind == MmKind::Bf16Big
         || !site.n.is_multiple_of(16)
         || site.m <= 64
-        || site.n < if site.x_bf16 { 256 } else { 512 }
+        || site.n < min_n
         || site.m.div_ceil(64) * site.n.div_ceil(128) < 32
     {
         return None;

@@ -232,6 +232,13 @@ fn bf16_knobs() {
     };
     assert!(!has(64, 256, &[]) && has(64, 256, &["min_rows=64"]));
     assert!(has(260, 128, &["min_n=128"]) && !has(260, 256, &["max_n_tile=192"]));
+    let d_bf = bf_dev(gb10(), pins_bf(BF16_FORM, BF16_FORM), Compute::Bf16);
+    let g_8k = bf_graph(256, 6144, Epi::Plain, DType::Bf16);
+    let p_8k = lower(&g_8k, 0, &[(Rows, 8192)], &d_bf).unwrap();
+    assert_eq!(step_entry(&p_8k.steps[0]), "tessera_mm_bf128");
+    let d_ov = with_knobs(d_bf, N256, &["bf16_max_rows=8192"]);
+    let p_ov = lower(&g_8k, 0, &[(Rows, 8192)], &d_ov).unwrap();
+    assert_eq!(names(&p_ov), vec![N256]);
 }
 
 #[test]
