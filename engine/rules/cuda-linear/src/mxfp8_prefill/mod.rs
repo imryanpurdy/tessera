@@ -258,6 +258,8 @@ tessera_registry::knob_table! {
     inline_max_n = 1024, chip "sm_121";
     min_rows_256 = 385, chip "sm_121";
     wide_min_rows_128 = 385, chip "sm_121";
+    min_groups_128 = 192, chip "sm_120";
+    target_sk_groups = 376, chip "sm_120";
 }
 
 pub struct PrefillKnobs {
