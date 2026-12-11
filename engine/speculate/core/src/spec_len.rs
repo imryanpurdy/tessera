@@ -35,6 +35,27 @@ tessera_engine_settings::declare_metric!(
     ACCEPTED in SPEC = Counter "tessera:spec_accepted_tokens_total",
     "Draft tokens accepted by the target model."
 );
+macro_rules! spec_source {
+    ($s:ident = $sn:literal, $sh:literal; $d:ident = $dn:literal, $dh:literal; $a:ident = $an:literal, $ah:literal) => {
+        tessera_engine_settings::declare_metric!($s in SPEC = Counter $sn, $sh);
+        tessera_engine_settings::declare_metric!($d in SPEC = Counter $dn, $dh);
+        tessera_engine_settings::declare_metric!($a in SPEC = Counter $an, $ah);
+    };
+}
+spec_source!(
+    DRAFTER_STEPS = "tessera:spec_drafter_steps_total", "Verify steps with model-drafter tokens.";
+    DRAFTER_DRAFTED = "tessera:spec_drafter_draft_tokens_total", "Model-drafter tokens verified by the target model.";
+    DRAFTER_ACCEPTED = "tessera:spec_drafter_accepted_tokens_total", "Model-drafter tokens accepted by the target model."
+);
+spec_source!(
+    SUFFIX_STEPS = "tessera:spec_suffix_steps_total", "Verify steps with suffix-matched draft tokens.";
+    SUFFIX_DRAFTED = "tessera:spec_suffix_draft_tokens_total", "Suffix-matched draft tokens verified by the target model.";
+    SUFFIX_ACCEPTED = "tessera:spec_suffix_accepted_tokens_total", "Suffix-matched draft tokens accepted by the target model."
+);
+tessera_engine_settings::declare_metric!(
+    SUFFIX_BYPASS_STEPS in SPEC = Counter "tessera:spec_suffix_bypass_steps_total",
+    "Verify steps served purely by suffix bypass."
+);
 
 /// Speculative decoding telemetry for one generation call.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +95,26 @@ impl SpecStats {
         STEPS.add(1);
         DRAFTED.add(drafted as u64);
         ACCEPTED.add(accepted as u64);
+    }
+
+    /// Updates per-source Prometheus counters for one verify step.
+    pub fn record_source_metrics(
+        (drafter_n, drafter_acc): (usize, usize),
+        (suffix_n, suffix_acc): (usize, usize),
+    ) {
+        if drafter_n > 0 {
+            DRAFTER_STEPS.add(1);
+            DRAFTER_DRAFTED.add(drafter_n as u64);
+            DRAFTER_ACCEPTED.add(drafter_acc as u64);
+        }
+        if suffix_n > 0 {
+            SUFFIX_STEPS.add(1);
+            SUFFIX_DRAFTED.add(suffix_n as u64);
+            SUFFIX_ACCEPTED.add(suffix_acc as u64);
+            if drafter_n == 0 {
+                SUFFIX_BYPASS_STEPS.add(1);
+            }
+        }
     }
 
     /// Records one verify step, updates metrics, and sends `Event::Spec`.

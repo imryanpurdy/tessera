@@ -678,6 +678,20 @@ impl SuffixState {
         if self.suf_k > 0 { self.mtp_k.min(k) } else { k }
     }
 
+    /// Splits verified counts into drafter and suffix parts.
+    pub fn split_counts(&self, k: usize, accepted: usize) -> ((usize, usize), (usize, usize)) {
+        let acc = accepted.min(k);
+        if !self.cfg.on() || self.suf_k == 0 {
+            return ((k, acc), (0, 0));
+        }
+        if self.mtp_k == 0 {
+            return ((0, 0), (k, acc));
+        }
+        let dn = self.mtp_k.min(k);
+        let da = acc.min(dn);
+        ((dn, da), (k - dn, acc - da))
+    }
+
     /// Clears pending round counters while keeping adaptation across pause.
     pub fn reset_round(&mut self) {
         self.mtp_k = 0;

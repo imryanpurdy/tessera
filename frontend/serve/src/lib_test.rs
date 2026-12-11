@@ -111,6 +111,19 @@ fn metrics_text() {
     assert!(has("# TYPE tessera:spec_verify_steps_total counter"));
     assert!(has("# TYPE tessera:spec_draft_tokens_total counter"));
     assert!(has("# TYPE tessera:spec_accepted_tokens_total counter"));
+    assert!(has("# TYPE tessera:spec_drafter_steps_total counter"));
+    assert!(has(
+        "# TYPE tessera:spec_drafter_draft_tokens_total counter"
+    ));
+    assert!(has(
+        "# TYPE tessera:spec_drafter_accepted_tokens_total counter"
+    ));
+    assert!(has("# TYPE tessera:spec_suffix_steps_total counter"));
+    assert!(has("# TYPE tessera:spec_suffix_bypass_steps_total counter"));
+    assert!(has("# TYPE tessera:spec_suffix_draft_tokens_total counter"));
+    assert!(has(
+        "# TYPE tessera:spec_suffix_accepted_tokens_total counter"
+    ));
 }
 
 /// Speculative stats appear under `usage.speculative` on all endpoints.

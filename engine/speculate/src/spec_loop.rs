@@ -198,6 +198,15 @@ impl SoloDraft for DFlashCtx<'_> {
         self.dr.queue_ctx_pre(addr)
     }
 
+    fn split_spec(
+        &self,
+        st: &DFlashSuffix,
+        spec_n: usize,
+        spec_acc: usize,
+    ) -> ((usize, usize), (usize, usize)) {
+        st.suffix.split_counts(spec_n, spec_acc)
+    }
+
     fn on_chunk(
         &mut self,
         _: &mut dyn Hooks,

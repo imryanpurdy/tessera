@@ -113,6 +113,15 @@ struct MtpState {
 impl SoloDraft for MtpSolo<'_> {
     type State = MtpState;
 
+    fn split_spec(
+        &self,
+        st: &MtpState,
+        spec_n: usize,
+        spec_acc: usize,
+    ) -> ((usize, usize), (usize, usize)) {
+        st.suffix.split_counts(spec_n, spec_acc)
+    }
+
     fn on_chunk(
         &mut self,
         target: &mut dyn Hooks,

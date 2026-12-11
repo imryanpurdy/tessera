@@ -280,6 +280,16 @@ pub(crate) trait SoloDraft {
     fn on_taps(&mut self, _addr: u64) -> Result<(), Error> {
         Ok(())
     }
+
+    /// Splits verified counts into drafter and suffix parts.
+    fn split_spec(
+        &self,
+        _state: &Self::State,
+        spec_n: usize,
+        spec_acc: usize,
+    ) -> ((usize, usize), (usize, usize)) {
+        ((spec_n, spec_acc), (0, 0))
+    }
 }
 
 /// Shared SPMD speculative decode loop for one sequence.
@@ -553,6 +563,8 @@ pub(crate) fn run_solo<D: SoloDraft>(
             let verify_ms = verify_t0.elapsed().as_secs_f64() * 1e3;
             let (spec_n, spec_acc) = (plan.spec_count(), plan.spec_accepted(accepted));
             if spec_n > 0 && lead && !st.stopped {
+                let (drafter_counts, suffix_counts) = drafter.split_spec(&state, spec_n, spec_acc);
+                SpecStats::record_source_metrics(drafter_counts, suffix_counts);
                 st.stopped = !st.stats.record_emit(spec_n, spec_acc, emit);
             }
             for v in [start as u32, block.len() as u32] {
