@@ -20,6 +20,9 @@
 #if !defined(GAN_FULL_CACHE)
 #define GAN_FULL_CACHE 1
 #endif
+#ifndef GAN_STREAM
+#define GAN_STREAM 1
+#endif
 
 using namespace tessera;
 
@@ -62,11 +65,15 @@ TESSERA_FN uint2 gan_pack_bf16x4(float4 v) {
     return make_uint2(prim::to_bf16x2(v.x, v.y), prim::to_bf16x2(v.z, v.w));
 }
 
+template <bool STREAM = false>
 TESSERA_FN float4 gan_ld4(const void* p, u64 vec_idx, bool bf16) {
     if (bf16) {
-        return gan_unpack_bf16x4(static_cast<const uint2*>(p)[vec_idx]);
+        const uint2* qp = static_cast<const uint2*>(p) + vec_idx;
+        uint2 h = (STREAM && GAN_STREAM) ? __ldcs(qp) : __ldg(qp);
+        return gan_unpack_bf16x4(h);
     }
-    return static_cast<const float4*>(p)[vec_idx];
+    const float4* fp = static_cast<const float4*>(p) + vec_idx;
+    return (STREAM && GAN_STREAM) ? __ldcs(fp) : __ldg(fp);
 }
 
 TESSERA_FN void gan_st4(void* p, u64 vec_idx, float4 v, bool bf16) {
@@ -77,13 +84,16 @@ TESSERA_FN void gan_st4(void* p, u64 vec_idx, float4 v, bool bf16) {
     static_cast<float4*>(p)[vec_idx] = v;
 }
 
+template <bool STREAM = false>
 TESSERA_FN gan_v8 gan_ld8(const void* p, u64 vec_idx, bool bf16) {
     if (bf16) {
-        uint4 h = static_cast<const uint4*>(p)[vec_idx];
+        const uint4* qp = static_cast<const uint4*>(p) + vec_idx;
+        uint4 h = (STREAM && GAN_STREAM) ? __ldcs(qp) : __ldg(qp);
         return {gan_unpack_bf16x4(make_uint2(h.x, h.y)), gan_unpack_bf16x4(make_uint2(h.z, h.w))};
     }
     const float4* fp = static_cast<const float4*>(p) + (vec_idx << 1u);
-    return {fp[0], fp[1]};
+    if constexpr (STREAM && GAN_STREAM) return {__ldcs(fp), __ldcs(fp + 1u)};
+    return {__ldg(fp), __ldg(fp + 1u)};
 }
 
 TESSERA_FN void gan_st8(void* p, u64 vec_idx, gan_v8 v, bool bf16) {
@@ -112,10 +122,10 @@ TESSERA_FN float4 gan_blend4(float4 xv, float4 dv, float4 rv, float gate, bool h
 TESSERA_FN float4 gan_combine4(
     const void* x, const void* routed, const void* shared_down, u64 vec_idx, float gate,
     u32 flags) {
-    float4 xv = gan_ld4(x, vec_idx, (flags & GAN_X_BF16) != 0u);
-    float4 dv = gan_ld4(shared_down, vec_idx, (flags & GAN_D_BF16) != 0u);
+    float4 xv = gan_ld4<true>(x, vec_idx, (flags & GAN_X_BF16) != 0u);
+    float4 dv = gan_ld4<true>(shared_down, vec_idx, (flags & GAN_D_BF16) != 0u);
     bool has_r = (flags & GAN_HAS_ROUTED) != 0u;
-    float4 rv = has_r ? gan_ld4(routed, vec_idx, (flags & GAN_R_BF16) != 0u)
+    float4 rv = has_r ? gan_ld4<true>(routed, vec_idx, (flags & GAN_R_BF16) != 0u)
                       : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     return gan_blend4(xv, dv, rv, gate, has_r);
 }
@@ -123,10 +133,10 @@ TESSERA_FN float4 gan_combine4(
 TESSERA_FN gan_v8 gan_combine8(
     const void* x, const void* routed, const void* shared_down, u64 vec_idx, float gate,
     u32 flags) {
-    gan_v8 xv = gan_ld8(x, vec_idx, (flags & GAN_X_BF16) != 0u);
-    gan_v8 dv = gan_ld8(shared_down, vec_idx, (flags & GAN_D_BF16) != 0u);
+    gan_v8 xv = gan_ld8<true>(x, vec_idx, (flags & GAN_X_BF16) != 0u);
+    gan_v8 dv = gan_ld8<true>(shared_down, vec_idx, (flags & GAN_D_BF16) != 0u);
     bool has_r = (flags & GAN_HAS_ROUTED) != 0u;
-    gan_v8 rv = has_r ? gan_ld8(routed, vec_idx, (flags & GAN_R_BF16) != 0u)
+    gan_v8 rv = has_r ? gan_ld8<true>(routed, vec_idx, (flags & GAN_R_BF16) != 0u)
                       : gan_v8{make_float4(0.0f, 0.0f, 0.0f, 0.0f),
                                make_float4(0.0f, 0.0f, 0.0f, 0.0f)};
     return {
@@ -163,7 +173,7 @@ TESSERA_FN float4 gan_scale4(float4 s, float inv, float4 w, bool weighted, bool 
 TESSERA_FN float gan_gate(const void* scale, u32 row, u32 flags) {
     float g = gan_ld1(scale, u64(row), (flags & GAN_G_BF16) != 0u);
     if ((flags & GAN_GATE_SIGMOID) != 0u) {
-        g = 1.0f / (1.0f + expf(-g));
+        g = __frcp_rn(1.0f + __expf(-g));
     }
     return g;
 }

@@ -24,6 +24,7 @@ tessera_lower::knob_table! {
     min_blocks, knob 1..=8, unset;
     vec = 8, knob 4..=8;
     cache_slots = 4, knob 1..=8;
+    stream = 1, knob 0..=1;
 }
 
 const F_X_BF16: u32 = 1 << 0;
@@ -71,7 +72,7 @@ fn bytes_of(bf16: bool) -> usize {
     load = self.load_of(),
     load_key = load_key((
         (self.rows, self.width, self.eps.to_bits(), self.has_norm),
-        (self.warps, self.min_blocks, self.vec, self.slots, self.full_cache),
+        (self.warps, self.min_blocks, self.vec, self.slots, self.full_cache, self.stream),
         self.flags(),
     )),
     unproven,
@@ -85,6 +86,7 @@ struct GatedAddNorm {
     vec: usize,
     slots: usize,
     full_cache: bool,
+    stream: bool,
     has_norm: bool,
     has_routed: bool,
     gate_sigmoid: bool,
@@ -163,6 +165,7 @@ impl GatedAddNorm {
             ("GAN_VEC", self.vec),
             ("GAN_SLOTS", self.slots),
             ("GAN_FULL_CACHE", usize::from(self.full_cache)),
+            ("GAN_STREAM", usize::from(self.stream)),
         ];
         gan_source_with(entry, defs)
     }
@@ -552,6 +555,7 @@ fn make_draft(
         vec,
         slots,
         full_cache,
+        stream: tune.stream() != 0,
         has_norm,
         has_routed: comb.routed.is_some(),
         gate_sigmoid: comb.gate_sigmoid,
