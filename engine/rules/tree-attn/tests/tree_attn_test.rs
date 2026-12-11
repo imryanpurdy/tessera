@@ -564,6 +564,12 @@ fn tree_indexer_tc_parity() {
     ];
     if has_mx8 {
         cases.push((FP8_FORM, None, "tree_indexer_mx8_fp8", 0.15));
+        cases.push((
+            FP8_FORM,
+            Some("cuda_tree_indexer:qt64_min_rows=8"),
+            "tree_indexer_qt64_mx8_fp8",
+            0.15,
+        ));
     }
     for (form, extra_knob, want, rtol) in cases {
         let mut pins = Pins::all(F32_FORM);
@@ -597,6 +603,63 @@ fn tree_indexer_tc_parity() {
             |b| b.abs().max(1.0) * rtol,
         );
     }
+    if has_mx8 {
+        for (qh, want, paged, io) in [
+            (32u64, "tree_indexer_qt32_mx8_fp8", true, BF16_FORM),
+            (16u64, "tree_indexer_qt16_mx8_fp8", false, F32_FORM),
+        ] {
+            let (qp, qm) = (132usize, 11usize);
+            let qparents: &[i32] = &[-1, 0, 0, 1, 1, 2, 2, 3, 4, 5, 6];
+            let qg = indexer_graph(256, qh, 128);
+            let mut pins = Pins::all(io);
+            pins.kept = FP8_FORM;
+            let mut d_qt = Device::default()
+                .on(plat.clone())
+                .pinned(pins)
+                .favoring("cuda_tree_indexer");
+            if paged {
+                d_qt.kept = &kept::PAGED16;
+            }
+            let mut d_sc = d_qt.clone();
+            d_sc.knobs.parse("cuda_tree_indexer:tc=0").unwrap();
+            let qplan = |r, c, d: &Device| lower(&qg, 0, &[(Rows, r), (Context, c)], d).unwrap();
+            let (pt0, pt1) = (
+                qplan(qp as u64, qp as u64, &d_qt),
+                qplan(qm as u64, (qp + qm) as u64, &d_qt),
+            );
+            let (ps0, ps1) = (
+                qplan(qp as u64, qp as u64, &d_sc),
+                qplan(qm as u64, (qp + qm) as u64, &d_sc),
+            );
+            let tessera_lower::Source::Fixed { entry, .. } = find_idx(&pt1).kernel.source() else {
+                panic!("expected fixed source");
+            };
+            assert_eq!(entry, want);
+            let qx0 = indexer_inputs(
+                qp,
+                qh as usize,
+                128,
+                (0..qp as u32).collect(),
+                lin_meta(qp),
+                41,
+            );
+            let qx1 = indexer_inputs(
+                qm,
+                qh as usize,
+                128,
+                (0..qm as u32).map(|i| qp as u32 + i).collect(),
+                tree_meta(qp as u32, qparents),
+                47,
+            );
+            let got = run_seq(&settings, &[&pt0, &pt1], &[&qx0, &qx1], paged);
+            let exp = run_seq(&settings, &[&ps0, &ps1], &[&qx0, &qx1], paged);
+            assert_scores(
+                got[1][0].floats().unwrap(),
+                exp[1][0].floats().unwrap(),
+                |b| b.abs().max(1.0) * 0.15,
+            );
+        }
+    }
     let mut pins = Pins::all(F32_FORM);
     pins.kept = FP8_FORM;
     let mut d_mb = Device::default()
@@ -604,6 +667,7 @@ fn tree_indexer_tc_parity() {
         .pinned(pins)
         .favoring("cuda_tree_indexer");
     d_mb.knobs.parse("cuda_tree_indexer:min_blocks=3").unwrap();
+    d_mb.knobs.parse("cuda_tree_indexer:qt_mx8=0").unwrap();
     d_mb.knobs.parse("cuda_tree_indexer:tile_keys=256").unwrap();
     let p_mb = plan(64, 2048, &d_mb);
     let tessera_lower::Source::Fixed { text, entry } = find_idx(&p_mb).kernel.source() else {
@@ -617,6 +681,22 @@ fn tree_indexer_tc_parity() {
             .iter()
             .any(|s| s.contains("#define TREE_IDX_MIN_BLOCKS 3"))
     );
+    if has_mx8 {
+        d_mb.knobs.parse("cuda_tree_indexer:qt_mx8=1").unwrap();
+        d_mb.knobs
+            .parse("cuda_tree_indexer:qt_min_blocks=3")
+            .unwrap();
+        let p_qt = plan(64, 2048, &d_mb);
+        let tessera_lower::Source::Fixed { text, entry } = find_idx(&p_qt).kernel.source() else {
+            panic!("expected fixed source");
+        };
+        assert_eq!(entry, "tree_indexer_qt64_mx8_fp8");
+        assert!(
+            text.0
+                .iter()
+                .any(|s| s.contains("#define TREE_IDX_QT_MIN_BLOCKS 3"))
+        );
+    }
 }
 
 #[test]
