@@ -4,6 +4,7 @@ mod common;
 
 use tessera_attention as _;
 use tessera_cuda_attention as _;
+use tessera_cuda_gqa256 as _;
 
 use common::{SKIP, assert_out, ragged_gqa256_graph, whole_gqa256_graph};
 use tessera_graph::DType;

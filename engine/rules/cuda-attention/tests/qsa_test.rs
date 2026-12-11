@@ -3,15 +3,13 @@
 use tessera_attention as _;
 use tessera_cuda_attention as _;
 
-mod common;
-
-use common::{opened, qsa};
 use tessera_graph::DimName::{self, Context, Rows, Seqs};
 use tessera_graph::{Graph, QsaMrope};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
 use tessera_lower::{Device, Pins, Plan, Settings, kept, lower};
 use tessera_rule_cases::testing::cuda::{cuda_runs, find_step};
+use tessera_rule_cases::testing::{opened, qsa_spec};
 use tessera_testkit::graphs::{QsaIndex, qsa_index};
 use tessera_testkit::{Noise, fill};
 
@@ -107,7 +105,7 @@ fn check_chunks(spec: &QsaIndex, seed: u64) {
 #[test]
 fn fast_qsa_tie_chunks() {
     // Three picks stress bitonic padding and tie clamping.
-    check_chunks(&qsa(2, 64, Some(36), [4, 12, 64]), 97);
+    check_chunks(&qsa_spec(2, 64, Some(36), [4, 12, 64]), 97);
 }
 
 /// Picks of `got` and `want` per row, as sorted sets.
@@ -125,7 +123,7 @@ fn set_misses(got: &[usize], want: &[usize], picks: usize) -> usize {
 fn fast_qsa_qwen38_parity() {
     // Qwen 3.8 Flash: 640 complete blocks against a 2048 budget.
     let (ctx, rows) = (2600u64, 64usize);
-    let spec = qsa(1, ctx, Some(rows as u64), [4, 2048, 64]);
+    let spec = qsa_spec(1, ctx, Some(rows as u64), [4, 2048, 64]);
     let g = qsa_index(&spec);
     let sizes = [(Seqs, 1), (Context, ctx), (Rows, rows as u64)];
     let mut noise = Noise(313);
@@ -204,7 +202,7 @@ fn parent_cases() -> Vec<Whole> {
     let one = |n: u64, dim: u64, rotary| QsaIndex {
         heads: 1,
         dim,
-        ..qsa(1, n, None, [1, 1, rotary])
+        ..qsa_spec(1, n, None, [1, 1, rotary])
     };
     let every = |n: usize, lanes: &[(usize, f32)]| -> Vec<(usize, usize, f32)> {
         (0..n)
@@ -296,7 +294,7 @@ fn high_coords() -> Whole {
     let spec = QsaIndex {
         theta: 1e7,
         mrope: Some(QWEN4),
-        ..qsa(2, 48, None, [4, 16, 64])
+        ..qsa_spec(2, 48, None, [4, 16, 64])
     };
     let g = qsa_index(&spec);
     let sizes = [(Seqs, 2), (Context, 48)];
@@ -363,7 +361,7 @@ fn qwen4_mrope_whole() {
     let spec = QsaIndex {
         theta: 1e7,
         mrope: Some(QWEN4),
-        ..qsa(1, 2600, None, [4, 2048, 64])
+        ..qsa_spec(1, 2600, None, [4, 2048, 64])
     };
     let g = qsa_index(&spec);
     let sizes = [(Seqs, 1), (Context, 2600)];

@@ -6,11 +6,9 @@ use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_graph::{DType, Graph, Mask, Op};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::Load;
-use tessera_lower::{Compute, Pins, Plan, Settings, Source, lower};
+use tessera_lower::{Compute, Pins, Plan, Source, lower};
 use tessera_rule_cases::testing::cuda::{cuda_dev, find_step};
-use tessera_rule_cases::testing::reverse_pages;
-use tessera_run::{Run, open};
-use tessera_testkit::graphs::{Listed, QsaIndex, Queries, listed};
+use tessera_testkit::graphs::{Listed, Queries, listed};
 
 pub const SKIP: u32 = u32::MAX;
 pub const SCALE: f32 = 1.0 / 16.0;
@@ -195,35 +193,6 @@ pub fn mla_sink_case(heads: u64) -> EmptySinkCase {
         }
     }
     sink_calls(graph, [heads as usize, 1, 576], None)
-}
-
-/// A QSA graph with `[compress, budget, rotary]` and theta `1e4`.
-pub fn qsa(seqs: u64, ctx: u64, rows: Option<u64>, [c, b, r]: [u32; 3]) -> QsaIndex {
-    QsaIndex {
-        seqs,
-        context: ctx,
-        max_rows: rows,
-        row_scale: 1,
-        heads: 4,
-        dim: 128,
-        compress: c,
-        budget: b,
-        rotary: r,
-        theta: 1e4,
-        eps: 1e-6,
-        mrope: None,
-        block_cache: false,
-    }
-}
-
-/// Opens `plan` with reversed page tables and `w` loaded.
-pub fn opened(plan: Plan, settings: &Settings, w: &[Tensor]) -> Box<dyn Run> {
-    let mut runner = open(plan, settings).unwrap();
-    reverse_pages(runner.as_mut()).unwrap();
-    for (i, t) in w.iter().enumerate() {
-        runner.load(i as u32, t.view()).unwrap();
-    }
-    runner
 }
 
 /// The fixed entry and load key of step `kernel`.

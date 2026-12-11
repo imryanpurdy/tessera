@@ -7,7 +7,7 @@ mod parity;
 pub mod scope;
 pub mod trellis;
 
-pub use check::reverse_pages;
+pub use check::{opened, qsa_spec, reverse_pages};
 pub use parity::{cuda_gpu, gap, names};
 
 use case::Case;

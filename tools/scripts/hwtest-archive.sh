@@ -25,9 +25,9 @@ set -- \
 
 case "$backend" in
     cuda)
-        set -- "$@" -p tessera-cuda-kernels -p tessera-cuda-attention \
+        set -- "$@" -p tessera-cuda-kernels -p tessera-cuda-attention -p tessera-cuda-gqa256 \
             --features tessera-engine/cuda
-        filter="$common_filter | binary_id(tessera-cuda-kernels::cases_test) | binary_id(tessera-cuda-attention::cases_test)"
+        filter="$common_filter | binary_id(tessera-cuda-kernels::cases_test) | binary_id(tessera-cuda-attention::cases_test) | binary_id(tessera-cuda-gqa256::cases_test)"
         ;;
     rocm)
         set -- "$@" -p tessera-cuda-kernels \

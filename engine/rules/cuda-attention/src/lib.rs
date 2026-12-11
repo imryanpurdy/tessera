@@ -3,7 +3,6 @@
 #[cfg(test)]
 mod attend_test;
 mod delta_dec;
-mod gqa256;
 mod group_index;
 mod qsa;
 mod split_q;
@@ -12,7 +11,9 @@ mod stage;
 mod stage_test;
 mod tune;
 
-use stage::{StageHost, kept_context, kept_stride, page_shift};
+use stage::{StageHost, kept_context, kept_stride};
+pub use stage::{page_shift, parse_span};
+pub use tune::wave_splits;
 
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::{Act, DType, Op, Order, Select, Stage, View};
@@ -23,7 +24,7 @@ use tessera_lower::{
     Tree,
 };
 
-const MLA_COMMON_CUH: &str = include_str!("mla_common.cuh");
+pub const MLA_COMMON_CUH: &str = include_str!("mla_common.cuh");
 const KERNEL: &str = concat!(include_str!("mla.cu"), "\n", include_str!("indexer.cu"));
 const KERNEL64: &str = include_str!("mla64.cu");
 const MLA_WIDTH: usize = 576;
@@ -130,11 +131,11 @@ fn attend_entry(
     }
 }
 
-fn plain_io(form: &dyn Stored) -> bool {
+pub fn plain_io(form: &dyn Stored) -> bool {
     matches!(form.name(), "f32" | "bf16")
 }
 
-fn io_match(bf16: bool, form: &dyn Stored) -> bool {
+pub fn io_match(bf16: bool, form: &dyn Stored) -> bool {
     form.name() == if bf16 { "bf16" } else { "f32" }
 }
 

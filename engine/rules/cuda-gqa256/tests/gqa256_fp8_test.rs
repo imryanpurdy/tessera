@@ -2,6 +2,7 @@
 
 use tessera_attention as _;
 use tessera_cuda_attention as _;
+use tessera_cuda_gqa256 as _;
 
 mod common;
 

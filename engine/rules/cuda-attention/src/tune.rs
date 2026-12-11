@@ -247,13 +247,7 @@ pub(super) fn split_count(
     (1usize << ends.iter().filter(|&&end| groups <= end).count()).min(cap)
 }
 
-pub(super) fn wave_splits(
-    groups: usize,
-    seen: usize,
-    wave: usize,
-    cap: usize,
-    min_keys: usize,
-) -> usize {
+pub fn wave_splits(groups: usize, seen: usize, wave: usize, cap: usize, min_keys: usize) -> usize {
     let groups = groups.max(1);
     let cap = cap.min(seen.div_ceil(16).max(1));
     let floor = (wave / 4).div_ceil(groups).clamp(1, cap);

@@ -3,8 +3,6 @@
 use tessera_attention as _;
 use tessera_cuda_attention as _;
 
-mod common;
-
 use tessera_device::Backend;
 use tessera_graph::DimName::{self, Context, Rows, Seqs};
 use tessera_graph::{DType, Graph, TensorType};
@@ -12,6 +10,7 @@ use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, FP8_FORM};
 use tessera_lower::{Compute, Device, Pins, kept, lower};
 use tessera_rule_cases::testing::cuda::{cuda_dev, cuda_runs, find_step};
+use tessera_rule_cases::testing::{opened, qsa_spec};
 use tessera_run::{open, overrides::entry};
 use tessera_testkit::graphs::qsa_index;
 use tessera_testkit::{Noise, fill};
@@ -20,7 +19,7 @@ const H: DimName = DimName::named("IndexHeads");
 const D: DimName = DimName::named("IndexDim");
 
 fn ragged_qsa(seqs: u64, ctx: u64, rows: u64, budget: u32, block_cache: bool) -> Graph {
-    let mut spec = common::qsa(seqs, ctx, Some(rows), [4, budget, 64]);
+    let mut spec = qsa_spec(seqs, ctx, Some(rows), [4, budget, 64]);
     spec.block_cache = block_cache;
     qsa_index(&spec)
 }
@@ -94,7 +93,7 @@ fn qsa_tc_parity() {
         }
         let mut de = Device::guess(&cfg).pinned(pins.clone());
         de.kept = &kept::PAGED16;
-        let open_run = |d: &Device| common::opened(lower(&g, 0, &sz, d).unwrap(), &cfg, &w);
+        let open_run = |d: &Device| opened(lower(&g, 0, &sz, d).unwrap(), &cfg, &w);
         let (mut re, mut rt) = (
             open_run(&de),
             open_run(&de.clone().with_compute(Compute::Bf16)),

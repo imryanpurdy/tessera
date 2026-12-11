@@ -1,7 +1,6 @@
 //! CUDA listed GQA-256 attention rules (BF16 MMA and exact FP32).
 
-use super::stage::{page_shift, parse_span};
-use super::{LOCAL, io_match, plain_io};
+use tessera_cuda_attention::{MLA_COMMON_CUH, io_match, page_shift, parse_span, plain_io};
 
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::{Op, Order};
@@ -12,6 +11,7 @@ use tessera_lower::{
     T, Term, Tree,
 };
 
+const LOCAL: &[(&str, &str)] = &[("mla_common.cuh", MLA_COMMON_CUH)];
 const GQA256_WIDTH: usize = 256;
 const GQA256_STRIDE: usize = GQA256_WIDTH + 4;
 const GQA256_SMEM: usize = 22_016;
@@ -137,7 +137,7 @@ fn gqa256_splits(groups: usize, picks: usize, tile: usize, tune: GqaKnobs) -> us
         return goal.div_ceil(groups.max(1)).next_power_of_two().min(cap);
     }
     if let Some(wave) = tune.split_wave {
-        return super::tune::wave_splits(groups, picks, wave, cap, tune.split_min_keys);
+        return tessera_cuda_attention::wave_splits(groups, picks, wave, cap, tune.split_min_keys);
     }
     let ends: &[usize] = &[16, 32, 64, 128];
     (1usize << ends.iter().filter(|&&end| groups <= end).count()).min(cap)
