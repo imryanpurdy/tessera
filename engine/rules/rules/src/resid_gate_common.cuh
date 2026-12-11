@@ -35,15 +35,29 @@ TESSERA_FN float rgn_warp_sum(float v) {
     return v;
 }
 
+#if !defined(RGN_FAST_MATH)
+#define RGN_FAST_MATH 1
+#endif
+
 // Single-exp branchless residual gate blend for four channels.
 TESSERA_FN float4 rgn_blend4(float4 br, float4 rv, float4 gv) {
     auto blend = [](float branch, float resid, float w) {
+#if RGN_FAST_MATH
+        float e = __expf(-0.5f * fabsf(w));
+        float e2 = e * e;
+        float d = __frcp_rn(1.0f + e2);
+        bool pos = w >= 0.0f;
+        float b = pos ? d : (e2 * d);
+        float t = d * (1.0f + b);
+        float r = (pos ? e : 1.0f) * (t * rsqrtf(t));
+#else
         float e = expf(-0.5f * fabsf(w));
         float e2 = e * e;
         float d = 1.0f / (1.0f + e2);
         bool pos = w >= 0.0f;
         float b = pos ? d : (e2 * d);
         float r = (pos ? e : 1.0f) * sqrtf(d * (1.0f + b));
+#endif
         return fmaf(branch, b, resid * r);
     };
     return make_float4(
