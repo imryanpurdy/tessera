@@ -129,23 +129,27 @@ fn picked_bf16_knobs() {
         assert_eq!(matched, hit, "{sp}");
     }
     // Density BM threshold and explicit BM with scoped qualifiers.
-    for (g, spec, want, want_smem) in [
-        (&plain, "", "gemm", 41_472),
+    for (g, chip, spec, want, want_smem) in [
+        (&plain, "sm_120", "", "gemm", 41_472),
+        (&plain, "sm_121", "", "gemm_bm64", 30_976),
         (
             &plain,
+            "sm_120",
             "bm128_rows_per_expert=1,rows=16..16,chip=sm_120",
             "gemm_bm64",
             30_976,
         ),
-        (&fused, "bm=64,chip=sm_120", "gu_bm64", 30_976),
-        (&fused, "bm=64,chip=sm_90", "gu", 41_472),
+        (&fused, "sm_120", "bm=64,chip=sm_120", "gu_bm64", 30_976),
+        (&fused, "sm_120", "bm=64,chip=sm_90", "gu", 41_472),
     ] {
         let full = (!spec.is_empty()).then(|| format!("picked_bf16:{spec}"));
         let specs: Vec<&str> = full.as_deref().into_iter().collect();
-        let tree = build_tree(g, 16, "sm_120", &specs);
+        let tree = build_tree(g, 16, chip, &specs);
         let drafts = propose_picked_bf16(&tree, tree.outputs[0].0).expect("matches");
-        let want_entry = format!("pbf16_{want}_bf16_bf16");
-        assert_eq!(drafts[3].kernel.source().entry(), want_entry);
+        assert_eq!(
+            drafts[3].kernel.source().entry(),
+            format!("pbf16_{want}_bf16_bf16")
+        );
         assert_eq!(drafts[3].kernel.needs().group_bytes, want_smem);
     }
     // Sort and GEMM occupancy defines respect scope qualifiers.

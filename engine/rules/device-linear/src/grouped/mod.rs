@@ -146,6 +146,7 @@ tessera_registry::knob_table! {
     group_m, knob 1..=64, unset;
     bm, knob 64..=128, unset;
     bm128_rows_per_expert, knob 0..=4096, unset;
+    bm128_rows_per_expert = 49, chip "sm_121";
 }
 
 fn is_plain_float(form: &dyn Stored) -> bool {
