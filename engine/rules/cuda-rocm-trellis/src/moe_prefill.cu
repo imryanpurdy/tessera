@@ -103,6 +103,7 @@ static __device__ __forceinline__ void pf_cp16(void* dst, const void* src, bool 
 #if defined(PF_BTAB_CA) && PF_BTAB_CA != 0 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     u32 a = static_cast<u32>(__cvta_generic_to_shared(dst));
     if (pred) asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(a), "l"(src));
+    else *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
 #else
     matmul::cp16(dst, src, pred);
 #endif
