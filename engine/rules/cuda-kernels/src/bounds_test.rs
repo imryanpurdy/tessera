@@ -1,5 +1,4 @@
 //! Allocation-free u32 loop-wrap boundary tests.
-
 use crate::delta_tree_wy::{MAX_ROWS as TWY_R, MAX_WIDTH as TWY_W, check_twy_bounds};
 use crate::norm_gate::{
     MAX_ROWS as NG_MAX_ROWS, MAX_WIDTH as NG_MAX_WIDTH, SMALL_ROW_LIMIT, check_bounds,
@@ -8,7 +7,6 @@ use crate::shared_mlp::{
     MAX_K as SMLP_MAX_K, MAX_ROWS as SMLP_MAX_ROWS, MAX_SITU_M, WeightKind,
     check_single_row_bounds, check_situ_bounds, situ_work,
 };
-
 #[test]
 fn smlp_bounds_reject_wrap() {
     for kind in [WeightKind::Bf16, WeightKind::Mxfp8, WeightKind::Int4] {
@@ -29,7 +27,6 @@ fn smlp_bounds_reject_wrap() {
     assert!(check_situ_bounds(WeightKind::Mxfp8, 8, 1 << 31, 1 << 30).is_some());
     assert!(situ_work(8, 1 << 31, 1 << 30).is_finite());
 }
-
 #[test]
 fn norm_bounds_reject_wrap() {
     assert!(check_bounds(1, 0xffff_fffc).is_none());
@@ -44,7 +41,6 @@ fn norm_bounds_reject_wrap() {
     assert_eq!(check_bounds(SMALL_ROW_LIMIT, 128), Some(1));
     assert_eq!(check_bounds(NG_MAX_ROWS, 128), Some(4));
 }
-
 #[test]
 fn twy_bounds_reject_wrap() {
     let (q, b, m) = ([32, 16, 128, 128], [2, 0], [32, 16, 128, TWY_W]);
