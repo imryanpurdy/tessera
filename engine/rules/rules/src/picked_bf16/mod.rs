@@ -21,6 +21,8 @@ tessera_registry::knob_table! {
     warps, knob 1..=8, unset;
     rn, knob 1..=4, unset;
     min_blocks = 4, knob 1..=8;
+    mix_min_blocks, knob 1..=8, unset;
+    mix_min_blocks = 2, chip "sm_121";
     evict, knob 0..=1, unset;
     rn = 1, chip "sm_121";
     evict = 1, chip "sm_121";
@@ -318,7 +320,8 @@ fn make_draft(
     } else {
         site.m / pick.repeat
     };
-    let tune = PickedBf16Tune::at(&tree.knobs, crate::plan_target(tree, tok_rows));
+    let target = crate::plan_target(tree, tok_rows);
+    let tune = PickedBf16Tune::at(&tree.knobs, target);
     let max_rows = tune.max_rows();
     // Skip `down + mix` above `max_rows` so `down` selects grouped.
     if max_rows == 0 || (kind == PickKind::Mix && site.m > max_rows) {
@@ -328,6 +331,16 @@ fn make_draft(
     let rm = batch_rm(w_mxfp8, kind, pick.repeat, site.m, site.n);
     let warps = tune.warps().unwrap_or(if w_mxfp8 { 8 } else { 4 });
     let rn = tune.rn().unwrap_or(if w_mxfp8 || rm > 1 { 1 } else { 2 });
+    let has = |k| tree.knobs.at("cuda_picked_bf16", k, &target).is_some();
+    let use_mix = w_mxfp8
+        && kind == PickKind::Mix
+        && site.k >= 512
+        && (has("mix_min_blocks") || !has("min_blocks"));
+    let min_blocks = if use_mix {
+        tune.mix_min_blocks().unwrap_or(tune.min_blocks())
+    } else {
+        tune.min_blocks()
+    };
     u32::try_from(site.n.div_ceil(warps * rn)).ok()?;
     let dec = CudaPickedBf16 {
         rows: site.m,
@@ -348,7 +361,7 @@ fn make_draft(
         warps,
         rn,
         rm,
-        min_blocks: tune.min_blocks(),
+        min_blocks,
         evict: if w_mxfp8 { tune.evict() } else { None },
     };
     let (reads, out_len) = match kind {
