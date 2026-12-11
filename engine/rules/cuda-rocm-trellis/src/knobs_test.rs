@@ -202,7 +202,11 @@ fn scoped_trellis_knobs() {
                 dks.0,
                 dks.1,
                 fsk,
-                usize::from(chip == "sm_121") * 6,
+                match chip {
+                    "sm_120" => 4,
+                    "sm_121" => 6,
+                    _ => 0,
+                },
                 gmr
             )
         );

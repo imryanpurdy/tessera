@@ -75,6 +75,7 @@ tessera_registry::knob_table! {
     max_rows = 32, chip "sm_120";
     max_rows_per_expert = 2, chip "sm_120";
     group_min_rows = 2, chip "sm_120";
+    fc1_split_k_wide = 4, chip "sm_120";
     max_rows = 32, chip "sm_121";
     max_rows_per_expert = 2, chip "sm_121";
     group_min_rows = 2, chip "sm_121";
