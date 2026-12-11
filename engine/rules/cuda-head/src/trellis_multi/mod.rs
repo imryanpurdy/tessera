@@ -28,6 +28,7 @@ tessera_lower::knob_table! {
     max_rows = 16, knob 0..=16;
     splits, knob 1..=16, unset;
     min_blocks, knob 1..=16, unset;
+    min_blocks = 4, rows 9..=16, chip "sm_121";
     evict, knob 0..=1, unset;
 }
 
