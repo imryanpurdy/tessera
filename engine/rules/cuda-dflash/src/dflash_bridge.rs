@@ -27,6 +27,7 @@ mod base {
         abstract {}
         concrete {
             warps: DB_WARPS = 4, knob 1..=8;
+            warps = 8, chip "sm_121";
             rn_warps: DB_RN_WARPS = 0, knob 1..=32, unset;
         }
     }
