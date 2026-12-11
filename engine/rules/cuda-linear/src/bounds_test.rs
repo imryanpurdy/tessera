@@ -169,12 +169,23 @@ fn fp8_g128_lowers() {
     let g = m.finish([(Role::Logits, &y)]);
     let plat = Platform {
         backend: "cuda".into(),
+        arch: "sm_121".into(),
         ..Platform::assumed(Limits::assumed())
     };
     let dev = Device::default().on(plat).pinned(Pins::all(form));
-    for rows in [1u64, 2, 12, 16] {
+    for (rows, want_threads) in [(1u64, 128usize), (2, 128), (3, 192), (12, 192), (16, 192)] {
         let r = explain(&g, 0, &[(Rows, rows)], &dev).unwrap();
         assert!(!r.has_fallbacks(), "cuda rows={rows}: {}", r.format(10));
+        let plan = tessera_lower::lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
+        let step = plan
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == "cuda_fp8_g128")
+            .unwrap();
+        let Some(tessera_lower::Shape::Grid { threads, .. }) = step.kernel.shape() else {
+            panic!("expected grid shape for rows={rows}");
+        };
+        assert_eq!(threads, want_threads, "rows={rows}");
     }
 }
 
