@@ -27,6 +27,7 @@ tessera_lower::knob_table! {
     mla_min_blocks = 4, chip "sm_121";
     mla16_min_blocks, knob 1..=2, unset;
     mla16_min_blocks = 2, chip "sm_121";
+    mla_mx8 = 1, knob 0..=1;
     gqa_min_blocks, knob 1..=12, unset;
     gqa_min_blocks = 12, chip "sm_121";
 }

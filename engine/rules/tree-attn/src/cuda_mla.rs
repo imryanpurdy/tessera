@@ -139,7 +139,12 @@ fn mla_entry(kv_name: &str, k_dim: usize, out_dim: usize, mode: MlaMode) -> Opti
     }
 }
 
-fn mla_source(entry: &'static str, mode: MlaMode, min_blocks: Option<usize>) -> Source {
+fn mla_source(
+    entry: &'static str,
+    mode: MlaMode,
+    min_blocks: Option<usize>,
+    mla_mx8: bool,
+) -> Source {
     let base = if mode.is_tc() {
         tree_mla64_text()
     } else {
@@ -150,7 +155,14 @@ fn mla_source(entry: &'static str, mode: MlaMode, min_blocks: Option<usize>) -> 
     } else {
         "TREE_MLA_MIN_BLOCKS"
     };
-    let text = tessera_device::cuda_prefixed(base, min_blocks.map(|v| (macro_name, v)));
+    let mut defs = Vec::new();
+    if let Some(v) = min_blocks {
+        defs.push((macro_name, v));
+    }
+    if mode.is_tc() && !mla_mx8 {
+        defs.push(("TREE_MLA_MX8", 0));
+    }
+    let text = tessera_device::cuda_prefixed(base, defs);
     Source::Fixed {
         text: ByBackend::from_fn(move |_| text),
         entry,
@@ -190,14 +202,15 @@ fn mla_tc_splits(rows: usize, heads: usize, h_tile: usize, keys_hint: usize) -> 
     emits = mla_emits,
     needs = mla_needs(self),
     order = Order::PerConfig,
-    source = mla_source(self.s.entry, self.mode, self.s.min_blocks),
+    source = mla_source(self.s.entry, self.mode, self.s.min_blocks, self.mla_mx8),
     launches = mla_launches,
     load = mla_load,
-    load_key = self.s.load_key(self.mode.tag()),
+    load_key = self.s.load_key((self.mode.tag() << 1) | usize::from(self.mla_mx8)),
 )]
 struct CudaTreeMlaAttend {
     s: AttendSpec,
     mode: MlaMode,
+    mla_mx8: bool,
 }
 
 fn mla_accepts(k: &CudaTreeMlaAttend, input: usize, form: &dyn Stored) -> bool {
@@ -295,7 +308,7 @@ fn mla_launches(k: &CudaTreeMlaAttend, step: &Step) -> Vec<Launch> {
     emits = red_emits,
     needs = needs(Backend::Cuda, 0, RED_THREADS),
     order = Order::PerConfig,
-    source = mla_source("tree_attn_reduce", MlaMode::Scalar, None),
+    source = mla_source("tree_attn_reduce", MlaMode::Scalar, None, true),
     launches = red_launches,
     load = red_load,
     load_key = tessera_lower::load_key((self.total_heads, self.splits, self.v_dim, self.y_bf16)),
@@ -428,11 +441,16 @@ fn check_mla(tree: &Tree, at: T, mode: MlaMode) -> Option<Result<Vec<Draft>, Str
         MlaMode::Tc16 => tune.mla16_min_blocks(),
         MlaMode::Tc32 | MlaMode::Tc64 => None,
     };
+    let mla_mx8 = tune.mla_mx8() != 0;
     let spec = AttendSpec::from_site(&s, s.out_dim, splits, entry, min_blocks)?;
     let ids = s.ids.unwrap_or(s.slots);
     let sinks = s.sinks.unwrap_or(s.q);
     let reads = [s.q, s.k, ids, s.slots, s.positions, sinks, s.tree_meta];
-    let attend = CudaTreeMlaAttend { s: spec, mode };
+    let attend = CudaTreeMlaAttend {
+        s: spec,
+        mode,
+        mla_mx8,
+    };
     Some(Ok(attend_drafts(attend, reads, &spec)))
 }
 
