@@ -95,7 +95,21 @@ fn dec_ergo_shards() {
                     assert_eq!(find_step(&plan, GRP).kernel.sizes()[2], 4, "{tag}");
                 }
             }
-            assert_over_prefill(g, &dev, &format!("{pname}/{sname}"));
+            let over: &[u64] = if pname == "gb10" {
+                &[289, 290, 512]
+            } else {
+                &[73, 74, 191, 192]
+            };
+            if pname == "gb10" {
+                for rows in [128u64, 256, 288] {
+                    assert_dec_picked(
+                        &lower(g, 0, &[(Rows, rows)], &dev).unwrap(),
+                        Some(true),
+                        &format!("{pname}/{sname}/r={rows}"),
+                    );
+                }
+            }
+            assert_over_prefill(g, &dev, over, &format!("{pname}/{sname}"));
             let ex_dev = r2_device(&plat, [K2, K2], false, Compute::Exact, 4, rank);
             for rows in [1u64, 72] {
                 assert!(
@@ -120,13 +134,21 @@ fn dec_ergo_shards() {
                 &tag,
             );
         }
-        assert_over_prefill(&tp, &tp_dev, &format!("{pname}/tp-r0"));
+        let tp_over: &[u64] = if pname == "gb10" {
+            &[289, 290, 512]
+        } else {
+            &[73, 74, 191, 192]
+        };
+        assert_over_prefill(&tp, &tp_dev, tp_over, &format!("{pname}/tp-r0"));
     }
+    // Non-k2_mul1 formats keep the base max_rows=72 cap on sm_121.
+    let k3_dev = r2_device(&gb10(), ["trellis_k3_mul1"; 2], true, Compute::Bf16, 4, 0);
+    assert_over_prefill(&ep, &k3_dev, &[73, 74], "gb10/k3/ep-r0");
 }
 
 /// Rows over the decode cap take the prefill path.
-fn assert_over_prefill(g: &Graph, dev: &Device, tag: &str) {
-    for rows in [73u64, 74, 191, 192] {
+fn assert_over_prefill(g: &Graph, dev: &Device, rows_list: &[u64], tag: &str) {
+    for &rows in rows_list {
         let ns = names(&lower(g, 0, &[(Rows, rows)], dev).unwrap());
         let ok = !ns.contains(&UP) && ns.contains(&"picked_trellis_r2_pf_up");
         assert!(ok, "{tag}/r={rows}: {ns:?}");

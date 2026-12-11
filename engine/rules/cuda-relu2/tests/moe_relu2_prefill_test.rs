@@ -117,15 +117,19 @@ fn r2_ergo_shards() {
                     &format!("{pname}/{sname}/spec-verify={rows}"),
                 );
             }
-            for &rows in &[16u64, 64, 73, 74, 256, 512, 768, 896, 1023, 1024, 2048] {
+            let dec_cap = if pname == "gb10" { 288 } else { 72 };
+            let bm128_min = if pname == "gb10" { 2048 } else { 1024 };
+            for &rows in &[
+                16u64, 64, 73, 74, 256, 288, 289, 512, 768, 896, 1023, 1024, 2048,
+            ] {
                 let lbl = format!("{pname}/{sname}/rows={rows}");
                 let p = lower(g, 0, &[(Rows, rows)], &dev).unwrap();
-                if rows <= 72 {
+                if rows <= dec_cap {
                     assert_pf_declined(&p, &lbl);
                     continue;
                 }
                 assert_pf_selected(&p, &lbl);
-                let bm128 = rows >= 1024;
+                let bm128 = rows >= bm128_min;
                 let (want_up, want_dn) = if bm128 {
                     ("r2_pf16_up_k2_mul1", "r2_pf16_dn1_k2_mul1")
                 } else {

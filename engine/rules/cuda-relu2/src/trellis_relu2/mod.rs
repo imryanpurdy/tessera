@@ -1,11 +1,12 @@
 //! Fused CUDA decode 2-projection ReLU^2 rotated trellis MoE.
 
-use crate::relu2::{group_draft, match_relu2_chain};
-use tessera_cuda_rocm_trellis::dtr_needs;
+use crate::relu2::{group_draft, match_relu2_chain, whole_experts};
+use tessera_cuda_rocm_trellis::{dtr_needs, prefill_min_rows};
 use tessera_device::{cuda_rule, f32_only};
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS, x_accepts};
 use tessera_linear::trellis_form::{is_k2_form, max_tiles, meta_len};
+use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Tree, form::Load as Stored,
 };
@@ -45,6 +46,7 @@ tessera_device::device_module!(
 tessera_registry::knob_table! {
     kernel "picked_trellis_relu2_decode" as DecodeRelu2Tune;
     max_rows = 72, knob 1..=256;
+    k2_max_rows_per_expert = 0, knob 0..=64;
     group_min_rows = 2, knob 2..=257;
     dual_ob_min_rows = 48, knob 1..=257;
     up_split_k = 0, knob 0..=8;
@@ -55,6 +57,24 @@ tessera_registry::knob_table! {
     k3_min_blocks, knob 1..=4, unset;
     gen_min_blocks, knob 1..=3, unset;
     group_min_blocks, knob 1..=8, unset;
+    k2_max_rows_per_expert = 9, chip "sm_121";
+}
+
+/// True when `m` fits the decode row cap.
+pub(crate) fn decode_allows(tree: &Tree, m: &crate::relu2::Relu2Chain, target: Target<'_>) -> bool {
+    let tune = DecodeRelu2Tune::at(&tree.knobs, target);
+    let explicit_max = tree
+        .knobs
+        .lookup_at("picked_trellis_relu2_decode", "max_rows", &target)
+        .is_some();
+    let is_k2 = m.ubook == 1 && m.uk2 == 4 && m.dbook == 1 && m.dk2 == 4;
+    let k2_rpe = tune.k2_max_rows_per_expert();
+    if !explicit_max && is_k2 && k2_rpe > 0 {
+        let whole = whole_experts(tree, m.down_reads[1], m.down.count);
+        let pre_min = prefill_min_rows(tree, m.total_rows, whole);
+        return m.total_rows <= whole.saturating_mul(k2_rpe) && m.total_rows < pre_min;
+    }
+    m.x_rows <= tune.max_rows() && m.total_rows < m.pre_min
 }
 
 fn active_slot_count(tree: &Tree, weight: T, count: usize, max_slots: usize) -> usize {
@@ -569,8 +589,7 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         tree.knobs
             .read_default("picked_trellis_decode", "max_rows", Some(&target), &[], 8);
     let k2_plain = (is_k2_form(m.uk2, m.ubook) || is_k2_form(m.dk2, m.dbook)) && m.up.repeat > 1;
-    if m.x_rows > tune.max_rows() || m.total_rows >= m.pre_min || (k2_plain && m.x_rows <= dec_max)
-    {
+    if !decode_allows(tree, &m, target) || (k2_plain && m.x_rows <= dec_max) {
         return None;
     }
     let grouped = m.x_rows >= tune.group_min_rows() && m.total_rows >= 4;

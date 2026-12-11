@@ -3,11 +3,10 @@
 use tessera_cuda_linear::flag;
 use tessera_cuda_rocm_trellis::{coded_compute, dtr_needs, parse_trellis, prefill_min_rows};
 use tessera_device::{Backend, cuda_rule, f32_only, needs};
-use tessera_graph::{Act, DimName, Op, Order, Select, Stage};
+use tessera_graph::{Act, Op, Order, Select, Stage};
 use tessera_linear::io::{BLOCK, THREADS, x_accepts};
 use tessera_linear::trellis_form::{is_k2_form, max_tiles, meta_len};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::module::Target;
 use tessera_lower::sites::Coded;
 use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
@@ -64,6 +63,7 @@ tessera_registry::knob_table! {
     up8_k2_min_blocks, knob 1..=4, unset;
     up_min_blocks, knob 1..=2, unset;
     dn_min_blocks, knob 1..=2, unset;
+    bm128_rows_per_expert = 64, chip "sm_121";
 }
 
 fn pf_needs(mx8: bool, bytes: usize) -> Needs {
@@ -79,11 +79,6 @@ fn sm120(chip: &str) -> bool {
         .unwrap_or("")
         .trim_end_matches(|c: char| !c.is_ascii_digit());
     digits.parse::<u32>().is_ok_and(|v| v >= 120)
-}
-
-fn decode_moe_max_rows(tree: &Tree) -> usize {
-    tree.knobs
-        .read_default("picked_trellis_relu2_decode", "max_rows", None, &[], 72)
 }
 
 fn pf_pre_len(d: PfDims, mx8: bool) -> usize {
@@ -743,7 +738,7 @@ fn sharded_rgm_consumer(tree: &Tree, at: T, m: &Relu2Chain) -> bool {
     check().unwrap_or(false)
 }
 
-fn whole_experts(tree: &Tree, table: T, count: usize) -> usize {
+pub(crate) fn whole_experts(tree: &Tree, table: T, count: usize) -> usize {
     tree.share(table).map_or(count, |s| {
         if s.axis == 0 {
             s.whole
@@ -775,15 +770,10 @@ pub(crate) fn group_draft(dims: [usize; 4], ids: Read, min_blocks: Option<u32>) 
 /// Fuses prefill rotated trellis 2-projection ReLU^2 MoE stages.
 fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let m = match_relu2_chain(tree, at, true)?;
-    if m.total_rows <= m.up.repeat
-        || (m.total_rows < m.pre_min && m.x_rows <= decode_moe_max_rows(tree))
-    {
+    let target = crate::plan_target(tree, m.x_rows);
+    if m.total_rows <= m.up.repeat || crate::trellis_relu2::decode_allows(tree, &m, target) {
         return None;
     }
-    let target = Target {
-        rows: tree.size(DimName::Rows).unwrap_or(m.x_rows as u64),
-        chip: &tree.chip,
-    };
     let tune = PrefillRelu2Tune::at(&tree.knobs, target);
     let whole = whole_experts(tree, m.down_reads[1], m.down.count);
     let mx8 = sm120(&tree.chip) && !is_k2_form(m.uk2, m.ubook) && !is_k2_form(m.dk2, m.dbook);
