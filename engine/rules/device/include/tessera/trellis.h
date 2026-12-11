@@ -704,12 +704,12 @@ TESSERA_FN void picked_post(float v[4], const float* sv, u32 n, u32 e, u32 r, u3
     for (u32 i = 0u; i < 4u; i++) {
         float x = v[i];
         if (post == 1u) v[i] = x * ex[i];
-        else if (post == 2u) v[i] = (x / (1.0f + expf(-x))) * ex[i];
-        else if (post == 3u) v[i] = cap * tanhf(x * inv);
-        else if (post == 4u) { float h = (cap * tanhf(x * inv)) * 0.5f; v[i] = (h + h * tanhf(0.5f * x)) * ex[i]; }
+        else if (post == 2u) v[i] = (x * ::tessera::prim::fast_sigmoid(x)) * ex[i];
+        else if (post == 3u) v[i] = cap * ::tessera::prim::fast_tanh(x * inv);
+        else if (post == 4u) { float h = (cap * ::tessera::prim::fast_tanh(x * inv)) * 0.5f; v[i] = (h + h * ::tessera::prim::fast_tanh(0.5f * x)) * ex[i]; }
         else if (post == 5u) { float rel = fmaxf(x, 0.0f); v[i] = rel * rel; }
         else if (post == 6u) v[i] = fminf(fmaxf(x, -cap), cap);
-        else if (post == 7u) { float g = fminf(x, cap); v[i] = (g / (1.0f + expf(-g))) * ex[i]; }
+        else if (post == 7u) { float g = fminf(x, cap); v[i] = (g * ::tessera::prim::fast_sigmoid(g)) * ex[i]; }
     }
 }
 
