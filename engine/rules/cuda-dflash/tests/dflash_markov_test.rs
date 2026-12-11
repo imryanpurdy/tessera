@@ -276,8 +276,42 @@ fn dflash_markov_suite() {
     sp_low.knobs = knobs(&["dspark_markov:step_parts=16", "dspark_markov:step_fuse=1"]);
     assert!(has(&lo(&case_graph(9), &sp_low), ALL[9]));
     let (d121, d90) = (dev_on("sm_121", BF16_FORM), dev_on("sm_90", BF16_FORM));
-    assert!(has(&lo(&case_graph(3), &d121), ALL[1]) && !has(&lo(&case_graph(9), &d121), ALL[9]));
+    assert!(has(&lo(&case_graph(3), &d121), ALL[1]) && has(&lo(&case_graph(9), &d121), ALL[9]));
     assert!(has(&lo(&case_graph(9), &d90), ALL[9]));
+    for cfg in &cudas {
+        for (np, rk) in [(1usize, 64usize), (10, 64), (4, 8)] {
+            let (pu, ru) = (np as u64, rk as u64);
+            let m = Model::new(vec![Dim::fixed(Vocab, 600)]);
+            let [emb, b3] = m.entry(
+                EntryKind::Forward,
+                [pt(&[pu, ru], DType::F32), pt(&[pu, 3, 600], DType::F32)],
+            );
+            let w2 = Linear::of(wt(&m, "w2", &[600, ru]));
+            let cur = rs(&b3.slice(1, 1u64, 1u64), &[pu, 600]).add(&emb.scale(1.0).matmul(&w2));
+            let g = m.finish([(Role::Tokens, &cur.top_k(1u64))]);
+            let d = Device::guess(cfg)
+                .pinned(pins(BF16_FORM))
+                .with_compute(Compute::Bf16);
+            let mut u = d.clone();
+            u.knobs = knobs(&["dspark_markov:step_fuse=0"]);
+            let mut rng = Noise(13579 + pu + ru);
+            let mut mk = |s: &[usize]| {
+                let n = s.iter().product();
+                IT::f32(s.to_vec(), (0..n).map(|_| rng.draw() * 0.2).collect())
+            };
+            let mut bv = vec![-2.0f32; np * 1800];
+            (0..np).for_each(|i| bv[(i * 3 + 1) * 600 + (i * 37 + 19) % 600] = 6.0);
+            let (wts, ins) = (
+                [mk(&[600, rk])],
+                [mk(&[np, rk]), IT::f32(vec![np, 3, 600], bv)],
+            );
+            let (got, base) = (
+                exec(lo(&g, &d), &wts, &ins, cfg),
+                exec(lo(&g, &u), &wts, &ins, cfg),
+            );
+            assert_eq!(got.indices().unwrap(), base.indices().unwrap());
+        }
+    }
     let mut no_step = d121.clone();
     no_step.knobs = knobs(&["dspark_markov:step_fuse=0"]);
     let ns_plan = lo(&case_graph(9), &no_step);
