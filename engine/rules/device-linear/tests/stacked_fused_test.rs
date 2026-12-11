@@ -309,11 +309,14 @@ fn stacked_fused_knobs() {
         "mma:min_blocks=3,rows=64..127",
         "mma:min_blocks=4,rows=128..255,chip=sm_121",
     ]);
-    let has = |r, d: &Device, s| fixed_meta(&plan_at(&gl, r, d).steps[0]).1.contains(s);
-    assert!(has(64, &qd, "#define SF_MMA_BLK 3") && has(128, &qd, "#define SF_MMA_BLK 4"));
-    assert!(!has(256, &qd, "#define SF_MMA_BLK 3") && !has(256, &qd, "#define SF_MMA_BLK 4"));
+    let has = |g, r, d: &Device, s| fixed_meta(&plan_at(g, r, d).steps[0]).1.contains(s);
+    let (m4, t4) = ("#define SF_MMA_BLK 4", "#define SF_MMA_T_BLK 4");
+    assert!(has(&gl, 64, &qd, "#define SF_MMA_BLK 3") && has(&gl, 128, &qd, m4));
+    assert!(!has(&gl, 256, &qd, "#define SF_MMA_BLK 3") && !has(&gl, 256, &qd, m4));
+    assert!(has(&gl, 512, &base, m4) && !has(&gl, 256, &base, m4));
+    assert!(has(&gw, 256, &base, t4) && !has(&gw, 128, &base, t4));
     let sm90 = qd.on(cuda_plat("sm_90"));
-    assert!(!has(128, &sm90, "#define SF_MMA_BLK 4"));
+    assert!(!has(&gl, 128, &sm90, m4) && !has(&gl, 512, &sm90, m4) && !has(&gw, 256, &sm90, t4));
 }
 #[test]
 fn stacked_fused_parity() {

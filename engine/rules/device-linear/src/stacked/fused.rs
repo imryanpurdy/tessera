@@ -37,12 +37,14 @@ tessera_registry::knob_table! {
 tessera_registry::knob_table! {
     kernel "stacked_fused_mma" as MmaTune;
     min_blocks, knob 1..=4, unset;
+    min_blocks = 4, rows 512..=u64::MAX, chip "sm_121";
     min_rows = 32, knob 1..=4096;
 }
 
 tessera_registry::knob_table! {
     kernel "stacked_fused_mma_t" as MmaTTune;
     min_blocks, knob 1..=4, unset;
+    min_blocks = 4, rows 256..=u64::MAX, chip "sm_121";
     min_rows = 32, knob 1..=4096;
 }
 
