@@ -731,14 +731,16 @@ static __device__ __forceinline__ void qsa_score_body(
     }
 }
 
-static __device__ __forceinline__ bool qsa_better(u32 k0, u32 i0, u32 k1, u32 i1) {
-    return (k0 > k1) || ((k0 == k1) && (i0 < i1));
-}
-
 template <int MODE>
 static __device__ __forceinline__ u32 qsa_gather_pass(
     const float* sc, u32 complete, u32 thr, u32 limit, u32 cnt,
     u32 tid, u32 warp, u32 lane, qsa_topk_smem& sm) {
+#if QSA_FAST_TOPK
+    if ((reinterpret_cast<u64>(sc) & 15ull) == 0ull) {
+        return qsa_gather_vec4<MODE, QSA_MAX_TOPK>(
+            sc, complete, thr, limit, cnt, tid, warp, lane, qsa_f32_order, sm);
+    }
+#endif
     for (u32 g0 = 0u; g0 < complete && (MODE == 0 || cnt < limit); g0 += 256u) {
         u32 g = g0 + tid;
         u32 k = (g < complete) ? qsa_f32_order(sc[g]) : 0u;
@@ -776,8 +778,15 @@ static __device__ __forceinline__ u32 qsa_gather_pass(
 
 static __device__ __forceinline__ void qsa_hist12_pick(
     const float* sc, u32 complete, u32 block_topk, u32 tid, u32 warp, u32 lane, qsa_topk_smem& sm) {
+#if QSA_FAST_TOPK
+    uint4* buf4 = reinterpret_cast<uint4*>(sm.buf);
+    uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+    for (u32 i = 0u; i < 4u; i++) buf4[tid + i * 256u] = z4;
+#else
 #pragma unroll
     for (u32 i = 0u; i < 16u; i++) sm.buf[tid + i * 256u] = 0u;
+#endif
     prim::block_sync();
     if ((reinterpret_cast<u64>(sc) & 15ull) == 0ull) {
         u32 comp4 = complete >> 2u;
@@ -919,34 +928,16 @@ static __device__ __forceinline__ void qsa_topk_expand_body(
         idxs[i] = QSA_SKIP;
     }
     prim::block_sync();
-    u32 half_n = sort_n >> 1u;
-    for (u32 k_stage = 2u; k_stage <= sort_n; k_stage <<= 1u) {
-        for (u32 j_step = k_stage >> 1u; j_step > 0u; j_step >>= 1u) {
-            for (u32 p = tid; p < half_n; p += 256u) {
-                u32 grp = p / j_step;
-                u32 rem = p - grp * j_step;
-                u32 i = grp * (j_step << 1u) + rem;
-                u32 ixj = i + j_step;
-                u32 ki = keys[i], ii = idxs[i];
-                u32 kj = keys[ixj], ij = idxs[ixj];
-                bool asc = (i & k_stage) == 0u;
-                bool swap = asc ? qsa_better(kj, ij, ki, ii) : qsa_better(ki, ii, kj, ij);
-                if (swap) {
-                    keys[i] = kj;
-                    idxs[i] = ij;
-                    keys[ixj] = ki;
-                    idxs[ixj] = ii;
-                }
-            }
-            prim::block_sync();
-        }
-    }
+    qsa_bitonic_sort(keys, idxs, sort_n, tid, warp, lane);
     u32 block_tokens = block_topk * compress;
     u32 tail_len = (pos + 1u) % compress;
+    bool pow2_c = (compress & (compress - 1u)) == 0u;
+    u32 cshift = pow2_c ? u32(__ffs(compress) - 1) : 0u;
+    u32 cmask = compress - 1u;
     for (u32 i = tid; i < picks; i += QSA_BATCH_THREADS) {
         if (i < block_tokens) {
-            u32 b = idxs[i / compress];
-            dst[i] = b * compress + (i % compress);
+            u32 b = pow2_c ? idxs[i >> cshift] : idxs[i / compress];
+            dst[i] = pow2_c ? ((b << cshift) + (i & cmask)) : (b * compress + (i % compress));
         } else if (i < block_tokens + tail_len) {
             dst[i] = complete * compress + (i - block_tokens);
         } else {

@@ -27,6 +27,7 @@ tessera_registry::knob_table! {
     min_blocks, knob 1..=4, unset;
     tc_min_blocks, knob 1..=5, unset;
     tc_min_blocks = 5, chip "sm_121";
+    fast_topk = 1, knob 0..=1;
 }
 
 tessera_lower::knob_table! {
@@ -44,17 +45,25 @@ const QSA_LOCAL: &[(&str, &str)] = &[
 tessera_device::device_module!(qsa_text = Cuda("qsa.cu", KERNEL_QSA, QSA_LOCAL));
 tessera_device::device_module!(rocm_qsa_text = Rocm("qsa.kernel", KERNEL_QSA, QSA_LOCAL));
 
-fn qsa_source(rocm: bool, entry: &'static str, def: Option<(&'static str, usize)>) -> Source {
+fn qsa_source_defs(
+    rocm: bool,
+    entry: &'static str,
+    defs: impl IntoIterator<Item = (&'static str, usize)>,
+) -> Source {
     if rocm {
-        let text = tessera_device::cuda_prefixed(rocm_qsa_text(), def);
+        let text = tessera_device::cuda_prefixed(rocm_qsa_text(), defs);
         Source::rocm(text, entry)
     } else {
-        let text = tessera_device::cuda_prefixed(qsa_text(), def);
+        let text = tessera_device::cuda_prefixed(qsa_text(), defs);
         Source::Fixed {
             text: ByBackend::from_fn(|_| text),
             entry,
         }
     }
+}
+
+fn qsa_source(rocm: bool, entry: &'static str, def: Option<(&'static str, usize)>) -> Source {
+    qsa_source_defs(rocm, entry, def)
 }
 
 fn k_fmt_code(form: &dyn Stored) -> Option<usize> {
@@ -321,12 +330,13 @@ fn qkeys_inc_launches(k: &FastQsaKeysInc, step: &Step) -> Vec<Launch> {
     source = qbatch_source(self),
     launches = qbatch_launches,
     load = qbatch_load,
-    load_key = tessera_lower::load_key(((self.seqs, self.rows, self.queries, self.max_blocks, self.heads, self.dim, self.context, self.rocm), (self.picks, self.block_topk, self.compress, self.batch, self.ragged, self.q_bf16, self.bk_bf16, self.tc_bf16, self.min_blocks, self.cached, self.kept.name(), self.score_off))),
+    load_key = tessera_lower::load_key(((self.seqs, self.rows, self.queries, self.max_blocks, self.heads, self.dim, self.context, self.rocm), (self.picks, self.block_topk, self.compress, self.batch, self.ragged, self.q_bf16, self.bk_bf16, self.tc_bf16), (self.min_blocks, self.fast_topk, self.cached, self.kept.name(), self.score_off))),
     unproven,
 )]
 struct FastQsaBatch {
     batch: usize,
     min_blocks: Option<usize>,
+    fast_topk: bool,
     seqs: usize,
     rows: usize,
     rows_ext: Extent,
@@ -354,7 +364,14 @@ fn qbatch_source(k: &FastQsaBatch) -> Source {
     } else {
         ("tessera_qsa_batch_v2", "QSA_BATCH_MIN_BLOCKS")
     };
-    qsa_source(k.rocm, entry, k.min_blocks.map(|v| (key, v)))
+    let mut defs: Vec<(&'static str, usize)> = Vec::new();
+    if let Some(v) = k.min_blocks {
+        defs.push((key, v));
+    }
+    if !k.fast_topk {
+        defs.push(("QSA_FAST_TOPK", 0));
+    }
+    qsa_source_defs(k.rocm, entry, defs)
 }
 
 fn qbatch_needs(k: &FastQsaBatch) -> Needs {
@@ -687,12 +704,13 @@ fn check_qsa_mode(
     }
     let picks = budget.checked_add(compress)?.checked_sub(1)?;
     let target = tessera_lower::plan_target(tree, span.rows);
-    let (score_batch, keys_min_blocks, min_blocks) = if rocm {
+    let (score_batch, keys_min_blocks, min_blocks, fast_topk) = if rocm {
         let rt = RocmTune::at(&tree.knobs, target);
         (
             rt.score_batch(),
             rt.keys_waves_per_eu().map(|v| v as u32),
             rt.waves_per_eu(),
+            true,
         )
     } else {
         let tune = Tune::at(&tree.knobs, target);
@@ -705,6 +723,7 @@ fn check_qsa_mode(
             tune.score_batch(),
             tune.keys_min_blocks().map(|v| v as u32),
             mb,
+            tune.fast_topk() != 0,
         )
     };
     let batch = span.rows.clamp(1, score_batch);
@@ -748,6 +767,7 @@ fn check_qsa_mode(
     let mk_batch = |bk_bf16, cached, score_off| FastQsaBatch {
         batch,
         min_blocks,
+        fast_topk,
         seqs,
         rows: span.rows,
         rows_ext,
