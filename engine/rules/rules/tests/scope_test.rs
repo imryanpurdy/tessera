@@ -35,6 +35,14 @@ fn rules_knob_scope() {
         max_rows: 16,
     };
     scope::gt(gdn_ab(&gab), &g, "cuda_gdn_ab:warps=8", [256, 128]);
+    let pg = lower(&gdn_ab(&gab), 0, &[(Rows, 1)], &g1).unwrap();
+    let kg = &pg
+        .steps
+        .iter()
+        .find(|x| x.kernel.name() == "cuda_gdn_ab")
+        .unwrap()
+        .kernel;
+    assert_eq!(kg.shape(), Some(Shape::grid((64, 1), 256)));
     let chk = |gr: &tessera_graph::Graph, r, d: &Device| {
         let p = lower(gr, 0, &[(Rows, r)], &d.clone().favoring("cuda_bf16_multi")).unwrap();
         let k = &p
