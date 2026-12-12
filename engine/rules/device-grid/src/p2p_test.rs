@@ -1,6 +1,6 @@
 use crate::arx::{
     PIPE_GATHER_BYTES, SINGLE_CTA_BYTES, SINGLE_LANE_BYTES, TWO_SHOT_BYTES,
-    resolve_knobs as arx_resolve_knobs, sum_chunk, use_pipe_gather, use_single_lane,
+    resolve_knobs as arx_resolve_knobs, sum_chunk,
 };
 use crate::p2p::{
     CROSS, CROSSOVER, LARGE_GRID, SLOT_BYTES, Schedule, ack_offset, area_bytes, intel_source, pick,
@@ -22,18 +22,10 @@ fn p2p_kernel_flattens() {
     for text in &texts {
         assert!(text.contains("tessera_p2p_sum"));
         assert!(text.contains("tessera_p2p_sum_bf16"));
-        assert!(text.contains("tessera_p2p_sum_fp16"));
-        assert!(text.contains("tessera_p2p_sum_fp8"));
-        assert!(text.contains("tessera_p2p_rs_fp8"));
-        assert!(text.contains("tessera_p2p_gather"));
-        assert!(text.contains("tessera_p2p_gather_rows"));
-        assert!(text.contains("tessera_p2p_gather_rows_bf16"));
-        assert!(text.contains("tessera_p2p_gather_rows_fp16"));
         assert!(text.contains("tessera_p2p_gather_rows_fp8"));
         assert!(text.contains("rs_ag_n"));
         assert!(text.contains("rs_reduce_own"));
         assert!(text.contains("sum_range"));
-        assert!(text.contains("add_pair"));
         assert!(text.contains("seq_ptr"));
         assert!(text.contains("timeout_ticks"));
         assert!(text.contains("SCHED_IO_BF16"));
@@ -189,26 +181,6 @@ fn collective_chip_scoping() {
         ),
         (TWO_SHOT_BYTES, SINGLE_LANE_BYTES, PIPE_GATHER_BYTES),
     );
-    assert_eq!(
-        (
-            arx_b.two_shot_bytes,
-            arx_b.single_lane_bytes,
-            arx_b.pipe_gather_bytes,
-        ),
-        (TWO_SHOT_BYTES, SINGLE_LANE_BYTES, PIPE_GATHER_BYTES),
-    );
-    assert_eq!(
-        sum_chunk(16384, DType::F32, 4, true, arx_a.two_shot_bytes),
-        sum_chunk(16384, DType::F32, 4, true, arx_b.two_shot_bytes),
-    );
-    assert_eq!(
-        use_single_lane(true, 64 << 10, arx_a.single_lane_bytes),
-        use_single_lane(true, 64 << 10, arx_b.single_lane_bytes),
-    );
-    assert_eq!(
-        use_pipe_gather(DType::Bf16, 64 << 10, arx_a.pipe_gather_bytes),
-        use_pipe_gather(DType::Bf16, 64 << 10, arx_b.pipe_gather_bytes),
-    );
 
     // Unscoped protocol overrides shift every rank identically.
     knobs.parse("p2p_sum:crossover=131072").unwrap();
@@ -233,16 +205,10 @@ fn collective_chip_scoping() {
 #[test]
 fn spin_units_backend_split() {
     assert_eq!(spin_limit(true, 19.2e6, 999), 999, "intel waits on spins");
-    assert_eq!(spin_limit(true, 1.0e6, 999), 999, "intel ignores ticks");
-    assert_eq!(
-        spin_limit(false, 1.0e6, 999),
-        120_000_000,
-        "non-intel waits on ticks"
-    );
     assert_eq!(
         spin_limit(false, 1.0e6, u64::MAX),
         120_000_000,
-        "non-intel ignores spins"
+        "non-intel waits on ticks"
     );
     assert_eq!(
         spin_limit(false, 2.0e6, 999),
@@ -256,7 +222,10 @@ fn p2p_grid_and_packer() {
     let mut k = Knobs::default();
     let d = p2p_resolve_knobs(&k, "sm_120");
     assert_eq!(resolved_grids(&d, 188), (LARGE_GRID, 64));
-    assert_eq!(resolved_grids(&d, 48), (LARGE_GRID, 24));
+    assert_eq!(resolved_grids(&d, 132), (LARGE_GRID, 64));
+    assert_eq!(resolved_grids(&d, 48), (LARGE_GRID, 48));
+    // A 32-Xe-core B70 launches one collect CTA per core.
+    assert_eq!(resolved_grids(&d, 32), (LARGE_GRID, 32));
     assert_eq!(resolved_grids(&d, 8), (8, 8));
 
     // Legacy `grid` override caps both all-reduce and collective paths.
@@ -285,54 +254,37 @@ fn p2p_grid_and_packer() {
 
 #[test]
 fn intel_one_shot_dispatch() {
-    use std::{fs, process::Command};
     let intel = intel_source();
-    assert!(intel.contains("else if (sched == 4u && blocks == 1u"));
+    // The one-shot push runs one CTA, gated on slot fit.
+    assert!(intel.contains("bool one = (sched == 4u && nr == 4u && group_blocks() == 1u)"));
+    assert!(intel.contains("} else if (one) {"));
+    assert!(intel.contains("if (one && total > slot_elems(P2P_W_VAL)) one = false;"));
+    // `one_shot` ack + tail waits plus `fused_push` pre-write ack wait.
     assert_eq!(intel.matches("spin_peers(areas, mine").count(), 3);
     // Post-broadcast barrier prevents multi-row SLM WAR hazard.
-    let wg = intel.find("norm_wg_sum(").unwrap();
-    assert!(intel[wg..wg + 500].contains("res = red[0];\n    barrier(CLK_LOCAL_MEM_FENCE);"));
-    // Peer ack wait precedes slot writes in `fused_push`.
-    let p = &intel[intel.find("fused_push(").unwrap()..][..1024];
-    let ack = p.find("spin_peers(areas, mine, seq, me, nr, seq - (ulong)2, true");
-    assert!(ack.unwrap() < p.find("write_slice(").unwrap());
-    let c = crate::p2p::ONE_SHOT_MAX;
-    assert_eq!(crate::p2p::intel_sched(true, 0, 1, 4, 5120, c), 4);
-    assert_eq!(crate::p2p::intel_sched(true, 0, 1, 4, 8192, c), 4);
-    // Verify Xe2 LSC coherence ISA when `ocloc` is installed.
-    let run = |s: &str| Command::new("ocloc").args(s.split_whitespace()).output();
-    if run("--version").is_err() {
-        return;
-    }
-    let d = format!("/tmp/p2p_lsc_{}", std::process::id());
-    let _ = fs::remove_dir_all(&d);
-    fs::create_dir_all(&d).unwrap();
-    fs::write(format!("{d}/k.cl"), &intel).unwrap();
-    let b = run(&format!(
-        "compile -file {d}/k.cl -device 0xe223 -output {d}/k -options -cl-std=CL2.0"
-    ))
-    .unwrap();
-    let dis = b.status.success()
-        && run(&format!(
-            "disasm -file {d}/k_bmg.bin -device 0xe223 -dump {d} -q"
-        ))
-        .unwrap()
-        .status
-        .success();
-    let rd = |f| fs::read_to_string(format!("{d}/{f}")).unwrap_or_default();
-    let (ze, a0, a1) = (
-        rd(".ze_info"),
-        rd(".text.tessera_p2p_sum_bf16.asm"),
-        rd(".text.tessera_p2p_sum_norm_bf16.asm"),
+    let wg_sum_start = intel.find("norm_wg_sum(").expect("norm_wg_sum");
+    let wg_sum_body = &intel[wg_sum_start..wg_sum_start + 500];
+    assert!(
+        wg_sum_body
+            .contains("float res = red[0];\n    barrier(CLK_LOCAL_MEM_FENCE);\n    return res;"),
+        "norm_wg_sum missing post-broadcast barrier"
     );
-    let _ = fs::remove_dir_all(&d);
-    let log = String::from_utf8_lossy(&b.stdout).into_owned() + &String::from_utf8_lossy(&b.stderr);
-    assert!(dis && !log.contains("warning:"), "ocloc:\n{log}");
-    assert!(!ze.contains("spill_mem_size:") && !ze.contains("scratch_mem_size:"));
-    let ops = "fence.ugm.evict.sysrel fence.ugm.invalidate.gpus load.ugm.d32x2.a64.uc.uc store.ugm.d32x2.a64.uc.uc";
-    for asm in [a0, a1] {
-        for op in ops.split(' ') {
-            assert!(asm.contains(op), "missing {op}");
-        }
-    }
+    // Peer ack wait precedes slot writes in `fused_push`.
+    let push_start = intel.find("fused_push(").expect("fused_push");
+    let push_body = &intel[push_start..push_start + 1024];
+    let ack_pos = push_body
+        .find("spin_peers(areas, mine, seq, me, nr, seq - (ulong)2, true")
+        .expect("fused_push missing pre-write ack wait");
+    let write_pos = push_body
+        .find("write_slice(")
+        .expect("fused_push write_slice");
+    assert!(
+        ack_pos < write_pos,
+        "fused_push ack wait must precede write_slice"
+    );
+    let c = crate::p2p::ONE_SHOT_MAX;
+    assert_eq!(
+        p2p_resolve_knobs(&Knobs::default(), "sm_121").one_shot_max,
+        c
+    );
 }

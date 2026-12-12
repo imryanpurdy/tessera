@@ -7,7 +7,6 @@ use super::{
 use tessera_engine_comm::{ArxLink, Fabric, Port, single_lane_for};
 use tessera_lower::{Knobs, knob_faults};
 use tessera_mem::DType;
-
 #[test]
 fn arx_kernel_flattens() {
     let options = tessera_device::Options::plain(tessera_device::Backend::Cuda);
@@ -74,7 +73,6 @@ fn arx_kernel_flattens() {
     assert!(disjoint(u64::MAX - 0x400, 0x400, 0x1000, 0x400));
     assert!(!disjoint(u64::MAX - 0x400, 0x400, u64::MAX - 0x200, 0x200));
 }
-
 #[test]
 fn sum_chunk_bounds() {
     for wire in [DType::F32, DType::Bf16, DType::Fp8] {
@@ -130,7 +128,6 @@ fn sum_chunk_bounds() {
     assert!(!forward_overlap(0x1010, 0x1000, 64));
     assert!(forward_overlap(0x1000, 0x1010, 64));
 }
-
 #[test]
 fn rs_offset_bounds() {
     // Near u32::MAX aligned to 1024 without allocating.
@@ -150,7 +147,6 @@ fn rs_offset_bounds() {
         u64::from(len).div_ceil(u64::from(max_part)) as usize
     );
 }
-
 #[test]
 fn arx_threshold_knobs() {
     assert!(knob_faults().is_empty(), "{:?}", knob_faults());
@@ -179,7 +175,6 @@ fn arx_threshold_knobs() {
     );
     assert_eq!(def.single_cta_bytes(), SINGLE_CTA_BYTES);
     assert_eq!(def.pipe_gather_bytes(), PIPE_GATHER_BYTES);
-
     // Default dispatch behavior around exact boundaries.
     let sl4 = def.single_lane_bytes(|| default_single_lane(4, 1, sl_def));
     assert!(use_single_lane(true, SINGLE_LANE_BYTES, sl4));
@@ -201,7 +196,6 @@ fn arx_threshold_knobs() {
         PIPE_GATHER_BYTES / 2 + 1,
         def.pipe_gather_bytes()
     ));
-
     // Overridden thresholds flip the dispatch decisions.
     let mut ov_knobs = Knobs::default();
     ov_knobs.parse("arx_sum:single_lane_bytes=65536").unwrap();
@@ -226,7 +220,6 @@ fn arx_threshold_knobs() {
         128 << 10,
         ov.pipe_gather_bytes()
     ));
-
     // Zero disables single-lane/CTA and pipelines non-empty gathers.
     let mut zero_knobs = Knobs::default();
     zero_knobs.parse("arx_sum:single_lane_bytes=0").unwrap();
@@ -240,13 +233,11 @@ fn arx_threshold_knobs() {
     ));
     assert!(!use_single_cta(1, zero.single_cta_bytes()));
     assert!(use_pipe_gather(DType::Bf16, 1, zero.pipe_gather_bytes()));
-
     // Inline completion trailer must still fit inside `ArxLink::SLOT_BYTES`.
     let high = 128usize << 20;
     assert!(use_single_lane(true, ArxLink::SLOT_BYTES - 8, high));
     assert!(!use_single_lane(true, ArxLink::SLOT_BYTES - 7, high));
     assert!(!use_single_lane(true, ArxLink::SLOT_BYTES, high));
-
     // Multi-rail and two-rank thresholds override uneven defaults group-wide.
     let mut rail = Knobs::default();
     rail.parse("arx_sum:multi_lane_bytes=98304").unwrap();
@@ -288,7 +279,6 @@ fn arx_threshold_knobs() {
         resolve_knobs(&chip_rail, "sm_121a", 20, 4, 2).single_lane_bytes,
         MULTI_LANE_BYTES
     );
-
     // Out-of-range values above 128 MiB are rejected.
     let too_big = (128usize << 20) + 1;
     for name in [
@@ -302,7 +292,6 @@ fn arx_threshold_knobs() {
         assert!(bad.parse(&format!("arx_sum:{name}={too_big}")).is_err());
     }
 }
-
 #[test]
 fn single_lane_balance() {
     for ranks in 2..=8usize {

@@ -1,11 +1,11 @@
 //! Tests for the fused Intel consumers and residency.
 
 use super::fused::{
-    HC_POST_BF16_ENTRY, HC_POST_ENTRY, ONE_SHOT_MAX, SUM_NORM_BF16_ENTRY, SUM_NORM_ENTRY,
-    ack_offset, area_bytes, fused_by_wire, hc_post_fusable, intel_sched, intel_source,
-    resident_payload, resident_ranges, source, touched_ranges,
+    FUSED_MAX_WIDTH, HC_POST_BF16_ENTRY, HC_POST_ENTRY, ONE_SHOT_MAX, SUM_NORM_BF16_ENTRY,
+    SUM_NORM_ENTRY, ack_offset, area_bytes, fused_by_wire, fused_width_ok, hc_post_fusable,
+    intel_source, resident_payload, resident_ranges, source, touched_ranges,
 };
-use super::{LARGE_GRID, MAX_BYTES, resolve_knobs};
+use super::{MAX_BYTES, resolve_knobs};
 use tessera_lower::Knobs;
 use tessera_mem::DType;
 use tessera_run::HcPostSum;
@@ -121,7 +121,7 @@ fn resident_ranges_align() {
             assert_eq!(len % page, 0, "page {page}: len {len} unaligned");
             assert!(
                 off + len <= area.next_multiple_of(page),
-                "page {page}: {off}+{len} past the area"
+                "page {page}: {off}+{len} past area"
             );
         }
         for &(off, len) in &touched {
@@ -147,14 +147,15 @@ fn resident_ranges_align() {
 }
 
 #[test]
-fn one_shot_select() {
-    let c = ONE_SHOT_MAX;
-    assert_eq!(intel_sched(true, 0, 1, 4, c, c), 4);
-    assert_eq!(intel_sched(true, 0, 1, 4, c + 1, c), 2);
-    assert_eq!(intel_sched(true, 0, 1, 4, 5120, 0), 2);
-    assert_eq!(intel_sched(true, 0, LARGE_GRID, 4, 5120, c), 2);
-    assert_eq!(intel_sched(true, 2, 1, 4, 5120, c), 2);
-    assert_eq!(intel_sched(true, 0, 1, 8, 5120, c), 2);
-    assert_eq!(intel_sched(false, 0, 1, 4, 5120, c), 0);
-    assert_eq!(resolve_knobs(&Knobs::default(), "sm_121").one_shot_max, c);
+fn fused_width_gate() {
+    assert!(fused_width_ok(3072, FUSED_MAX_WIDTH));
+    assert!(fused_width_ok(5120, FUSED_MAX_WIDTH));
+    assert!(!fused_width_ok(5121, FUSED_MAX_WIDTH));
+    assert!(!fused_width_ok(0, FUSED_MAX_WIDTH));
+    assert!(!fused_width_ok(5118, FUSED_MAX_WIDTH));
+    assert!(!fused_width_ok(5124, FUSED_MAX_WIDTH));
+    assert_eq!(
+        resolve_knobs(&Knobs::default(), "sm_121").fused_max_width,
+        FUSED_MAX_WIDTH
+    );
 }

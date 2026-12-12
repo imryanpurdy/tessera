@@ -11,7 +11,6 @@ use tessera_gpukit::device::KernelStats;
 use tessera_lower::{ByBackend, Collective, Kernel, KernelRef, Launch, Resident, Source, Step};
 use tessera_run::{FormMeta, Item as Placed, ItemKind, KeptDesc, Layout as GridLayout};
 use tessera_run_device::marks;
-
 #[test]
 fn prepares_resident_sources() {
     let plain = "extern \"C\" __global__ void step() {}";
@@ -27,7 +26,6 @@ fn prepares_resident_sources() {
     let (edited_off, on) = prepare_source(plain, Some(plain), false);
     assert!(!on && edited_off.unwrap().starts_with(marks::OFF));
 }
-
 #[test]
 fn formats_telemetry_lines() {
     let stats = KernelStats {
@@ -53,12 +51,10 @@ fn formats_telemetry_lines() {
     let without = format_summary("whole", 20, 256, 2, None);
     assert!(!without.contains("regs="));
 }
-
 fn read_at<T: Copy>(raw: &[u8], offset: u64) -> T {
     let at = offset as usize;
     unsafe { std::ptr::read_unaligned(raw[at..at + size_of::<T>()].as_ptr().cast()) }
 }
-
 fn placed(at: u64, kind: ItemKind, elem: &'static str, shape: [u32; 4]) -> Placed {
     let dims = shape.iter().take_while(|&&d| d > 0).count() as u32;
     Placed {
@@ -72,7 +68,6 @@ fn placed(at: u64, kind: ItemKind, elem: &'static str, shape: [u32; 4]) -> Place
         form: None,
     }
 }
-
 fn sample_kept(pages: Option<u64>, slots: u32, context: u32, interleaved: bool) -> KeptDesc {
     let page_rows = if pages.is_some() {
         16
@@ -94,7 +89,6 @@ fn sample_kept(pages: Option<u64>, slots: u32, context: u32, interleaved: bool) 
         interleaved,
     }
 }
-
 fn sample_items() -> [Placed; 4] {
     let mut rot = placed(0x2000, ItemKind::Input, "trellis_k4", [64, 128, 0, 0]);
     rot.share = [0, 0, 64, 128];
@@ -120,20 +114,17 @@ fn sample_items() -> [Placed; 4] {
         placed(0x6000, ItemKind::Output, "f32", [4, 256, 0, 0]),
     ]
 }
-
 fn synth_pages(kept: &[KeptDesc]) -> Vec<u32> {
     let mut out = Vec::new();
     fill_pages(kept, &mut out);
     out
 }
-
 fn pack_bufs(items: &[Placed], scratch: Option<(u64, usize)>, kept: &[KeptDesc]) -> TableBufs {
     let mut bufs = TableBufs::default();
     fill_pages(kept, &mut bufs.synth);
     pack_into(items, scratch, kept, Ref::NONE, &mut bufs).unwrap();
     bufs
 }
-
 #[test]
 fn packs_table_records() {
     let dense = sample_kept(None, 2, 16, false);
@@ -201,7 +192,6 @@ fn packs_table_records() {
         (1, 16, 256, F32)
     );
 }
-
 #[test]
 fn kv_page_modes() {
     let paged = sample_kept(Some(0xA000), 2, 32, false);
@@ -214,26 +204,21 @@ fn kv_page_modes() {
     let inter = sample_kept(None, 2, 3, true);
     assert_eq!(synth_pages(&[inter]), [0, 2, 4, 1, 3, 5]);
 }
-
 #[derive(Debug)]
 struct Stub(Vec<Collective>);
-
 impl Kernel for Stub {
     fn name(&self) -> &'static str {
         "stub"
     }
-
     fn source(&self) -> Source {
         Source::Fixed {
             text: ByBackend::default(),
             entry: "stub",
         }
     }
-
     fn launches(&self, _: &Step) -> Vec<Launch> {
         Vec::new()
     }
-
     fn resident(&self) -> Option<Resident> {
         Some(Resident {
             threads: 64,
@@ -243,7 +228,6 @@ impl Kernel for Stub {
         })
     }
 }
-
 #[test]
 fn plans_collective_lanes() {
     let kernel = KernelRef::new(Stub(vec![Collective::Sum, Collective::SumBf16]));
@@ -261,12 +245,10 @@ fn plans_collective_lanes() {
     assert_eq!(lanes, [(Op::Sum, BF16), (Op::Gather, F32), (Op::Sum, F32)]);
     assert_eq!(sums.pools[0].send_bytes as usize, crate::sums::RELAY);
 }
-
 fn sample_bufs() -> TableBufs {
     let dense = sample_kept(None, 2, 16, false);
     pack_bufs(&sample_items(), Some((0x9000, 512)), &[dense])
 }
-
 #[test]
 fn caches_refill_records() {
     let mut cache = RefillCache::default();
@@ -274,19 +256,15 @@ fn caches_refill_records() {
     assert!(cache.needs_refill(&first));
     cache.store(&mut first);
     assert!(!cache.needs_refill(&sample_bufs()));
-
     let mut diff_item = sample_bufs();
     diff_item.items[0].at.offset += 64;
     assert!(cache.needs_refill(&diff_item));
-
     let mut diff_form = sample_bufs();
     diff_form.forms[0].suh.offset += 64;
     assert!(cache.needs_refill(&diff_form));
-
     let mut diff_kept = sample_bufs();
     diff_kept.kept[0].base.offset += 64;
     assert!(cache.needs_refill(&diff_kept));
-
     let mut diff_pages = sample_bufs();
     diff_pages.synth[1] = 2;
     assert!(cache.needs_refill(&diff_pages));
@@ -295,7 +273,6 @@ fn caches_refill_records() {
     updated.synth[1] = 2;
     assert!(!cache.needs_refill(&updated));
 }
-
 #[test]
 fn sum_kernel_flattens() {
     let options = tessera_device::Options::plain(tessera_device::Backend::Cuda);

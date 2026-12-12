@@ -1,0 +1,767 @@
+// Intel Xe2 V2 P2P kernels: SIMD32, uint4 wire transfers.
+
+#ifdef P2P_INTEL
+
+// One V2 wait turn: fault then the 256-turn spin cap.
+static inline bool spin_v2_guard(
+    ulong spin, ulong* next_check, ulong max_spins, __global uint* fault,
+    __local int* stop) {
+    if (load_fault(fault) != 0u) {
+        *stop = 1;
+        return true;
+    }
+    if (spin >= *next_check) {
+        *next_check += 256ul;
+        if (max_spins != 0ul && spin > max_spins) {
+            cas_fault(fault, STATUS_TIMEOUT);
+            *stop = 1;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Leader polls all peer flags.
+static inline bool spin_peers_v2(
+    __global const ulong* areas, ulong mine, ulong seq, uint me, uint nr,
+    ulong want, bool acks, bool lean, ulong max_spins, __global uint* fault,
+    __local int* stop) {
+    if (is_leader_thread()) {
+        uint cap = spin_cap(lean, want, seq);
+        ulong spin = 1ul;
+        uint steps = 1u;
+        ulong next_check = 256ul;
+        while (!peers_at(areas, mine, seq, me, nr, want, acks)) {
+            if (spin_v2_guard(spin, &next_check, max_spins, fault, stop)) break;
+            spin += spin_delay(spin, steps);
+            steps = steps < cap ? (steps << 1u) : cap;
+            spin++;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (*stop != 0) return false;
+    if (!acks && !lean) fence_acq();
+    return true;
+}
+
+// Leader spins on one flag, then releases the group.
+static inline bool spin_flag_v2(
+    __global const ulong* p, ulong want, ulong seq, bool lean, ulong max_spins,
+    __global uint* fault, __local int* stop) {
+    if (is_leader_thread()) {
+        uint cap = spin_cap(lean, want, seq);
+        ulong spin = 1ul;
+        uint steps = 1u;
+        ulong next_check = 256ul;
+        while (load_acq_sys(p) < want) {
+            if (spin_v2_guard(spin, &next_check, max_spins, fault, stop)) break;
+            spin += spin_delay(spin, steps);
+            steps = steps < cap ? (steps << 1u) : cap;
+            spin++;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    return *stop == 0;
+}
+
+// Multi-CTA publish barrier before the device counter.
+static inline bool last_cta_v2_sys(__global uint* cnt, __local int* is_last) {
+    fence_rel(true);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (group_blocks() == 1u) return true;
+    if (is_leader_thread()) {
+        uint prev = atomic_fetch_add_explicit(
+            (__global atomic_uint*)cnt, 1u, memory_order_acq_rel, memory_scope_device);
+        int last = (prev + 1u == group_blocks()) ? 1 : 0;
+        *is_last = last;
+        if (last) {
+            atomic_store_explicit(
+                (__global atomic_uint*)cnt, 0u, memory_order_relaxed, memory_scope_device);
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    return *is_last != 0;
+}
+
+// Multi-CTA ack barrier, no `dst` eviction.
+static inline bool last_cta_v2_ack(__global uint* cnt, __local int* is_last) {
+    barrier(CLK_GLOBAL_MEM_FENCE);
+    if (group_blocks() == 1u) return true;
+    if (is_leader_thread()) {
+        uint prev = atomic_fetch_add_explicit(
+            (__global atomic_uint*)cnt, 1u, memory_order_acq_rel, memory_scope_device);
+        int last = (prev + 1u == group_blocks()) ? 1 : 0;
+        *is_last = last;
+        if (last) {
+            atomic_store_explicit(
+                (__global atomic_uint*)cnt, 0u, memory_order_relaxed, memory_scope_device);
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    return *is_last != 0;
+}
+
+static inline uint4 load_src_bf16_u4(ulong src, uint q, bool al_src, bool al16, bool io_bf16) {
+    if (io_bf16 && al16) return ((__global const uint4*)src)[q];
+    uint j = q << 1;
+    uint2 a = pack_bf16x4(load_io4(src, j, al_src, io_bf16));
+    uint2 b = pack_bf16x4(load_io4(src, j + 1u, al_src, io_bf16));
+    return u4_of(a.x, a.y, b.x, b.y);
+}
+
+static inline void store_dst_bf16_u4(
+    ulong dst, uint q, float4 lo, float4 hi, bool al_dst, bool al16, bool io_bf16) {
+    if (io_bf16 && al16) {
+        uint2 a = pack_bf16x4(lo);
+        uint2 b = pack_bf16x4(hi);
+        ((__global uint4*)dst)[q] = u4_of(a.x, a.y, b.x, b.y);
+        return;
+    }
+    uint j = q << 1;
+    store_io4(dst, j, lo, al_dst, io_bf16);
+    store_io4(dst, j + 1u, hi, al_dst, io_bf16);
+}
+
+// Broadcast `src` to all three peers.
+static inline void v2_broadcast_bf16(
+    ulong r_sys0, ulong r_sys1, ulong r_phb, ulong local_dst,
+    ulong src, uint n, uint lo4, uint hi4, bool al_src, bool al_local, bool io_bf16) {
+    uint tid = lane_tid();
+    uint nt = lane_nt();
+    bool al16 = (src & 15ul) == 0ul;
+    bool loc16 = local_dst != 0ul && io_bf16 && (local_dst & 15ul) == 0ul;
+    uint p0 = (lo4 & 1u) ? (lo4 + 1u) : lo4;
+    uint p1 = hi4 & ~1u;
+    if (lo4 < hi4 && (lo4 & 1u) != 0u && tid == 0u) {
+        uint2 w = pack_bf16x4(load_io4(src, lo4, al_src, io_bf16));
+        store_u2_at(r_sys0, lo4, w);
+        store_u2_at(r_sys1, lo4, w);
+        store_u2_at(r_phb, lo4, w);
+        if (local_dst != 0ul) store_io4(local_dst, lo4, unpack_bf16x4(w), al_local, io_bf16);
+    }
+    for (uint q = (p0 >> 1) + tid; q < (p1 >> 1); q += nt) {
+        uint4 pk = load_src_bf16_u4(src, q, al_src, al16, io_bf16);
+        store_u4_at(r_sys0, q, pk);
+        store_u4_at(r_sys1, q, pk);
+        store_u4_at(r_phb, q, pk);
+        if (local_dst != 0ul) {
+            if (loc16) {
+                ((__global uint4*)local_dst)[q] = pk;
+            } else {
+                uint j = q << 1;
+                store_io4(local_dst, j, unpack_bf16x4((uint2)(pk.x, pk.y)), al_local, io_bf16);
+                store_io4(local_dst, j + 1u, unpack_bf16x4((uint2)(pk.z, pk.w)), al_local, io_bf16);
+            }
+        }
+    }
+    if (p1 < hi4 && p1 >= p0 && tid == 0u) {
+        uint2 w = pack_bf16x4(load_io4(src, p1, al_src, io_bf16));
+        store_u2_at(r_sys0, p1, w);
+        store_u2_at(r_sys1, p1, w);
+        store_u2_at(r_phb, p1, w);
+        if (local_dst != 0ul) store_io4(local_dst, p1, unpack_bf16x4(w), al_local, io_bf16);
+    }
+    if (is_leader_block()) {
+        uint base = (n / 4u) * 4u;
+        if (tid < n - base) {
+            float tv = round_wire(load_io1(src, base + tid, io_bf16), WIRE_BF16);
+            store_fresh_f32(tail_floats(r_sys0, base, WIRE_BF16) + tid, tv);
+            store_fresh_f32(tail_floats(r_sys1, base, WIRE_BF16) + tid, tv);
+            store_fresh_f32(tail_floats(r_phb, base, WIRE_BF16) + tid, tv);
+            if (local_dst != 0ul) store_io1(local_dst, base + tid, tv, io_bf16);
+        }
+    }
+}
+
+static inline void v2_broadcast_f32(
+    ulong r_sys0, ulong r_sys1, ulong r_phb, ulong local_dst,
+    ulong src, uint n, uint lo4, uint hi4, bool al_src, bool al_local, bool io_bf16) {
+    uint tid = lane_tid();
+    uint nt = lane_nt();
+    for (uint j = lo4 + tid; j < hi4; j += nt) {
+        float4 v = load_io4(src, j, al_src, io_bf16);
+        uint4 u = as_uint4(v);
+        store_u4_at(r_sys0, j, u);
+        store_u4_at(r_sys1, j, u);
+        store_u4_at(r_phb, j, u);
+        if (local_dst != 0ul) store_io4(local_dst, j, v, al_local, io_bf16);
+    }
+    if (is_leader_block()) {
+        uint base = (n / 4u) * 4u;
+        if (tid < n - base) {
+            float tv = load_io1(src, base + tid, io_bf16);
+            store_fresh_f32(tail_floats(r_sys0, base, WIRE_F32) + tid, tv);
+            store_fresh_f32(tail_floats(r_sys1, base, WIRE_F32) + tid, tv);
+            store_fresh_f32(tail_floats(r_phb, base, WIRE_F32) + tid, tv);
+            if (local_dst != 0ul) store_io1(local_dst, base + tid, tv, io_bf16);
+        }
+    }
+}
+
+// Single-peer uint4 BF16 push with direct aligned load.
+static inline void v2_push_peer_bf16(
+    ulong rem, ulong src, uint n, uint lo4, uint hi4, bool al_src, bool io_bf16) {
+    uint tid = lane_tid();
+    uint nt = lane_nt();
+    bool al16 = (src & 15ul) == 0ul;
+    uint p0 = (lo4 & 1u) ? (lo4 + 1u) : lo4;
+    uint p1 = hi4 & ~1u;
+    if (lo4 < hi4 && (lo4 & 1u) != 0u && tid == 0u) {
+        store_u2_at(rem, lo4, pack_bf16x4(load_io4(src, lo4, al_src, io_bf16)));
+    }
+    for (uint q = (p0 >> 1) + tid; q < (p1 >> 1); q += nt) {
+        store_u4_at(rem, q, load_src_bf16_u4(src, q, al_src, al16, io_bf16));
+    }
+    if (p1 < hi4 && p1 >= p0 && tid == 0u) {
+        store_u2_at(rem, p1, pack_bf16x4(load_io4(src, p1, al_src, io_bf16)));
+    }
+    if (is_leader_block()) {
+        uint base = (n / 4u) * 4u;
+        if (tid < n - base) {
+            float tv = round_wire(load_io1(src, base + tid, io_bf16), WIRE_BF16);
+            store_fresh_f32(tail_floats(rem, base, WIRE_BF16) + tid, tv);
+        }
+    }
+}
+
+static inline void v2_push_peer_f32(
+    ulong rem, ulong src, uint n, uint lo4, uint hi4, bool al_src, bool io_bf16) {
+    uint tid = lane_tid();
+    uint nt = lane_nt();
+    for (uint j = lo4 + tid; j < hi4; j += nt) {
+        store_u4_at(rem, j, as_uint4(load_io4(src, j, al_src, io_bf16)));
+    }
+    if (is_leader_block()) {
+        uint base = (n / 4u) * 4u;
+        if (tid < n - base) {
+            float tv = load_io1(src, base + tid, io_bf16);
+            store_fresh_f32(tail_floats(rem, base, WIRE_F32) + tid, tv);
+        }
+    }
+}
+
+// One vec4 deterministic 4-rank BF16 sum for edges.
+static inline void v2_sum_one4_bf16(
+    ulong p_intra, ulong p_sys0, ulong p_sys1, bool low,
+    ulong src, ulong dst, uint j, bool al_src, bool al_dst, bool io_bf16) {
+    float4 v_self = round_wire4(load_io4(src, j, al_src, io_bf16), WIRE_BF16);
+    float4 v_intra = unpack_bf16x4(load_fresh_u2_at(p_intra, j));
+    float4 v_sys0 = unpack_bf16x4(load_fresh_u2_at(p_sys0, j));
+    float4 v_sys1 = unpack_bf16x4(load_fresh_u2_at(p_sys1, j));
+    float4 p_me = add4(v_self, v_intra);
+    float4 p_oth = add4(v_sys0, v_sys1);
+    store_io4(dst, j, low ? add4(p_me, p_oth) : add4(p_oth, p_me), al_dst, io_bf16);
+}
+
+// Branchless MLP=4 uint4 BF16 4-rank sum, fixed order.
+static inline void v2_sum_4rank_bf16(
+    ulong mine, ulong seq, uint me, ulong src, ulong dst,
+    uint n, uint lo4, uint hi4, bool al_src, bool al_dst, bool io_bf16) {
+    ulong p_intra = mine + slot_off(seq, me ^ 1u, 4u);
+    ulong p_sys0 = mine + slot_off(seq, me ^ 2u, 4u);
+    ulong p_sys1 = mine + slot_off(seq, me ^ 3u, 4u);
+    bool low = (me & 2u) == 0u;
+    uint tid = lane_tid();
+    uint nt = lane_nt();
+    bool src16 = (src & 15ul) == 0ul;
+    bool dst16 = (dst & 15ul) == 0ul;
+    uint p0 = (lo4 & 1u) ? (lo4 + 1u) : lo4;
+    uint p1 = hi4 & ~1u;
+    if (lo4 < hi4 && (lo4 & 1u) != 0u && tid == 0u) {
+        v2_sum_one4_bf16(p_intra, p_sys0, p_sys1, low, src, dst, lo4, al_src, al_dst, io_bf16);
+    }
+    for (uint q = (p0 >> 1) + tid; q < (p1 >> 1); q += nt) {
+        uint4 u_self = load_src_bf16_u4(src, q, al_src, src16, io_bf16);
+        uint4 u_intra = load_u4_at(p_intra, q);
+        uint4 u_sys0 = load_u4_at(p_sys0, q);
+        uint4 u_sys1 = load_u4_at(p_sys1, q);
+        float4 p_me_lo = add4(
+            unpack_bf16x4((uint2)(u_self.x, u_self.y)),
+            unpack_bf16x4((uint2)(u_intra.x, u_intra.y)));
+        float4 p_oth_lo = add4(
+            unpack_bf16x4((uint2)(u_sys0.x, u_sys0.y)),
+            unpack_bf16x4((uint2)(u_sys1.x, u_sys1.y)));
+        float4 p_me_hi = add4(
+            unpack_bf16x4((uint2)(u_self.z, u_self.w)),
+            unpack_bf16x4((uint2)(u_intra.z, u_intra.w)));
+        float4 p_oth_hi = add4(
+            unpack_bf16x4((uint2)(u_sys0.z, u_sys0.w)),
+            unpack_bf16x4((uint2)(u_sys1.z, u_sys1.w)));
+        float4 lo = low ? add4(p_me_lo, p_oth_lo) : add4(p_oth_lo, p_me_lo);
+        float4 hi = low ? add4(p_me_hi, p_oth_hi) : add4(p_oth_hi, p_me_hi);
+        store_dst_bf16_u4(dst, q, lo, hi, al_dst, dst16, io_bf16);
+    }
+    if (p1 < hi4 && p1 >= p0 && tid == 0u) {
+        v2_sum_one4_bf16(p_intra, p_sys0, p_sys1, low, src, dst, p1, al_src, al_dst, io_bf16);
+    }
+    if (is_leader_block()) {
+        uint base = (n / 4u) * 4u;
+        if (tid < n - base) {
+            uint idx = base + tid;
+            float f_self = round_wire(load_io1(src, idx, io_bf16), WIRE_BF16);
+            float f_intra = load_fresh_f32(tail_floats(p_intra, base, WIRE_BF16) + tid);
+            float f_sys0 = load_fresh_f32(tail_floats(p_sys0, base, WIRE_BF16) + tid);
+            float f_sys1 = load_fresh_f32(tail_floats(p_sys1, base, WIRE_BF16) + tid);
+            float p_me = f_self + f_intra;
+            float p_oth = f_sys0 + f_sys1;
+            store_io1(dst, idx, low ? (p_me + p_oth) : (p_oth + p_me), io_bf16);
+        }
+    }
+}
+
+// Branchless MLP=4 float4 FP32 4-rank sum, fixed order.
+static inline void v2_sum_4rank_f32(
+    ulong mine, ulong seq, uint me, ulong src, ulong dst,
+    uint n, uint lo4, uint hi4, bool al_src, bool al_dst, bool io_bf16) {
+    ulong p_intra = mine + slot_off(seq, me ^ 1u, 4u);
+    ulong p_sys0 = mine + slot_off(seq, me ^ 2u, 4u);
+    ulong p_sys1 = mine + slot_off(seq, me ^ 3u, 4u);
+    bool low = (me & 2u) == 0u;
+    uint tid = lane_tid();
+    uint nt = lane_nt();
+    for (uint j = lo4 + tid; j < hi4; j += nt) {
+        float4 v_self = load_io4(src, j, al_src, io_bf16);
+        float4 v_intra = as_float4(load_u4_at(p_intra, j));
+        float4 v_sys0 = as_float4(load_u4_at(p_sys0, j));
+        float4 v_sys1 = as_float4(load_u4_at(p_sys1, j));
+        float4 p_me = add4(v_self, v_intra);
+        float4 p_oth = add4(v_sys0, v_sys1);
+        store_io4(dst, j, low ? add4(p_me, p_oth) : add4(p_oth, p_me), al_dst, io_bf16);
+    }
+    if (is_leader_block()) {
+        uint base = (n / 4u) * 4u;
+        if (tid < n - base) {
+            uint idx = base + tid;
+            float f_self = load_io1(src, idx, io_bf16);
+            float f_intra = load_fresh_f32(tail_floats(p_intra, base, WIRE_F32) + tid);
+            float f_sys0 = load_fresh_f32(tail_floats(p_sys0, base, WIRE_F32) + tid);
+            float f_sys1 = load_fresh_f32(tail_floats(p_sys1, base, WIRE_F32) + tid);
+            float p_me = f_self + f_intra;
+            float p_oth = f_sys0 + f_sys1;
+            store_io1(dst, idx, low ? (p_me + p_oth) : (p_oth + p_me), io_bf16);
+        }
+    }
+}
+
+// Copies one peer slot into `dst` with uint4 loads.
+static inline void v2_copy_peer_bf16(
+    ulong peer_slot, ulong dst, uint n, uint lo4, uint hi4, bool al_dst, bool io_bf16) {
+    uint tid = lane_tid();
+    uint nt = lane_nt();
+    bool dst16 = io_bf16 && (dst & 15ul) == 0ul;
+    uint p0 = (lo4 & 1u) ? (lo4 + 1u) : lo4;
+    uint p1 = hi4 & ~1u;
+    if (lo4 < hi4 && (lo4 & 1u) != 0u && tid == 0u) {
+        store_io4(dst, lo4, unpack_bf16x4(load_fresh_u2_at(peer_slot, lo4)), al_dst, io_bf16);
+    }
+    for (uint q = (p0 >> 1) + tid; q < (p1 >> 1); q += nt) {
+        uint4 raw = load_u4_at(peer_slot, q);
+        if (dst16) {
+            ((__global uint4*)dst)[q] = raw;
+        } else {
+            uint j = q << 1;
+            store_io4(dst, j, unpack_bf16x4((uint2)(raw.x, raw.y)), al_dst, io_bf16);
+            store_io4(dst, j + 1u, unpack_bf16x4((uint2)(raw.z, raw.w)), al_dst, io_bf16);
+        }
+    }
+    if (p1 < hi4 && p1 >= p0 && tid == 0u) {
+        store_io4(dst, p1, unpack_bf16x4(load_fresh_u2_at(peer_slot, p1)), al_dst, io_bf16);
+    }
+    if (is_leader_block()) {
+        uint base = (n / 4u) * 4u;
+        if (tid < n - base) {
+            store_io1(dst, base + tid,
+                      load_fresh_f32(tail_floats(peer_slot, base, WIRE_BF16) + tid), io_bf16);
+        }
+    }
+}
+
+static inline void v2_copy_peer_f32(
+    ulong peer_slot, ulong dst, uint n, uint lo4, uint hi4, bool al_dst, bool io_bf16) {
+    uint tid = lane_tid();
+    uint nt = lane_nt();
+    for (uint j = lo4 + tid; j < hi4; j += nt) {
+        store_io4(dst, j, as_float4(load_u4_at(peer_slot, j)), al_dst, io_bf16);
+    }
+    if (is_leader_block()) {
+        uint base = (n / 4u) * 4u;
+        if (tid < n - base) {
+            store_io1(dst, base + tid,
+                      load_fresh_f32(tail_floats(peer_slot, base, WIRE_F32) + tid), io_bf16);
+        }
+    }
+}
+
+// Phase 2: leader hands the pair partial across.
+static inline void v2_pair_partial_bf16(
+    ulong own_f32, ulong x_f32, ulong src, ulong pair_slot,
+    uint n, uint lo4, uint hi4, bool al_src, bool io_bf16) {
+    uint tid = lane_tid();
+    uint nt = lane_nt();
+    for (uint j = lo4 + tid; j < hi4; j += nt) {
+        float4 a = round_wire4(load_io4(src, j, al_src, io_bf16), WIRE_BF16);
+        float4 b = unpack_bf16x4(load_fresh_u2_at(pair_slot, j));
+        float4 s = add4(a, b);
+        store_u4_at(own_f32, j, as_uint4(s));
+        store_u4_at(x_f32, j, as_uint4(s));
+    }
+    if (is_leader_block()) {
+        uint base = (n / 4u) * 4u;
+        if (tid < n - base) {
+            float a = round_wire(load_io1(src, base + tid, io_bf16), WIRE_BF16);
+            float b = load_fresh_f32(tail_floats(pair_slot, base, WIRE_BF16) + tid);
+            float s = a + b;
+            store_fresh_f32(tail_floats(own_f32, base, WIRE_F32) + tid, s);
+            store_fresh_f32(tail_floats(x_f32, base, WIRE_F32) + tid, s);
+        }
+    }
+}
+
+static inline void v2_pair_partial_f32(
+    ulong own_f32, ulong x_f32, ulong src, ulong pair_slot,
+    uint n, uint lo4, uint hi4, bool al_src, bool io_bf16) {
+    uint tid = lane_tid();
+    uint nt = lane_nt();
+    for (uint j = lo4 + tid; j < hi4; j += nt) {
+        float4 s = add4(load_io4(src, j, al_src, io_bf16), as_float4(load_u4_at(pair_slot, j)));
+        store_u4_at(own_f32, j, as_uint4(s));
+        store_u4_at(x_f32, j, as_uint4(s));
+    }
+    if (is_leader_block()) {
+        uint base = (n / 4u) * 4u;
+        if (tid < n - base) {
+            float a = load_io1(src, base + tid, io_bf16);
+            float b = load_fresh_f32(tail_floats(pair_slot, base, WIRE_F32) + tid);
+            float s = a + b;
+            store_fresh_f32(tail_floats(own_f32, base, WIRE_F32) + tid, s);
+            store_fresh_f32(tail_floats(x_f32, base, WIRE_F32) + tid, s);
+        }
+    }
+}
+
+// Phase 3: combine pair partials, round once, publish.
+static inline void v2_pair_final_bf16(
+    ulong own_f32, ulong x_f32, ulong dst_own, ulong dst_peer,
+    uint n, uint lo4, uint hi4, bool low, bool io_bf16) {
+    uint tid = lane_tid();
+    uint nt = lane_nt();
+    for (uint j = lo4 + tid; j < hi4; j += nt) {
+        float4 a = as_float4(load_u4_at(own_f32, j));
+        float4 b = as_float4(load_u4_at(x_f32, j));
+        float4 t = low ? add4(a, b) : add4(b, a);
+        if (io_bf16) {
+            uint2 w = pack_bf16x4(t);
+            store_u2_at(dst_own, j, w);
+            store_u2_at(dst_peer, j, w);
+        } else {
+            store_u4_at(dst_own, j, as_uint4(t));
+            store_u4_at(dst_peer, j, as_uint4(t));
+        }
+    }
+    if (is_leader_block()) {
+        uint base = (n / 4u) * 4u;
+        if (tid < n - base) {
+            float a = load_fresh_f32(tail_floats(own_f32, base, WIRE_F32) + tid);
+            float b = load_fresh_f32(tail_floats(x_f32, base, WIRE_F32) + tid);
+            float t = low ? a + b : b + a;
+            if (io_bf16) t = as_float(to_bf16_one(t) << 16);
+            uint tw = io_bf16 ? WIRE_BF16 : WIRE_F32;
+            store_fresh_f32(tail_floats(dst_own, base, tw) + tid, t);
+            store_fresh_f32(tail_floats(dst_peer, base, tw) + tid, t);
+        }
+    }
+}
+
+static inline void v2_pair_final_f32(
+    ulong own_f32, ulong x_f32, ulong dst_own, ulong dst_peer,
+    uint n, uint lo4, uint hi4, bool low, bool io_bf16) {
+    uint tid = lane_tid();
+    uint nt = lane_nt();
+    for (uint j = lo4 + tid; j < hi4; j += nt) {
+        float4 a = as_float4(load_u4_at(own_f32, j));
+        float4 b = as_float4(load_u4_at(x_f32, j));
+        float4 t = low ? add4(a, b) : add4(b, a);
+        if (io_bf16) {
+            uint2 w = pack_bf16x4(t);
+            store_u2_at(dst_own, j, w);
+            store_u2_at(dst_peer, j, w);
+        } else {
+            store_u4_at(dst_own, j, as_uint4(t));
+            store_u4_at(dst_peer, j, as_uint4(t));
+        }
+    }
+    if (is_leader_block()) {
+        uint base = (n / 4u) * 4u;
+        if (tid < n - base) {
+            float a = load_fresh_f32(tail_floats(own_f32, base, WIRE_F32) + tid);
+            float b = load_fresh_f32(tail_floats(x_f32, base, WIRE_F32) + tid);
+            float t = low ? a + b : b + a;
+            if (io_bf16) t = as_float(to_bf16_one(t) << 16);
+            uint tw = io_bf16 ? WIRE_BF16 : WIRE_F32;
+            store_fresh_f32(tail_floats(dst_own, base, tw) + tid, t);
+            store_fresh_f32(tail_floats(dst_peer, base, tw) + tid, t);
+        }
+    }
+}
+
+// Reads the pair total into `dst` in the io form.
+static inline void v2_pair_copy_total_bf16(
+    ulong slot, ulong dst, uint n, uint lo4, uint hi4, bool al_dst, bool io_bf16) {
+    if (io_bf16) {
+        v2_copy_peer_bf16(slot, dst, n, lo4, hi4, al_dst, io_bf16);
+    } else {
+        v2_copy_peer_f32(slot, dst, n, lo4, hi4, al_dst, io_bf16);
+    }
+}
+
+// Publishes tail flags to all three peers, SYS peers first.
+static inline void v2_signal_tails(__global const ulong* areas, ulong seq, uint me) {
+    uint p_sys0 = me ^ 2u;
+    uint p_sys1 = me ^ 3u;
+    uint p_phb = me ^ 1u;
+    store_rel_sys(tail_of(areas[p_sys0], seq, me, 4u), seq);
+    store_rel_sys(tail_of(areas[p_sys1], seq, me, 4u), seq);
+    store_rel_sys(tail_of(areas[p_phb], seq, me, 4u), seq);
+}
+
+static inline void v2_signal_acks(
+    __global const ulong* areas, __global ulong* seq_ptr, ulong seq, uint me, bool last) {
+    if (last) store_rel_sys(seq_ptr, seq + 1ul);
+    uint p_sys0 = me ^ 2u;
+    uint p_sys1 = me ^ 3u;
+    uint p_phb = me ^ 1u;
+    store_rel_sys(ack_of(areas[p_sys0], 4u, me), seq);
+    store_rel_sys(ack_of(areas[p_sys1], 4u, me), seq);
+    store_rel_sys(ack_of(areas[p_phb], 4u, me), seq);
+}
+
+#define P2P_V2_ONESHOT_ENTRY(NAME, WIRE, BROADCAST_FN, SUM_FN)                                    \
+    __attribute__((intel_reqd_sub_group_size(32)))                                                \
+    __kernel void NAME(                                                                           \
+        __global const ulong* areas, __global uint* counters, __global uint* fault,               \
+        __global ulong* seq_ptr, ulong from_ptr, ulong to_ptr, uint total, uint nr,               \
+        uint me, uint sched, ulong timeout_ticks) {                                               \
+        (void)counters;                                                                           \
+        (void)nr;                                                                                 \
+        __local int stop;                                                                         \
+        __local ulong sh_seq;                                                                     \
+        ulong seq = 0ul;                                                                          \
+        if (!p2p_begin(fault, seq_ptr, &seq, &stop, &sh_seq)) return;                             \
+        bool io_bf16 = (sched & SCHED_IO_BF16) != 0u;                                             \
+        bool lean = (sched & SCHED_LEAN_FENCE) != 0u;                                            \
+        ulong mine = areas[me];                                                                   \
+        if (!spin_peers_v2(areas, mine, seq, me, 4u, seq - 2ul, true, lean,                             \
+                           timeout_ticks, fault, &stop)) return;                                  \
+        uint vec4s = total >> 2u;                                                                 \
+        bool al_src = io_aligned(from_ptr, io_bf16);                                              \
+        bool al_dst = io_aligned(to_ptr, io_bf16);                                                \
+        ulong off_me = slot_off(seq, me, 4u);                                                     \
+        BROADCAST_FN(                                                                             \
+            areas[me ^ 2u] + off_me, areas[me ^ 3u] + off_me, areas[me ^ 1u] + off_me, 0ul,       \
+            from_ptr, total, 0u, vec4s, al_src, false, io_bf16);                                  \
+        fence_rel(true);                                                                          \
+        barrier(CLK_LOCAL_MEM_FENCE);                                                             \
+        if (is_leader_thread()) v2_signal_tails(areas, seq, me);                                  \
+        if (!spin_peers_v2(areas, mine, seq, me, 4u, seq, false, lean,                                  \
+                           timeout_ticks, fault, &stop)) return;                                  \
+        SUM_FN(mine, seq, me, from_ptr, to_ptr, total, 0u, vec4s, al_src, al_dst, io_bf16);       \
+        barrier(CLK_GLOBAL_MEM_FENCE);                                                            \
+        if (is_leader_thread()) v2_signal_acks(areas, seq_ptr, seq, me, true);                    \
+    }
+
+// Bridged PHB+SYS pair tree for four ranks at one CTA.
+#define P2P_V2_PAIR_ENTRY(NAME, WIRE, PUSH_FN, PARTIAL_FN, FINAL_FN, COPY_FN)                     \
+    __attribute__((intel_reqd_sub_group_size(32)))                                                \
+    __kernel void NAME(                                                                           \
+        __global const ulong* areas, __global uint* counters, __global uint* fault,               \
+        __global ulong* seq_ptr, ulong from_ptr, ulong to_ptr, uint total, uint nr,               \
+        uint me, uint sched, ulong timeout_ticks) {                                               \
+        (void)counters;                                                                           \
+        (void)nr;                                                                                 \
+        __local int stop;                                                                         \
+        __local ulong sh_seq;                                                                     \
+        ulong seq = 0ul;                                                                          \
+        if (!p2p_begin(fault, seq_ptr, &seq, &stop, &sh_seq)) return;                             \
+        bool io_bf16 = (sched & SCHED_IO_BF16) != 0u;                                             \
+        bool lean = (sched & SCHED_LEAN_FENCE) != 0u;                                             \
+        ulong mine = areas[me];                                                                   \
+        uint p_intra = me ^ 1u;                                                                   \
+        uint p_cross = me ^ 2u;                                                                   \
+        uint p_diag = me ^ 3u;                                                                    \
+        bool leader = (me & 1u) == 0u;                                                            \
+        bool low = (me & 2u) == 0u;                                                               \
+        uint vec4s = total >> 2u;                                                                 \
+        bool al_src = io_aligned(from_ptr, io_bf16);                                              \
+        bool al_dst = io_aligned(to_ptr, io_bf16);                                                \
+        ulong off_me = slot_off(seq, me, 4u);                                                     \
+        /* Two-generation ring reuse: every peer finished two calls back. */                      \
+        if (!spin_peers_v2(areas, mine, seq, me, 4u, seq - 2ul, true, lean,                       \
+                           timeout_ticks, fault, &stop)) return;                                  \
+        if (!leader) {                                                                            \
+        /* Phase 1: follower pushes its wire part to its leader. */                               \
+            PUSH_FN(areas[p_intra] + off_me, from_ptr, total, 0u, vec4s, al_src, io_bf16);        \
+            fence_rel(true);                                                                      \
+            barrier(CLK_LOCAL_MEM_FENCE);                                                         \
+            if (is_leader_thread())                                                               \
+                store_rel_sys(tail_of(areas[p_intra], seq, me, 4u), seq);                         \
+        } else {                                                                                  \
+        /* Phase 2: wait on this rank's own follower only. */                                       \
+            if (!spin_flag_v2(tail_of(mine, seq, p_intra, 4u), seq, seq, lean,                    \
+                              timeout_ticks, fault, &stop)) return;                               \
+            ulong own_f32 = mine + slot_off(seq, p_diag, 4u);                                     \
+            ulong x_f32 = areas[p_cross] + off_me;                                                \
+            PARTIAL_FN(own_f32, x_f32, from_ptr, mine + slot_off(seq, p_intra, 4u),               \
+                       total, 0u, vec4s, al_src, io_bf16);                                        \
+            fence_rel(true);                                                                      \
+            barrier(CLK_LOCAL_MEM_FENCE);                                                         \
+            if (is_leader_thread())                                                               \
+                store_rel_sys(tail_of(areas[p_cross], seq, me, 4u), seq);                         \
+        /* Wait on the cross leader's f32 partial flag. */                                        \
+            if (!spin_flag_v2(tail_of(mine, seq, p_cross, 4u), seq, seq, lean,                    \
+                              timeout_ticks, fault, &stop)) return;                               \
+        /* Phase 3: combine partials and publish the pair total. */                               \
+            ulong x_in = mine + slot_off(seq, p_cross, 4u);                                       \
+            FINAL_FN(own_f32, x_in, mine + off_me, areas[p_intra] + off_me,                       \
+                     total, 0u, vec4s, low, io_bf16);                                             \
+            fence_rel(true);                                                                      \
+            barrier(CLK_LOCAL_MEM_FENCE);                                                         \
+            if (is_leader_thread()) {                                                             \
+                store_rel_sys(tail_of(areas[p_intra], seq, me, 4u), seq);                         \
+                store_rel_sys(tail_of(mine, seq, me, 4u), seq);                                   \
+            }                                                                                     \
+        }                                                                                         \
+        /* Both parities wait on this rank's own pair leader. */                                   \
+        if (!spin_flag_v2(tail_of(mine, seq, me & ~1u, 4u), seq, seq, lean,                       \
+                          timeout_ticks, fault, &stop)) return;                                   \
+        COPY_FN(mine + slot_off(seq, me & ~1u, 4u), to_ptr, total, 0u, vec4s, al_dst, io_bf16);    \
+        barrier(CLK_GLOBAL_MEM_FENCE);                                                            \
+        if (is_leader_thread()) v2_signal_acks(areas, seq_ptr, seq, me, true);                    \
+    }
+
+#define P2P_V2_RS_ENTRY(NAME, WIRE, PUSH_FN, SUM_FN)                                              \
+    __attribute__((intel_reqd_sub_group_size(32)))                                                \
+    __kernel void NAME(                                                                           \
+        __global const ulong* areas, __global uint* counters, __global uint* fault,               \
+        __global ulong* seq_ptr, ulong from_ptr, ulong to_ptr, uint start, uint len,              \
+        uint total, uint nr, uint me, uint sched, ulong timeout_ticks) {                          \
+        (void)start;                                                                              \
+        (void)total;                                                                              \
+        (void)nr;                                                                                 \
+        __local int stop;                                                                         \
+        __local int sh_last;                                                                      \
+        __local ulong sh_seq;                                                                     \
+        ulong seq = 0ul;                                                                          \
+        if (!p2p_begin(fault, seq_ptr, &seq, &stop, &sh_seq)) return;                             \
+        bool io_bf16 = (sched & SCHED_IO_BF16) != 0u;                                             \
+        bool lean = (sched & SCHED_LEAN_FENCE) != 0u;                                            \
+        ulong mine = areas[me];                                                                   \
+        uint blocks = group_blocks();                                                             \
+        uint chunk = P2P_CHUNK_OF(WIRE);                                                          \
+        uint p_sys0 = me ^ 2u;                                                                    \
+        uint p_sys1 = me ^ 3u;                                                                    \
+        uint p_phb = me ^ 1u;                                                                     \
+        for (uint off = 0u; off < len; off += chunk, seq++) {                                     \
+            uint n = min(chunk, len - off);                                                       \
+            uint vec4s, lo4, hi4;                                                                 \
+            chunk_slice(n, blocks, &vec4s, &lo4, &hi4, WIRE);                                     \
+            __global uint* ci = counters + (uint)(seq & (RING - 1u)) * CNT_STRIDE;                \
+            if (!spin_peers_v2(areas, mine, seq, me, 4u, seq - 2ul, true, lean,                         \
+                               timeout_ticks, fault, &stop)) return;                              \
+            ulong base_src = io_off(from_ptr, off, io_bf16);                                      \
+            ulong off_me = slot_off(seq, me, 4u);                                                 \
+            ulong s_sys0 = io_off(base_src, (ulong)p_sys0 * len, io_bf16);                        \
+            ulong s_sys1 = io_off(base_src, (ulong)p_sys1 * len, io_bf16);                        \
+            ulong s_phb = io_off(base_src, (ulong)p_phb * len, io_bf16);                          \
+            PUSH_FN(areas[p_sys0] + off_me, s_sys0, n, lo4, hi4, io_aligned(s_sys0, io_bf16),     \
+                    io_bf16);                                                                     \
+            PUSH_FN(areas[p_sys1] + off_me, s_sys1, n, lo4, hi4, io_aligned(s_sys1, io_bf16),     \
+                    io_bf16);                                                                     \
+            PUSH_FN(areas[p_phb] + off_me, s_phb, n, lo4, hi4, io_aligned(s_phb, io_bf16),        \
+                    io_bf16);                                                                     \
+            if (last_cta_v2_sys(ci + 0, &sh_last) && is_leader_thread()) {                        \
+                v2_signal_tails(areas, seq, me);                                                  \
+            }                                                                                     \
+            if (!spin_peers_v2(areas, mine, seq, me, 4u, seq, false, lean,                              \
+                               timeout_ticks, fault, &stop)) return;                              \
+            ulong my_src = io_off(base_src, (ulong)me * len, io_bf16);                            \
+            ulong dst_buf = io_off(to_ptr, off, io_bf16);                                         \
+            SUM_FN(mine, seq, me, my_src, dst_buf, n, lo4, hi4,                                   \
+                   io_aligned(my_src, io_bf16), io_aligned(dst_buf, io_bf16), io_bf16);           \
+            if (last_cta_v2_ack(ci + 1, &sh_last) && is_leader_thread()) {                        \
+                v2_signal_acks(areas, seq_ptr, seq, me, len - off <= chunk);                      \
+            }                                                                                     \
+        }                                                                                         \
+    }
+
+#define P2P_V2_GR_ENTRY(NAME, WIRE, BROADCAST_FN, COPY_FN)                                        \
+    __attribute__((intel_reqd_sub_group_size(32)))                                                \
+    __kernel void NAME(                                                                           \
+        __global const ulong* areas, __global uint* counters, __global uint* fault,               \
+        __global ulong* seq_ptr, ulong from_ptr, ulong to_ptr, uint start, uint part,             \
+        uint limit, uint nr, uint me, uint sched, ulong timeout_ticks) {                          \
+        (void)start;                                                                              \
+        (void)limit;                                                                              \
+        (void)nr;                                                                                 \
+        __local int stop;                                                                         \
+        __local int sh_last;                                                                      \
+        __local ulong sh_seq;                                                                     \
+        ulong seq = 0ul;                                                                          \
+        if (!p2p_begin(fault, seq_ptr, &seq, &stop, &sh_seq)) return;                             \
+        bool io_bf16 = (sched & SCHED_IO_BF16) != 0u;                                             \
+        bool lean = (sched & SCHED_LEAN_FENCE) != 0u;                                            \
+        ulong mine = areas[me];                                                                   \
+        uint blocks = group_blocks();                                                             \
+        uint chunk = P2P_CHUNK_OF(WIRE);                                                          \
+        uint p_sys0 = me ^ 2u;                                                                    \
+        uint p_sys1 = me ^ 3u;                                                                    \
+        uint p_phb = me ^ 1u;                                                                     \
+        for (uint off = 0u; off < part; off += chunk, seq++) {                                    \
+            uint n = min(chunk, part - off);                                                      \
+            uint vec4s, lo4, hi4;                                                                 \
+            chunk_slice(n, blocks, &vec4s, &lo4, &hi4, WIRE);                                     \
+            __global uint* ci = counters + (uint)(seq & (RING - 1u)) * CNT_STRIDE;                \
+            if (!spin_peers_v2(areas, mine, seq, me, 4u, seq - 2ul, true, lean,                         \
+                               timeout_ticks, fault, &stop)) return;                              \
+            ulong src_chunk = io_off(from_ptr, off, io_bf16);                                     \
+            ulong my_dst = io_off(to_ptr, (ulong)me * part + off, io_bf16);                       \
+            ulong off_me = slot_off(seq, me, 4u);                                                 \
+            BROADCAST_FN(                                                                         \
+                areas[p_sys0] + off_me, areas[p_sys1] + off_me, areas[p_phb] + off_me, my_dst,    \
+                src_chunk, n, lo4, hi4, io_aligned(src_chunk, io_bf16),                           \
+                io_aligned(my_dst, io_bf16), io_bf16);                                            \
+            if (last_cta_v2_sys(ci + 0, &sh_last) && is_leader_thread()) {                        \
+                v2_signal_tails(areas, seq, me);                                                  \
+            }                                                                                     \
+            if (!spin_peers_v2(areas, mine, seq, me, 4u, seq, false, lean,                              \
+                               timeout_ticks, fault, &stop)) return;                              \
+            ulong d_phb = io_off(to_ptr, (ulong)p_phb * part + off, io_bf16);                     \
+            ulong d_sys0 = io_off(to_ptr, (ulong)p_sys0 * part + off, io_bf16);                   \
+            ulong d_sys1 = io_off(to_ptr, (ulong)p_sys1 * part + off, io_bf16);                   \
+            COPY_FN(mine + slot_off(seq, p_phb, 4u), d_phb, n, lo4, hi4,                          \
+                    io_aligned(d_phb, io_bf16), io_bf16);                                         \
+            COPY_FN(mine + slot_off(seq, p_sys0, 4u), d_sys0, n, lo4, hi4,                        \
+                    io_aligned(d_sys0, io_bf16), io_bf16);                                        \
+            COPY_FN(mine + slot_off(seq, p_sys1, 4u), d_sys1, n, lo4, hi4,                        \
+                    io_aligned(d_sys1, io_bf16), io_bf16);                                        \
+            if (last_cta_v2_ack(ci + 1, &sh_last) && is_leader_thread()) {                        \
+                v2_signal_acks(areas, seq_ptr, seq, me, part - off <= chunk);                     \
+            }                                                                                     \
+        }                                                                                         \
+    }
+
+P2P_V2_ONESHOT_ENTRY(tessera_p2p_oneshot_v2, WIRE_F32, v2_broadcast_f32, v2_sum_4rank_f32)
+P2P_V2_ONESHOT_ENTRY(tessera_p2p_oneshot_v2_bf16, WIRE_BF16, v2_broadcast_bf16, v2_sum_4rank_bf16)
+
+P2P_V2_PAIR_ENTRY(tessera_p2p_oneshot_pair_v2, WIRE_F32,
+                  v2_push_peer_f32, v2_pair_partial_f32, v2_pair_final_f32, v2_copy_peer_f32)
+P2P_V2_PAIR_ENTRY(tessera_p2p_oneshot_pair_v2_bf16, WIRE_BF16,
+                  v2_push_peer_bf16, v2_pair_partial_bf16, v2_pair_final_bf16,
+                  v2_pair_copy_total_bf16)
+
+P2P_V2_RS_ENTRY(tessera_p2p_rs_v2, WIRE_F32, v2_push_peer_f32, v2_sum_4rank_f32)
+P2P_V2_RS_ENTRY(tessera_p2p_rs_v2_bf16, WIRE_BF16, v2_push_peer_bf16, v2_sum_4rank_bf16)
+
+P2P_V2_GR_ENTRY(tessera_p2p_gr_v2, WIRE_F32, v2_broadcast_f32, v2_copy_peer_f32)
+P2P_V2_GR_ENTRY(tessera_p2p_gr_v2_bf16, WIRE_BF16, v2_broadcast_bf16, v2_copy_peer_bf16)
+
+#endif

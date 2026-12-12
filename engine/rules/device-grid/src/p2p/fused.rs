@@ -12,16 +12,20 @@ const SCATTER: &str = include_str!("scatter.kernel");
 const COLLECT: &str = include_str!("collect.kernel");
 const INTEL: &str = include_str!("intel.kernel");
 const ONESHOT: &str = include_str!("oneshot.kernel");
+const PAIR_TREE: &str = include_str!("pair_tree.kernel");
 const NORM: &str = include_str!("norm.kernel");
+const INTEL_V2: &str = include_str!("intel_v2.kernel");
 
 /// Full P2P kernel source combining sum and collective kernels.
 pub(crate) fn source() -> String {
-    format!("{KERNEL}\n{OPS}\n{SCATTER}\n{COLLECT}")
+    format!("{KERNEL}\n{OPS}\n{PAIR_TREE}\n{SCATTER}\n{COLLECT}")
 }
 
 /// Full Intel OpenCL P2P kernel source.
 pub(crate) fn intel_source() -> String {
-    format!("{INTEL}\n{OPS_U4}\n{OPS}\n{ONESHOT}\n{SCATTER}\n{COLLECT}\n{NORM}")
+    format!(
+        "{INTEL}\n{OPS_U4}\n{OPS}\n{ONESHOT}\n{PAIR_TREE}\n{SCATTER}\n{COLLECT}\n{NORM}\n{INTEL_V2}"
+    )
 }
 
 pub(crate) const SUM_NORM_ENTRY: &str = "tessera_p2p_sum_norm";
@@ -29,11 +33,16 @@ pub(crate) const SUM_NORM_BF16_ENTRY: &str = "tessera_p2p_sum_norm_bf16";
 pub(crate) const HC_POST_ENTRY: &str = "tessera_p2p_hc_post";
 pub(crate) const HC_POST_BF16_ENTRY: &str = "tessera_p2p_hc_post_bf16";
 
-/// Payload bytes where Intel Auto picks a one-shot push sum.
-pub(crate) const ONE_SHOT_MAX: usize = 16 << 10;
+/// Payload bytes where Intel Auto picks a one-shot sum.
+pub(crate) const ONE_SHOT_MAX: usize = 32 * 6144 * 4;
 
 /// Widest row the fused-norm path serves.
-pub(crate) const FUSED_MAX_WIDTH: usize = 3072;
+pub(crate) const FUSED_MAX_WIDTH: usize = 5120;
+
+/// Whether a fused-norm row of `width` floats qualifies.
+pub(crate) fn fused_width_ok(width: usize, max: usize) -> bool {
+    width != 0 && width.is_multiple_of(4) && width <= max
+}
 
 // Twice the one-shot cap covers every one-shot wire form.
 
@@ -105,7 +114,7 @@ pub(crate) fn resident_ranges(nr: u32, bytes: usize, page: usize) -> Vec<(usize,
         .collect()
 }
 
-/// Intel Auto picks one-shot for small sums, butterfly for large.
+/// Intel Auto picks the sum schedule and grid.
 pub(crate) const fn intel_sched(
     auto: bool,
     sched: u32,
@@ -113,15 +122,11 @@ pub(crate) const fn intel_sched(
     ranks: u32,
     bytes: usize,
     cap: usize,
-) -> u32 {
-    if !auto || sched != 0 || ranks < 4 || !ranks.is_power_of_two() {
-        return sched;
+) -> (u32, u32) {
+    if !auto || ranks != 4 || !ranks.is_power_of_two() || cap == 0 || bytes > cap {
+        return (sched, grid);
     }
-    if ranks == 4 && grid == 1 && bytes <= cap && cap != 0 {
-        4
-    } else {
-        2
-    }
+    (4, 1)
 }
 
 /// Peer IPC mappings, closed on drop.
@@ -161,6 +166,9 @@ const WIRE_NAMES: [&str; 4] = ["f32", "bf16", "f16", "fp8"];
 
 /// Human name for the sum schedule in `sched`.
 fn path_name(sched: u32) -> &'static str {
+    if sched & super::SCHED_PAIR != 0 {
+        return super::PAIR_TREE_FN;
+    }
     match sched & 7 {
         4 => "one_shot",
         3 => "scatter",
@@ -195,7 +203,11 @@ pub(super) fn report_path(
     grid: u32,
     n: u32,
 ) {
-    let code = u64::from(sched & 7) | (u64::from(bf16) << 3) | ((wire_code(wire) as u64) << 4);
+    let pair = u64::from(sched & super::SCHED_PAIR != 0);
+    let code = u64::from(sched & 7)
+        | (u64::from(bf16) << 3)
+        | ((wire_code(wire) as u64) << 4)
+        | (pair << 6);
     if !seen_once(seen, code) {
         return;
     }
@@ -211,16 +223,39 @@ pub(super) fn report_path(
     );
 }
 
-/// Reports each fused consumer path once per rank.
-pub(super) fn report_fused(
+/// Reports each Intel V2 collective path once per rank.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn report_v2(
     seen: &mut u64,
     rank: u32,
-    fused: u64,
-    io_bf16: bool,
+    kind: u64,
+    op: &str,
+    path: &str,
+    bf16: bool,
     wire: DType,
+    grid: u32,
     n: u32,
 ) {
-    let code = 4 | (u64::from(io_bf16) << 3) | ((wire_code(wire) as u64) << 4) | (fused << 7);
+    let code = (kind << 3) | (u64::from(bf16) << 2) | (wire_code(wire) as u64);
+    if code >= 64 || !seen_once(seen, code) {
+        return;
+    }
+    let io = if bf16 { "bf16" } else { "f32" };
+    eprintln!(
+        "rank {rank}: {op} p2p_{io} {path} (wire {}, grid {grid}, elems {n})",
+        wire_name(wire)
+    );
+}
+
+/// Reports each fused consumer path once per rank.
+pub(super) fn report_fused(seen: &mut u64, rank: u32, fused: u64, sched: u32, wire: DType, n: u32) {
+    let io_bf16 = sched & SCHED_IO_BF16 != 0;
+    let pair = u64::from(sched & super::SCHED_PAIR != 0);
+    let code = 4
+        | (u64::from(io_bf16) << 3)
+        | ((wire_code(wire) as u64) << 4)
+        | (pair << 6)
+        | (fused << 7);
     if !seen_once(seen, code) {
         return;
     }
@@ -230,8 +265,9 @@ pub(super) fn report_fused(
     } else {
         "sum_add_norm"
     };
+    let path = path_name(sched);
     eprintln!(
-        "rank {}: all_reduce p2p_{} one_shot+{name} (wire {}, grid 1, elems {n})",
+        "rank {}: all_reduce p2p_{} {path}+{name} (wire {}, grid 1, elems {n})",
         rank,
         io,
         wire_name(wire)
@@ -295,7 +331,6 @@ where
 {
     if !p.fused_norm
         || p.broken
-        || a.ar_round_bf16
         || a.resid_bf16 != a.io_bf16
         || a.out_bf16 != a.io_bf16
         || a.save_bf16 != a.io_bf16
@@ -306,10 +341,8 @@ where
         return Ok(false);
     };
     if a.rows == 0
-        || a.width == 0
         || !matches!(a.wire, DType::F32 | DType::Bf16)
-        || !a.width.is_multiple_of(4)
-        || a.width > p.fused_max_width
+        || !fused_width_ok(a.width, p.fused_max_width)
     {
         return Ok(false);
     }
@@ -326,7 +359,7 @@ where
     else {
         return Ok(false);
     };
-    let (sched, grid) = p.plan_launch(bytes, wbytes, Some(1))?;
+    let (sched, grid) = p.plan_launch(bytes, wbytes, Some(1), true)?;
     // The fused consumer is one CTA, so one-shot qualifies.
     if sched & 7 != 4 || grid != 1 {
         return Ok(false);
@@ -336,6 +369,7 @@ where
     } else {
         sched
     };
+    let sched = p.pair_sched(a.wire, wbytes, sched, grid);
     let mut args = KernelArgs::new();
     args.device_ptr(p.areas.device_ptr())
         .device_ptr(p.counters.device_ptr())
@@ -354,7 +388,7 @@ where
         &mut p.seen_paths,
         p.rank,
         FUSED_ADD_NORM,
-        a.io_bf16,
+        sched,
         a.wire,
         len as u32,
     );
@@ -382,7 +416,7 @@ where
     else {
         return Ok(false);
     };
-    let (sched, grid) = p.plan_launch(bytes, wbytes, Some(1))?;
+    let (sched, grid) = p.plan_launch(bytes, wbytes, Some(1), true)?;
     if sched & 7 != 4 || grid != 1 {
         return Ok(false);
     }
@@ -391,6 +425,7 @@ where
     } else {
         sched
     };
+    let sched = p.pair_sched(a.wire, wbytes, sched, grid);
     let mut args = KernelArgs::new();
     args.device_ptr(p.areas.device_ptr())
         .device_ptr(p.counters.device_ptr())
@@ -408,7 +443,7 @@ where
         &mut p.seen_paths,
         p.rank,
         FUSED_HC_POST,
-        a.io_bf16,
+        sched,
         a.wire,
         len as u32,
     );

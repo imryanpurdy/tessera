@@ -3,7 +3,6 @@ use crate::arx::{TWO_SHOT_BYTES, default_two_shot, resolve_knobs};
 use tessera_lower::Knobs;
 use tessera_mem::DType;
 use tessera_run::AddNorm;
-
 #[test]
 fn split_phase_eligibility() {
     let mut off = Knobs::default();

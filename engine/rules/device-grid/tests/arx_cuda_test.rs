@@ -1,7 +1,5 @@
 //! Communicating two-rank CUDA parity tests for ARX collective kernels.
-
 #![cfg(feature = "cuda")]
-
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -11,7 +9,6 @@ use tessera_gpukit::cuda::Context;
 use tessera_gpukit::device::{Device, DeviceBuffer, cached_context};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_mem::Backing;
-
 const CTL_DIRECT_ACK: usize = 9;
 const CTL_RING: usize = 16;
 const RING_CAP: usize = 64;
@@ -23,17 +20,14 @@ const TAIL_TAG: u64 = 0x7FF5_D1A9_0000_0000;
 const FLAG_STRIDE: u64 = 32;
 const LANES_SINGLE_BIT: u32 = 1 << 16;
 static GPU_LOCK: Mutex<()> = Mutex::new(());
-
 fn f32_to_bf16(v: f32) -> u16 {
     let bits = v.to_bits();
     let lsb = (bits >> 16) & 1;
     ((bits.wrapping_add(0x7FFF + lsb)) >> 16) as u16
 }
-
 fn bf16_to_f32(b: u16) -> f32 {
     f32::from_bits(u32::from(b) << 16)
 }
-
 struct RankArena {
     send_h: u64,
     send_d: u64,
@@ -46,7 +40,6 @@ struct RankArena {
     state: DeviceBuffer<Context>,
     blocks: DeviceBuffer<Context>,
 }
-
 impl RankArena {
     fn new(ctx: &Context, ranks: usize) -> Self {
         let send_total =
@@ -76,7 +69,6 @@ impl RankArena {
             blocks,
         }
     }
-
     fn free(&self, ctx: &Context) {
         ctx.unpin(self.send_h);
         ctx.unpin(self.recv_h);
@@ -84,14 +76,12 @@ impl RankArena {
         ctx.unpin(self.ctl_h);
     }
 }
-
 struct LoopbackGuard<'a> {
     ctx: &'a Context,
     arenas: [RankArena; 2],
     stop: Arc<AtomicBool>,
     proxy: Option<thread::JoinHandle<()>>,
 }
-
 impl Drop for LoopbackGuard<'_> {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
@@ -104,7 +94,6 @@ impl Drop for LoopbackGuard<'_> {
         }
     }
 }
-
 fn spawn_loopback(
     ranks: &[(u64, u64, u64, u64); 2],
     stop: Arc<AtomicBool>,
@@ -174,18 +163,15 @@ fn spawn_loopback(
         }
     })
 }
-
 fn upload_bytes(ctx: &Context, bytes: &[u8]) -> DeviceBuffer<Context> {
     let mut buf = DeviceBuffer::alloc(ctx, bytes.len()).unwrap();
     buf.upload(0, bytes).unwrap();
     buf
 }
-
 fn upload_bf16(ctx: &Context, vals: &[u16]) -> DeviceBuffer<Context> {
     let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
     upload_bytes(ctx, &bytes)
 }
-
 fn download_bf16(buf: &DeviceBuffer<Context>, n: usize) -> Vec<u16> {
     let mut raw = vec![0u8; n * 2];
     buf.download(0, &mut raw).unwrap();
@@ -195,12 +181,10 @@ fn download_bf16(buf: &DeviceBuffer<Context>, n: usize) -> Vec<u16> {
         .map(|&c| u16::from_le_bytes(c))
         .collect()
 }
-
 fn upload_f32(ctx: &Context, vals: &[f32]) -> DeviceBuffer<Context> {
     let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
     upload_bytes(ctx, &bytes)
 }
-
 fn download_f32(buf: &DeviceBuffer<Context>, n: usize) -> Vec<f32> {
     let mut raw = vec![0u8; n * 4];
     buf.download(0, &mut raw).unwrap();
@@ -210,7 +194,6 @@ fn download_f32(buf: &DeviceBuffer<Context>, n: usize) -> Vec<f32> {
         .map(|&c| f32::from_le_bytes(c))
         .collect()
 }
-
 fn flatten_arx(file: &str, src: &str) -> String {
     let (_, self_copy, wire, split) = arx::source();
     let options = tessera_device::Options::plain(tessera_device::Backend::Cuda);
@@ -228,7 +211,6 @@ fn flatten_arx(file: &str, src: &str) -> String {
     .unwrap()
     .text
 }
-
 fn open_loopback2(ctx: &Context) -> LoopbackGuard<'_> {
     let arenas = [RankArena::new(ctx, 2), RankArena::new(ctx, 2)];
     ctx.finish().unwrap();
@@ -249,7 +231,6 @@ fn open_loopback2(ctx: &Context) -> LoopbackGuard<'_> {
         proxy: Some(proxy),
     }
 }
-
 impl RankArena {
     fn base_args(&self) -> KernelArgs {
         let mut a = KernelArgs::new();
@@ -258,7 +239,6 @@ impl RankArena {
         a.device_ptr(self.blocks.device_ptr());
         a
     }
-
     fn send_args(&self, from: u64, n: usize) -> KernelArgs {
         let mut a = KernelArgs::new();
         a.u64(self.send_d).u64(self.ctl_d);
@@ -268,7 +248,6 @@ impl RankArena {
         a
     }
 }
-
 #[test]
 fn arx_cuda_parity() {
     let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -288,11 +267,9 @@ fn arx_cuda_parity() {
     let k_agu_bf16 = ctx
         .compile(&text, "tessera_arx_allgather_uneven_bf16io")
         .unwrap();
-
     let guard = open_loopback2(ctx);
     let timeout = (5.0 * ctx.ticks()) as u64;
     let base_args = |r: usize| guard.arenas[r].base_args();
-
     // One-shot, direct-staged, and two-shot BF16 all_reduce.
     let sl = 1 | LANES_SINGLE_BIT;
     for (label, kernel, n, grid, lanes, direct) in [
@@ -342,7 +319,6 @@ fn arx_cuda_parity() {
             }
         }
     }
-
     // Multi-chunk reduce_scatter (two chunks with parity flip).
     {
         let part = 128usize;
@@ -384,7 +360,6 @@ fn arx_cuda_parity() {
             }
         }
     }
-
     // Fused BF16 add+norm across the 8192 cache cutoff.
     for width in [64usize, 8256usize] {
         let mut prev_out: Option<Vec<u16>> = None;
@@ -428,7 +403,6 @@ fn arx_cuda_parity() {
             }
             ctx.set_lane(0);
             ctx.synchronize().unwrap();
-
             // Expected: round_bf16(r0 + r1) + resid = 0.0078125.
             let ar_rounded = bf16_to_f32(f32_to_bf16(bf16_to_f32(v0[0]) + bf16_to_f32(v1[0])));
             let s_val = ar_rounded + bf16_to_f32(resid[0]);
@@ -460,7 +434,6 @@ fn arx_cuda_parity() {
             }
         }
     }
-
     // One-shot, pipelined, and uneven F32/BF16 all_gather.
     let run_ag2 = |kernel: &_,
                    rows: usize,
@@ -569,20 +542,16 @@ fn arx_cuda_parity() {
             .collect();
         run_ag2(k, rows, w, grid, elem, lanes, aliased, true, &b0, &b1);
     }
-
     drop(guard);
 }
-
 const MODE_RS_RING_HOP1: u64 = 6;
 const MODE_RS_RING_HOP2: u64 = 7;
-
 struct RingGuard<'a> {
     ctx: &'a Context,
     arenas: [RankArena; 4],
     stop: Arc<AtomicBool>,
     proxy: Option<thread::JoinHandle<()>>,
 }
-
 impl Drop for RingGuard<'_> {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
@@ -595,7 +564,6 @@ impl Drop for RingGuard<'_> {
         }
     }
 }
-
 #[allow(clippy::too_many_arguments)]
 fn copy_flag(
     src_base: u64,
@@ -617,7 +585,6 @@ fn copy_flag(
         (*fptr).store(flag, Ordering::Release);
     }
 }
-
 fn spawn_ring4_loopback(
     ranks: &[(u64, u64, u64, u64); 4],
     stop: Arc<AtomicBool>,
@@ -720,7 +687,6 @@ fn spawn_ring4_loopback(
         }
     })
 }
-
 #[test]
 fn arx_ring4_parity() {
     let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -733,7 +699,6 @@ fn arx_ring4_parity() {
     let k_rs_fp8 = ctx.compile(&text, "tessera_arx_rs_bf16io_fp8").unwrap();
     let k_two_bf = ctx.compile(&text, "tessera_arx_two_bf16io_bf16").unwrap();
     let k_ag_f32 = ctx.compile(&text, "tessera_arx_allgather").unwrap();
-
     let arenas = std::array::from_fn(|_| RankArena::new(ctx, 4));
     ctx.finish().unwrap();
     let stop = Arc::new(AtomicBool::new(false));
@@ -749,7 +714,6 @@ fn arx_ring4_parity() {
         proxy,
     };
     let timeout = (10.0 * ctx.ticks()) as u64;
-
     let run_ring4 = |kernel: &_,
                      in_b: &[DeviceBuffer<Context>; 4],
                      out_b: &[DeviceBuffer<Context>; 4],
@@ -773,7 +737,6 @@ fn arx_ring4_parity() {
         ctx.set_lane(0);
         ctx.synchronize().unwrap();
     };
-
     // 4-rank ring reduce_scatter (multi-chunk BF16 and multi-piece FP8).
     for (label, kernel, part, max_part, grid, step, tol) in [
         (
@@ -804,7 +767,6 @@ fn arx_ring4_parity() {
             }
         }
     }
-
     // 4-rank ring two-shot BF16 all_reduce.
     let n = 4096usize;
     let vals: [Vec<u16>; 4] = std::array::from_fn(|r| {
@@ -827,7 +789,6 @@ fn arx_ring4_parity() {
             );
         }
     }
-
     // 4-rank ring pipelined F32 all_gather (>256 KiB).
     let (rows, width) = (4usize, 20_480usize);
     let n = rows * width;
@@ -862,7 +823,6 @@ fn arx_ring4_parity() {
         }
     }
 }
-
 #[test]
 fn arx_split_parity() {
     let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -879,7 +839,6 @@ fn arx_split_parity() {
     let g = open_loopback2(ctx);
     let (timeout, sl) = ((5.0 * ctx.ticks()) as u64, 1 | LANES_SINGLE_BIT);
     let go = |k, gr, a: &mut KernelArgs| ctx.launch(k, (gr, 1, 1), (256, 1, 1), 0, a).unwrap();
-
     // One-shot split sum, direct-stage reuse, and wait-norm parity.
     let (rows, w) = (4usize, 3584usize);
     let n = rows * w;
