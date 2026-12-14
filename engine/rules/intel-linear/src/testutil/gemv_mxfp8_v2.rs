@@ -14,7 +14,7 @@ use tessera_testkit::graphs::{linear, with_bf16_x};
 use super::b70_platform;
 use super::mm_harness::{check_ze_limits, ze_fields};
 
-mod opencl;
+pub(crate) mod opencl;
 
 const V2_KILL_ENV: &str = "TESSERA_DISABLE_GEMV_MXFP8_V2";
 const V2_MARK: &str = "#define MXFP8_V2 1";
@@ -451,7 +451,11 @@ pub fn mxfp8_v2_cpu_gate() {
             src.push_str(&format!("#define ROW_CHUNK {chunk}\n"));
         }
         src.push_str(V2_KERNEL);
-        src.push_str(opencl::FIBER_HARNESS);
+        src.push('\n');
+        src.push_str(opencl::FIBER_GLOBALS);
+        src.push_str(opencl::FIBER_RUNNER);
+        src.push_str(opencl::FIBER_REFS);
+        src.push_str(opencl::FIBER_MAIN);
 
         let c_file = dir.join(format!("{tag}.c"));
         let bin = dir.join(tag);

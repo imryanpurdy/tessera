@@ -113,6 +113,41 @@ static inline float mx_v2_dot_loaded(
 
 #endif
 
+#ifdef PICKED
+
+// Picked build: one stacked matrix set, one row per pair.
+
+// The trailing arguments name the pair's matrix and rows.
+#define MX_V2_ARGS \
+    uint mode, \
+    global const uint *ids, \
+    uint count, \
+    uint set_stride, \
+    uint offset, \
+    uint repeat, \
+    uint first
+
+// `cols` zeros for one row, clipped to `n`.
+#ifndef MX_V2_PICKED_HELPERS_DEFINED
+#define MX_V2_PICKED_HELPERS_DEFINED
+
+static inline void mx_v2_zero_row(O_PTR out, ulong base, uint cols, uint n) {
+    for (uint c = 0u; c < cols; c++) {
+        uint col = base + c;
+        if (col < n) {
+            O_ST1(out, (ulong)col, 0.0f);
+        }
+    }
+}
+
+#endif
+
+#else
+
+#define MX_V2_ARGS uint mode
+
+#endif
+
 #define MX_V2_SIG \
 __attribute__((reqd_work_group_size(SG_THREADS, 1, 1))) \
 __attribute__((intel_reqd_sub_group_size(16))) \
@@ -125,7 +160,7 @@ kernel void INTEL_GEMV_ENTRY( \
     uint m, \
     uint n, \
     uint k, \
-    uint mode)
+    MX_V2_ARGS)
 
 #if defined(SCHED_SPLIT_K)
 
@@ -166,6 +201,21 @@ MX_V2_SIG {
     uint sg = get_sub_group_id();
     uint lane = get_sub_group_local_id();
     uint nb = SG_COUNT / SPLIT_K;
+#ifdef PICKED
+    // The group owns one pair's blocks, before the combine barrier.
+    uint pair = (uint)get_group_id(1);
+    uint raw = ids[pair];
+    if (raw < first || raw - first >= count) {
+        if (get_local_id(0) == 0u) {
+            mx_v2_zero_row(out + (ulong)pair * n, get_group_id(0) * nb * 4u, nb * 4u, n);
+        }
+        return;
+    }
+    m = 1u;
+    x += (ulong)(pair / repeat) * k;
+    out += (ulong)pair * n;
+    w_raw += (ulong)((raw - first) * set_stride + offset) * ((ulong)(k >> 5) * 33ul);
+#endif
     uint band = sg / SPLIT_K;
     uint strip = sg % SPLIT_K;
     uint blk_c = get_group_id(0) * nb + band;
@@ -357,6 +407,21 @@ MX_V2_SIG {
     }
     uint sg = get_sub_group_id();
     uint lane = get_sub_group_local_id();
+#ifdef PICKED
+    // The group owns one column: an unowned pair writes zeros.
+    uint pair = (uint)get_group_id(1);
+    uint raw = ids[pair];
+    if (raw < first || raw - first >= count) {
+        if (get_local_id(0) == 0u) {
+            mx_v2_zero_row(out + (ulong)pair * n, col, 1u, n);
+        }
+        return;
+    }
+    m = 1u;
+    x += (ulong)(pair / repeat) * k;
+    out += (ulong)pair * n;
+    w_raw += (ulong)((raw - first) * set_stride + offset) * ((ulong)(k >> 5) * 33ul);
+#endif
     uint n4 = k >> 7u;
     global const uchar *wr = w_raw + (ulong)col * ((ulong)n4 * 132ul);
     uint blk = lane >> 2u;
@@ -467,6 +532,21 @@ MX_V2_SIG {
     if (col >= n) {
         return;
     }
+#ifdef PICKED
+    // `SG_COUNT` columns of one row: unowned pairs write zeros.
+    uint pair = (uint)get_group_id(1);
+    uint raw = ids[pair];
+    if (raw < first || raw - first >= count) {
+        if (get_local_id(0) == 0u) {
+            mx_v2_zero_row(out + (ulong)pair * n, get_group_id(0) * SG_COUNT, SG_COUNT, n);
+        }
+        return;
+    }
+    m = 1u;
+    x += (ulong)(pair / repeat) * k;
+    out += (ulong)pair * n;
+    w_raw += (ulong)((raw - first) * set_stride + offset) * ((ulong)(k >> 5) * 33ul);
+#endif
     uint n4 = k >> 7u;
     global const uchar *wr = w_raw + (ulong)col * ((ulong)n4 * 132ul);
     uint blk = lane >> 2u;
