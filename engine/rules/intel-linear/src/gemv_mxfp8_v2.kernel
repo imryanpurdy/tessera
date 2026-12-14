@@ -185,6 +185,62 @@ kernel void INTEL_GEMV_ENTRY( \
     a3 += sc * dot8_f4(f0, f1, x30, x31);
 #endif
 
+// One split-K step. The arguments add rows two and three.
+#define MX_V2_SK_STEP(DECL, LOAD, ACC0, ACC1, ACC2, ACC3) \
+    ulong base_k = (ulong)g4 << 7u; \
+    ulong off = (ulong)g4 * 132ul; \
+    float4 x00, x01, x10, x11 DECL; \
+    load_x8_coal(xr0, base_k, lane, &x00, &x01); \
+    load_x8_coal(xr1, base_k, lane, &x10, &x11); \
+    LOAD \
+    global const uint *u0 = (global const uint *)(wp0 + off); \
+    global const uint *u1 = (global const uint *)(wp1 + off); \
+    global const uint *u2 = (global const uint *)(wp2 + off); \
+    global const uint *u3 = (global const uint *)(wp3 + off); \
+    uint2 v0 = vload2(lane, u0); \
+    uint w32_0 = u0[32u]; \
+    uint2 v1 = vload2(lane, u1); \
+    uint w32_1 = u1[32u]; \
+    uint2 v2 = vload2(lane, u2); \
+    uint w32_2 = u2[32u]; \
+    uint2 v3 = vload2(lane, u3); \
+    uint w32_3 = u3[32u]; \
+    uint q0, q1; \
+    float sc; \
+    float4 f0, f1; \
+    mx_v2_unpack(v0, w32_0, blk, sh, &q0, &q1, &sc); \
+    f0 = e4m3_u32_to_f4(q0); \
+    f1 = e4m3_u32_to_f4(q1); \
+    a00 += sc * dot8_f4(f0, f1, x00, x01); \
+    a10 += sc * dot8_f4(f0, f1, x10, x11); \
+    ACC0 \
+    mx_v2_unpack(v1, w32_1, blk, sh, &q0, &q1, &sc); \
+    f0 = e4m3_u32_to_f4(q0); \
+    f1 = e4m3_u32_to_f4(q1); \
+    a01 += sc * dot8_f4(f0, f1, x00, x01); \
+    a11 += sc * dot8_f4(f0, f1, x10, x11); \
+    ACC1 \
+    mx_v2_unpack(v2, w32_2, blk, sh, &q0, &q1, &sc); \
+    f0 = e4m3_u32_to_f4(q0); \
+    f1 = e4m3_u32_to_f4(q1); \
+    a02 += sc * dot8_f4(f0, f1, x00, x01); \
+    a12 += sc * dot8_f4(f0, f1, x10, x11); \
+    ACC2 \
+    mx_v2_unpack(v3, w32_3, blk, sh, &q0, &q1, &sc); \
+    f0 = e4m3_u32_to_f4(q0); \
+    f1 = e4m3_u32_to_f4(q1); \
+    a03 += sc * dot8_f4(f0, f1, x00, x01); \
+    a13 += sc * dot8_f4(f0, f1, x10, x11); \
+    ACC3
+#define MX_V2_SK_NONE
+#define MX_V2_SK_X23 , x20, x21, x30, x31
+#define MX_V2_SK_LOAD23 \
+    load_x8_coal(xr2, base_k, lane, &x20, &x21); \
+    load_x8_coal(xr3, base_k, lane, &x30, &x31);
+#define MX_V2_SK_ACC23(j) \
+    a2##j += sc * dot8_f4(f0, f1, x20, x21); \
+    a3##j += sc * dot8_f4(f0, f1, x30, x31);
+
 #if defined(SCHED_SPLIT_K)
 
 #define MX_V2_SK_FLUSH(A0, A1, A2, A3, ROW_IDX, MORE) \
@@ -272,56 +328,8 @@ MX_V2_SIG {
         A_PTR xr2 = x + (ulong)(r0 + 2u) * k;
         A_PTR xr3 = x + (ulong)(r0 + 3u) * k;
         for (uint g4 = strip; g4 < n4; g4 += SPLIT_K) {
-            ulong base_k = (ulong)g4 << 7u;
-            ulong off = (ulong)g4 * 132ul;
-            float4 x00, x01, x10, x11, x20, x21, x30, x31;
-            load_x8_coal(xr0, base_k, lane, &x00, &x01);
-            load_x8_coal(xr1, base_k, lane, &x10, &x11);
-            load_x8_coal(xr2, base_k, lane, &x20, &x21);
-            load_x8_coal(xr3, base_k, lane, &x30, &x31);
-            global const uint *u0 = (global const uint *)(wp0 + off);
-            global const uint *u1 = (global const uint *)(wp1 + off);
-            global const uint *u2 = (global const uint *)(wp2 + off);
-            global const uint *u3 = (global const uint *)(wp3 + off);
-            uint2 v0 = vload2(lane, u0);
-            uint w32_0 = u0[32u];
-            uint2 v1 = vload2(lane, u1);
-            uint w32_1 = u1[32u];
-            uint2 v2 = vload2(lane, u2);
-            uint w32_2 = u2[32u];
-            uint2 v3 = vload2(lane, u3);
-            uint w32_3 = u3[32u];
-            uint q0, q1;
-            float sc;
-            float4 f0, f1;
-            mx_v2_unpack(v0, w32_0, blk, sh, &q0, &q1, &sc);
-            f0 = e4m3_u32_to_f4(q0);
-            f1 = e4m3_u32_to_f4(q1);
-            a00 += sc * dot8_f4(f0, f1, x00, x01);
-            a10 += sc * dot8_f4(f0, f1, x10, x11);
-            a20 += sc * dot8_f4(f0, f1, x20, x21);
-            a30 += sc * dot8_f4(f0, f1, x30, x31);
-            mx_v2_unpack(v1, w32_1, blk, sh, &q0, &q1, &sc);
-            f0 = e4m3_u32_to_f4(q0);
-            f1 = e4m3_u32_to_f4(q1);
-            a01 += sc * dot8_f4(f0, f1, x00, x01);
-            a11 += sc * dot8_f4(f0, f1, x10, x11);
-            a21 += sc * dot8_f4(f0, f1, x20, x21);
-            a31 += sc * dot8_f4(f0, f1, x30, x31);
-            mx_v2_unpack(v2, w32_2, blk, sh, &q0, &q1, &sc);
-            f0 = e4m3_u32_to_f4(q0);
-            f1 = e4m3_u32_to_f4(q1);
-            a02 += sc * dot8_f4(f0, f1, x00, x01);
-            a12 += sc * dot8_f4(f0, f1, x10, x11);
-            a22 += sc * dot8_f4(f0, f1, x20, x21);
-            a32 += sc * dot8_f4(f0, f1, x30, x31);
-            mx_v2_unpack(v3, w32_3, blk, sh, &q0, &q1, &sc);
-            f0 = e4m3_u32_to_f4(q0);
-            f1 = e4m3_u32_to_f4(q1);
-            a03 += sc * dot8_f4(f0, f1, x00, x01);
-            a13 += sc * dot8_f4(f0, f1, x10, x11);
-            a23 += sc * dot8_f4(f0, f1, x20, x21);
-            a33 += sc * dot8_f4(f0, f1, x30, x31);
+            MX_V2_SK_STEP(MX_V2_SK_X23, MX_V2_SK_LOAD23, MX_V2_SK_ACC23(0), MX_V2_SK_ACC23(1),
+                          MX_V2_SK_ACC23(2), MX_V2_SK_ACC23(3))
         }
         MX_V2_SK_FLUSH(a00, a01, a02, a03, r0, true)
         MX_V2_SK_FLUSH(a10, a11, a12, a13, r0 + 1u, true)
@@ -335,46 +343,8 @@ MX_V2_SIG {
         A_PTR xr0 = x + (ulong)r0 * k;
         A_PTR xr1 = x + (ulong)(r0 + 1u) * k;
         for (uint g4 = strip; g4 < n4; g4 += SPLIT_K) {
-            ulong base_k = (ulong)g4 << 7u;
-            ulong off = (ulong)g4 * 132ul;
-            float4 x00, x01, x10, x11;
-            load_x8_coal(xr0, base_k, lane, &x00, &x01);
-            load_x8_coal(xr1, base_k, lane, &x10, &x11);
-            global const uint *u0 = (global const uint *)(wp0 + off);
-            global const uint *u1 = (global const uint *)(wp1 + off);
-            global const uint *u2 = (global const uint *)(wp2 + off);
-            global const uint *u3 = (global const uint *)(wp3 + off);
-            uint2 v0 = vload2(lane, u0);
-            uint w32_0 = u0[32u];
-            uint2 v1 = vload2(lane, u1);
-            uint w32_1 = u1[32u];
-            uint2 v2 = vload2(lane, u2);
-            uint w32_2 = u2[32u];
-            uint2 v3 = vload2(lane, u3);
-            uint w32_3 = u3[32u];
-            uint q0, q1;
-            float sc;
-            float4 f0, f1;
-            mx_v2_unpack(v0, w32_0, blk, sh, &q0, &q1, &sc);
-            f0 = e4m3_u32_to_f4(q0);
-            f1 = e4m3_u32_to_f4(q1);
-            a00 += sc * dot8_f4(f0, f1, x00, x01);
-            a10 += sc * dot8_f4(f0, f1, x10, x11);
-            mx_v2_unpack(v1, w32_1, blk, sh, &q0, &q1, &sc);
-            f0 = e4m3_u32_to_f4(q0);
-            f1 = e4m3_u32_to_f4(q1);
-            a01 += sc * dot8_f4(f0, f1, x00, x01);
-            a11 += sc * dot8_f4(f0, f1, x10, x11);
-            mx_v2_unpack(v2, w32_2, blk, sh, &q0, &q1, &sc);
-            f0 = e4m3_u32_to_f4(q0);
-            f1 = e4m3_u32_to_f4(q1);
-            a02 += sc * dot8_f4(f0, f1, x00, x01);
-            a12 += sc * dot8_f4(f0, f1, x10, x11);
-            mx_v2_unpack(v3, w32_3, blk, sh, &q0, &q1, &sc);
-            f0 = e4m3_u32_to_f4(q0);
-            f1 = e4m3_u32_to_f4(q1);
-            a03 += sc * dot8_f4(f0, f1, x00, x01);
-            a13 += sc * dot8_f4(f0, f1, x10, x11);
+            MX_V2_SK_STEP(MX_V2_SK_NONE, MX_V2_SK_NONE, MX_V2_SK_NONE, MX_V2_SK_NONE,
+                          MX_V2_SK_NONE, MX_V2_SK_NONE)
         }
         MX_V2_SK_FLUSH(a00, a01, a02, a03, r0, true)
         MX_V2_SK_FLUSH(a10, a11, a12, a13, r0 + 1u, r0 + 2u < m)
