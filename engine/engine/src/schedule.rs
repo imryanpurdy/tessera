@@ -224,13 +224,6 @@ impl Engine {
     pub fn exact_tail_reusable(&self) -> bool {
         self.stateful
     }
-
-    /// Seeds `slot`'s PLE token history with an adopted `prefix`.
-    pub fn seed_ple(&mut self, slot: u32, prefix: &[u32]) {
-        if let Some(p) = &mut self.ple {
-            p.seed(slot, prefix);
-        }
-    }
 }
 
 /// Answers a batch gave up when its engine closed.
@@ -513,7 +506,7 @@ impl<'a> Batch<'a> {
         if !self.kept.as_ref().is_some_and(|k| k.oversized(min, keep)) {
             return;
         }
-        if self.engine.resize_kv_pool(min).is_ok()
+        if self.engine.sync_kv_pool(min).is_ok_and(|got| got == min)
             && let Some(kept) = &mut self.kept
         {
             kept.shrink(min);

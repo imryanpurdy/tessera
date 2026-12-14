@@ -360,7 +360,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
 
     /// Drains the device stream.
     pub(crate) fn finish_ctx(&self) -> Result<(), Error> {
+        self.fence.check_access(self.ctx)?;
         self.ctx.finish()?;
+        if self.ctx.thread_local_queue() {
+            self.fence.sync(self.ctx)?;
+        }
         self.fence.clear();
         Ok(())
     }
@@ -932,6 +936,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         self.check_ready()?;
         let ptr = |s| device_buf::<D>(self.base.held.get(s)).device_ptr();
         crate::kv::restore_dev_state(self.ctx, &self.base.plan, dst, src, snap, &self.snaps, ptr)
+    }
+
+    fn has_state_snap(&self, dst: u32, src: u32, snap: u32) -> bool {
+        crate::kv::has_dev_snap(&self.base.plan, dst, src, snap, &self.snaps)
     }
 
     fn clear_state_snaps(&mut self, slot: u32, keep: &[u32]) {

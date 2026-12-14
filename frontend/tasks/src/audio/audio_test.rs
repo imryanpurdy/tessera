@@ -81,7 +81,7 @@ pub(super) fn diarizer(kind: Option<&'static str>) -> Model {
     stub_model(Some(Arc::new(StubDiarizer(kind))))
 }
 
-pub(super) fn stub_model(diarize: Option<Arc<dyn Diarize>>) -> Model {
+pub(crate) fn stub_model(diarize: Option<Arc<dyn Diarize>>) -> Model {
     Model {
         info: Info {
             name: "m".into(),
@@ -95,7 +95,9 @@ pub(super) fn stub_model(diarize: Option<Arc<dyn Diarize>>) -> Model {
         generator: None,
         embed: None,
         image: None,
+        video: None,
         score: None,
+        decide: None,
         diarize,
         speech: None,
         stream_asr: None,

@@ -63,13 +63,7 @@ pub trait Chat: Send + Sync {
         options: &RenderOptions<'_>,
     ) -> Result<(String, Vec<usize>), Error> {
         let prompt = self.render_options(messages, options)?;
-        let count = messages
-            .iter()
-            .filter_map(|m| m.parts.as_deref())
-            .flatten()
-            .filter(|p| matches!(p, MessagePart::ImageUrl {}))
-            .count();
-        Ok((prompt, (0..count).collect()))
+        Ok((prompt, image_slots(messages)))
     }
 
     fn response(&self) -> Option<&ResponseParser> {
@@ -85,6 +79,15 @@ pub trait Chat: Send + Sync {
     fn marks_data(&self) -> bool {
         false
     }
+}
+
+/// One slot per image part, in order.
+pub(crate) fn image_slots(messages: &[Message]) -> Vec<usize> {
+    let parts = messages.iter().filter_map(|m| m.parts.as_deref()).flatten();
+    let count = parts
+        .filter(|p| matches!(p, MessagePart::ImageUrl {}))
+        .count();
+    (0..count).collect()
 }
 
 /// Settings for one answer, beyond the prompt.
@@ -290,6 +293,50 @@ pub trait Score: Send + Sync {
     fn score(&self, prompt: Vec<u32>, reads: Vec<Read>) -> Result<Vec<Vec<f32>>, Error>;
 }
 
+/// The kind of answer a field wants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldKind {
+    Noul,
+    Choice,
+    Score,
+}
+
+/// One question of a record.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Field {
+    pub id: String,
+    pub kind: FieldKind,
+    pub instructions: Option<serde_json::Value>,
+    /// Option descriptions: by name, or by level for a score.
+    pub criteria: Option<serde_json::Value>,
+}
+
+/// A state and the fields to decide about it, together.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Record {
+    pub state: serde_json::Value,
+    pub fields: Vec<Field>,
+}
+
+/// One field's options and their logits.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scored {
+    pub names: Vec<String>,
+    pub logits: Vec<f32>,
+}
+
+/// Every field's scores, and the tokens the prompt took.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Decided {
+    pub fields: Vec<Scored>,
+    pub tokens: usize,
+}
+
+/// A record's fields decided jointly. Calls can block.
+pub trait Decide: Send + Sync {
+    fn decide(&self, record: &Record) -> Result<Decided, Error>;
+}
+
 /// Vectors for texts, and the tokens they took.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Embedded {
@@ -457,6 +504,32 @@ pub trait GenerateImage: Send + Sync {
     /// `n` pictures, `size` a side, repeatable from `seed`.
     fn generate(&self, prompt: &str, n: usize, seed: u32, size: usize)
     -> Result<Vec<Image>, Error>;
+}
+
+/// A clip request.
+#[derive(Clone)]
+pub struct VideoRequest {
+    pub prompt: String,
+    pub seed: u32,
+    /// Seconds to make, else the model's own length.
+    pub seconds: Option<f64>,
+    /// Width and height of the picture's shape.
+    pub aspect: Option<[f64; 2]>,
+    /// Denoising steps, else the model's own.
+    pub steps: Option<usize>,
+}
+
+/// A clip: frames at `fps`, samples at `rate`.
+pub struct Video {
+    pub frames: Vec<Image>,
+    pub fps: u32,
+    pub audio: Vec<Vec<f32>>,
+    pub rate: u32,
+}
+
+/// Prompts to clips with sound. Calls can block.
+pub trait GenerateVideo: Send + Sync {
+    fn generate(&self, request: &VideoRequest) -> Result<Video, Error>;
 }
 
 mod audio;
@@ -632,7 +705,9 @@ pub struct Model {
     pub generator: Option<Arc<dyn Generator>>,
     pub embed: Option<Arc<dyn Embed>>,
     pub image: Option<Arc<dyn GenerateImage>>,
+    pub video: Option<Arc<dyn GenerateVideo>>,
     pub score: Option<Arc<dyn Score>>,
+    pub decide: Option<Arc<dyn Decide>>,
     pub diarize: Option<Arc<dyn Diarize>>,
     pub speech: Option<Arc<dyn Speech>>,
     pub stream_asr: Option<Arc<dyn StreamAsr>>,

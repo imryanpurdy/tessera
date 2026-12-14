@@ -1,14 +1,15 @@
 //! Tasks and pipelines the server loads, one file each.
 
 use crate::start::Options;
-use crate::{Model, Slot};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tessera_engine::Settings;
 use tessera_engine::progress::{Progress, Step, Unit};
 use tessera_engine::turns::{Seated, Turns};
+use tessera_routes::{Model, Slot};
 use tessera_tasks::api::{GenerateImage, Info, SamplingDefaults, Tokens};
 
+pub(crate) mod clef;
 pub(crate) mod diarize;
 pub(crate) mod draft;
 pub(crate) mod embed;
@@ -19,6 +20,7 @@ pub(crate) mod speech;
 pub(crate) mod sprite;
 pub(crate) mod transcribe;
 pub(crate) mod tune;
+pub(crate) mod video;
 
 #[cfg(test)]
 mod draft_test;
@@ -244,7 +246,9 @@ impl<'a> Load<'a> {
             generator: None,
             embed: None,
             image: None,
+            video: None,
             score: None,
+            decide: None,
             diarize: None,
             speech: None,
             stream_asr: None,
@@ -322,14 +326,16 @@ pub(crate) fn usage() -> String {
     out
 }
 
-/// The pipeline class: the recipe's, else `model_index.json`'s.
+/// The pipeline class: the recipe's, else the model index's.
 fn class(options: &Options) -> Result<String, String> {
-    const FILE: &str = "model_index.json";
-    let index = options.model.join(FILE);
-    let path = index.is_file().then_some(index.as_path());
-    let class = (options.config).read(FILE, path, |k| k.need::<String>(&["_class_name"]));
+    let files = ["model_index.json", "modular_model_index.json"];
+    let held = |file: &&str| options.model.join(file).is_file();
+    let file = files.into_iter().find(held).unwrap_or(files[0]);
+    let path = options.model.join(file);
+    let path = path.is_file().then_some(path.as_path());
+    let class = (options.config).read(file, path, |k| k.need::<String>(&["_class_name"]));
     let task = options.task;
-    class.map_err(|e| format!("--task {task} needs a class in {FILE} or the recipe:\n{e}"))
+    class.map_err(|e| format!("--task {task} needs a class in {file} or the recipe:\n{e}"))
 }
 
 /// The entry the options pick.

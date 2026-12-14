@@ -79,14 +79,16 @@ pub fn fetch(
 ) -> Result<PathBuf, Error> {
     let (repo, revision) = spec.split_once('@').unwrap_or((spec, "main"));
     let loader = tessera_frontend_settings::read().model_loader;
-    if let (Some(loader), Files::Whole, false) = (loader, files, pinned(revision)) {
+    if let Some(loader) = loader
+        && !pinned(revision)
+    {
         return crate::loader::snapshot(
             &loader,
             (repo, revision),
             None,
             manifest,
             None,
-            true,
+            (files, true),
             progress,
         );
     }
@@ -387,6 +389,38 @@ pub(crate) fn choose<'a>(
     want
 }
 
+/// Holds an exclusive lock on `dir/.lock`.
+pub(crate) fn lock_dir(dir: &Path) -> Result<Option<std::fs::File>, Error> {
+    std::fs::create_dir_all(dir).map_err(io(dir))?;
+    let path = dir.join(".lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(io(&path))?;
+    match file.try_lock() {
+        Ok(()) => return Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            eprintln!("tesserax: waiting for {}", path.display());
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            eprintln!("tesserax: lock {}: {e}", path.display());
+            return Ok(None);
+        }
+    }
+    loop {
+        match file.lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                eprintln!("tesserax: lock {}: {e}", path.display());
+                return Ok(None);
+            }
+        }
+    }
+}
+
 /// `owner/name@commit`, downloaded into `cache` per width, manifest, or file.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn snapshot(
@@ -416,14 +450,14 @@ pub(crate) fn snapshot(
         return Err(Error::Source(spec.into(), "unsafe weight file path"));
     }
     let loader = tessera_frontend_settings::read().model_loader;
-    if let (Some(loader), Files::Whole) = (loader, files) {
+    if let Some(loader) = loader {
         return crate::loader::snapshot(
             &loader,
             (repo, commit),
             width,
             manifest,
             file,
-            draft,
+            (files, draft),
             progress,
         );
     }
@@ -450,8 +484,11 @@ pub(crate) fn snapshot(
     if have(&dir) {
         return Ok(dir);
     }
+    let _lock = lock_dir(&dir)?;
+    if have(&dir) {
+        return Ok(dir);
+    }
     let info = lookup(repo, commit, token)?;
-    std::fs::create_dir_all(&dir).map_err(io(&dir))?;
     let mut sizes = BTreeMap::new();
     let mut names = Vec::new();
     for sibling in info.siblings {
@@ -466,12 +503,12 @@ pub(crate) fn snapshot(
     let (read, mut want) = if let Some(target) = file {
         (Manifest::default(), wanted_file(&names, target)?)
     } else {
-        let index = dir.join("model_index.json");
-        let folders = if names.iter().any(|n| n == "model_index.json") {
-            fetch_file(repo, commit, "model_index.json", &dir, get, None)?;
-            Some(components(&index)?)
-        } else {
-            None
+        let folders = match index(&names) {
+            Some(file) => {
+                fetch_file(repo, commit, file, &dir, get, None)?;
+                Some(components(&dir.join(file))?)
+            }
+            None => None,
         };
         let exlr8 = is_exlr8(&names);
         let picked = match (exlr8, manifest) {
@@ -585,15 +622,29 @@ pub(crate) fn in_lanes<T: Sync>(
     })
 }
 
-/// Diffusers component folders that `model_index.json` names.
+/// The index file naming a diffusers repository's component folders.
+pub(crate) fn index(names: &[String]) -> Option<&'static str> {
+    let held = |file: &str| names.iter().any(|n| n == file);
+    ["model_index.json", "modular_model_index.json"]
+        .into_iter()
+        .find(|file| held(file))
+}
+
+/// Diffusers component folders that an index names.
 pub(crate) fn components(index: &Path) -> Result<Vec<String>, Error> {
     let text = std::fs::read_to_string(index).map_err(io(index))?;
     let map: BTreeMap<String, serde_json::Value> = serde_json::from_str(&text)
         .map_err(|e| Error::Http(index.display().to_string(), e.to_string()))?;
     let mut folders = Vec::new();
     for (key, value) in map {
-        if value.as_array().is_some_and(|pair| pair.len() == 2) {
-            folders.push(key);
+        match value.as_array().map(Vec::as_slice) {
+            Some([_, _]) => folders.push(key),
+            // A modular index keeps the folder in its spec.
+            Some([_, _, spec]) => {
+                let folder = spec["subfolder"].as_str().filter(|f| !f.is_empty());
+                folders.extend(folder.map(str::to_string));
+            }
+            _ => {}
         }
     }
     Ok(folders)

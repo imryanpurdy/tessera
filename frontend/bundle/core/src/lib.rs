@@ -906,6 +906,35 @@ pub fn forward(
     forward(arch, &arch::Ask::plain(dir, sizes, overrides, &json))
 }
 
+/// A hidden-state graph and what feeds it.
+pub struct Hidden {
+    pub graph: Graph,
+    pub weights: Weights,
+    pub pins: Pins,
+    /// The host n-gram table the graph reads, if any.
+    pub ple: Option<PleConfig>,
+}
+
+/// `dir`'s whole-prompt hidden-state graph.
+pub fn hidden(dir: &Path, sizes: [u64; 2], overrides: &Overrides) -> Result<Hidden, Failure> {
+    let (json, arch) = arch::read(dir, overrides)?;
+    let build = arch
+        .hidden
+        .ok_or_else(|| format!("{} has no hidden-state graph", arch.name))?;
+    // Embeddings stay on the device for this graph.
+    let mut device = overrides.clone();
+    device.device_embed();
+    let ask = arch::Ask::plain(dir, sizes, &device, &json);
+    let (graph, weights, pins) = build(arch, &ask)?;
+    let ple = arch.ple.map(|p| p(&ask, &weights)).transpose()?.flatten();
+    Ok(Hidden {
+        graph,
+        weights,
+        pins,
+        ple,
+    })
+}
+
 /// End ids from `generation_config.json` and its recipe table.
 fn generation_stops(dir: &Path, overrides: &Overrides) -> Result<Vec<u32>, Failure> {
     const FILE: &str = "generation_config.json";

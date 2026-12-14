@@ -1,11 +1,11 @@
 //! FLUX.2 klein: a prompt to a picture.
 
 use crate::Error;
-use crate::api::{GenerateImage, Image, Sizes, Tokens};
+use crate::api::{GenerateImage, Image, Sizes};
 use crate::features::Features;
-use crate::flow::{Flow, Hook, Scripted, euler};
+use crate::flow::{Flow, Flow3, Hook, Scripted, euler, guide};
 use crate::pictures::Pictures;
-use crate::worker::Worker;
+use crate::worker::{Words, Worker};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
@@ -30,15 +30,19 @@ fn mu(tokens: usize, steps: usize) -> f64 {
     a * steps as f64 + (m200 - 200.0 * a)
 }
 
-/// Times from 1 to 0, shifted toward noise.
-pub(crate) fn sigmas(tokens: usize, steps: usize) -> Vec<f32> {
-    let shift = mu(tokens, steps).exp();
+/// Times from 1 to 0, shifted toward noise by `shift`.
+pub(crate) fn shifted(shift: f64, steps: usize) -> Vec<f32> {
     let mut out: Vec<f32> = (0..steps)
         .map(|i| 1.0 - i as f64 * (1.0 - 1.0 / steps as f64) / (steps - 1).max(1) as f64)
         .map(|s| (shift / (shift + (1.0 / s - 1.0))) as f32)
         .collect();
     out.push(0.0);
     out
+}
+
+/// Times for `tokens` rows, by diffusers' fitted shift.
+pub(crate) fn sigmas(tokens: usize, steps: usize) -> Vec<f32> {
+    shifted(mu(tokens, steps).exp(), steps)
 }
 
 /// Standard normal values from a seed, by Box-Muller.
@@ -57,16 +61,28 @@ pub fn noise(seed: u64, n: usize) -> Vec<f32> {
     (0..n).map(|_| one(&mut uniform)).collect()
 }
 
+/// Which FLUX generation the transformer is.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Two,
+    Three,
+}
+
 /// The recipe's `[config.pipeline]` table.
 #[derive(Clone)]
 struct Pipeline {
+    kind: Kind,
     /// The text model's layers the transformer reads.
     layers: Vec<u64>,
-    /// Text rows each prompt pads to.
+    /// Text rows each prompt pads to, at most.
     rows: usize,
     steps: usize,
     /// Classifier-free guidance scale (`1.0` disables CFG).
     guidance: f32,
+    /// FLUX.3's constant time shift.
+    shift: f64,
+    /// FLUX.3 prompts pad to a multiple of this.
+    multiple: usize,
 }
 
 fn is_distilled(dir: &Path, config: &Overrides) -> bool {
@@ -77,18 +93,77 @@ fn is_distilled(dir: &Path, config: &Overrides) -> bool {
         .unwrap_or(false)
 }
 
+/// The transformer class names the generation.
+fn kind(dir: &Path, config: &Overrides) -> Result<Kind, Error> {
+    const FILE: &str = "transformer/config.json";
+    let path = dir.join(FILE);
+    let class = config.read(FILE, Some(&path), |k| k.need::<String>(&["_class_name"]))?;
+    Ok(match class.as_str() {
+        "Flux3Transformer2DModel" => Kind::Three,
+        _ => Kind::Two,
+    })
+}
+
 impl Pipeline {
     fn read(dir: &Path, config: &Overrides) -> Result<Self, Error> {
-        let distilled = is_distilled(dir, config);
-        let default_steps = if distilled { 4 } else { 50 };
+        let kind = kind(dir, config)?;
+        let distilled = kind == Kind::Three || is_distilled(dir, config);
+        let default_steps = match (kind, distilled) {
+            (Kind::Three, _) => 16,
+            (_, true) => 4,
+            _ => 50,
+        };
         let default_guidance = if distilled { 1.0 } else { 4.0 };
+        let layers = match kind {
+            Kind::Two => vec![9, 18, 27],
+            Kind::Three => (1..=8).map(|i| 4 * i).collect(),
+        };
+        let rows = if kind == Kind::Two { 512 } else { 1024 };
         let read = config.read("pipeline", None, |k| Pipeline {
-            layers: k.or(&["text_layers"], vec![9, 18, 27]),
-            rows: k.or(&["text_rows"], 512),
+            kind,
+            layers: k.or(&["text_layers"], layers),
+            rows: k.or(&["text_rows"], rows),
             steps: k.or(&["steps"], default_steps),
             guidance: k.or(&["guidance"], default_guidance),
+            shift: k.or(&["shift"], 6.93),
+            multiple: k.or(&["text_multiple"], 80),
         });
-        read.map_err(|e| format!("klein [config.pipeline]:\n{e}").into())
+        let pipeline = read.map_err(|e| format!("klein [config.pipeline]:\n{e}"))?;
+        if kind == Kind::Three && pipeline.guidance != 1.0 {
+            return Err("klein [config.pipeline]: FLUX.3 runs without guidance".into());
+        }
+        Ok(pipeline)
+    }
+}
+
+/// The transformer of either generation.
+enum Field {
+    Two(Flow),
+    Three(Flow3),
+}
+
+impl Field {
+    fn velocity(
+        &mut self,
+        x: &[f32],
+        text: &[f32],
+        side: usize,
+        at: [f32; 2],
+    ) -> Result<Vec<f32>, Error> {
+        match self {
+            Field::Two(f) => f.velocity(x, text, side, at[0]),
+            Field::Three(f) => f.velocity(x, text, side, at),
+        }
+    }
+}
+
+/// The folder holding the tokenizer.
+fn words(dir: &Path) -> PathBuf {
+    let own = dir.join("tokenizer");
+    if own.is_dir() {
+        own
+    } else {
+        dir.join("text_encoder")
     }
 }
 
@@ -111,6 +186,14 @@ fn weight_bytes(dir: &Path) -> u64 {
     total
 }
 
+/// Whether stages load one at a time, and device memory.
+pub(crate) fn offloaded(dir: &Path, settings: &Settings) -> (bool, u64) {
+    let platform = tessera_engine::sizer::platform(settings);
+    let bytes = weight_bytes(dir);
+    let offload = platform.integrated && bytes > 0 && platform.memory <= bytes.saturating_mul(2);
+    (offload, platform.memory)
+}
+
 /// The models, loaded once or per stage on small devices.
 pub struct Klein {
     /// The diffusers repository, in Hugging Face's layout.
@@ -121,7 +204,7 @@ pub struct Klein {
     pipeline: Pipeline,
     tokenizer: Hf,
     features: Option<Features>,
-    flow: Option<Flow>,
+    flow: Option<Field>,
     pictures: HashMap<usize, Pictures>,
     /// Drop earlier stages between encode, flow, and decode.
     offload: bool,
@@ -136,10 +219,10 @@ pub struct Klein {
 
 impl Klein {
     fn open_features(&self, progress: &Progress) -> Result<Features, Error> {
-        let words = [self.dir.join("text_encoder"), self.dir.join("tokenizer")];
+        let words = [self.dir.join("text_encoder"), words(&self.dir)];
         let encoding = progress.step("text encoder", Unit::Items, None);
         let seqs = if self.pipeline.guidance > 1.0 { 2 } else { 1 };
-        let features = Features::open(
+        let mut features = Features::open(
             words.each_ref().map(|d| d.as_path()),
             &self.settings,
             &self.pipeline.layers,
@@ -148,20 +231,38 @@ impl Klein {
             &encoding.progress(),
         )?;
         encoding.finish();
+        if self.pipeline.kind == Kind::Three {
+            features.multiple = Some(self.pipeline.multiple);
+            // The reference model gives pad rows position one.
+            features.pad_position = Some(1);
+        }
         Ok(features)
     }
 
-    fn open_flow(&self, progress: &Progress) -> Result<Flow, Error> {
+    fn open_flow(&self, progress: &Progress) -> Result<Field, Error> {
         let sizes = [1, self.pipeline.rows, self.largest * self.largest];
         let flowing = progress.step("transformer", Unit::Items, None);
-        let flow = Flow::open(
-            &self.dir,
-            &self.settings,
-            sizes,
-            &self.config,
-            &self.loras,
-            &flowing.progress(),
-        )?;
+        let (dir, settings, config) = (&self.dir, &self.settings, &self.config);
+        let flow = match self.pipeline.kind {
+            Kind::Two => {
+                let loras = &self.loras;
+                Field::Two(Flow::open(
+                    dir,
+                    settings,
+                    sizes,
+                    config,
+                    loras,
+                    &flowing.progress(),
+                )?)
+            }
+            Kind::Three => Field::Three(Flow3::open(
+                dir,
+                settings,
+                sizes,
+                config,
+                &flowing.progress(),
+            )?),
+        };
         flowing.finish();
         Ok(flow)
     }
@@ -178,14 +279,13 @@ impl Klein {
         let patch = vae::config(&dir, [1, 1], &config)?.scale() as usize;
         let largest = largest / patch;
         let pipeline = Pipeline::read(&dir, &config)?;
-        let tokenizer = Hf::open(&dir.join("tokenizer/tokenizer.json"))?;
+        if pipeline.kind == Kind::Three && !loras.is_empty() {
+            return Err("FLUX.3 klein rejects LoRA adapters".into());
+        }
+        let tokenizer = Hf::open(&words(&dir).join("tokenizer.json"))?;
         let counting = tessera_engine::sizer::counting();
-        let platform = tessera_engine::sizer::platform(&settings);
-        let bytes = weight_bytes(&dir);
-        let offload =
-            platform.integrated && bytes > 0 && platform.memory <= bytes.saturating_mul(2);
+        let (offload, memory) = offloaded(&dir, &settings);
         if offload && !settings.weight_streaming {
-            let memory = platform.memory;
             let why = format!(
                 "klein keeps one stage loaded on a device with {memory} bytes. \
                  --allow-weight-streaming loads each stage per picture"
@@ -230,11 +330,6 @@ impl Klein {
         Ok(klein)
     }
 
-    /// The text model's tokenizer.
-    pub fn tokenizer(&self) -> &Hf {
-        &self.tokenizer
-    }
-
     /// A picture `patch * side` pixels a side, from `noise` latents.
     pub fn paint(&mut self, prompt: &str, side: usize, noise: &[f32]) -> Result<Image, Error> {
         let rows = side * side;
@@ -270,23 +365,23 @@ impl Klein {
             self.features = None;
         }
         let mut x = noise.to_vec();
+        let mut times = match self.pipeline.kind {
+            Kind::Two => sigmas(rows, self.steps),
+            Kind::Three => shifted(self.pipeline.shift, self.steps),
+        };
         let flow = match &mut self.flow {
             Some(f) => f,
             None => self.flow.insert(self.open_flow(&quiet)?),
         };
         let hook = self.hook.as_mut().map(|h| h.as_mut() as &mut dyn Hook);
-        let velocity = |x: &[f32], t| {
-            let pos = flow.velocity(x, &text, side, t)?;
-            let Some(neg) = &neg else {
-                return Ok(pos);
-            };
-            let mut base = flow.velocity(x, neg, side, t)?;
-            for (b, p) in base.iter_mut().zip(&pos) {
-                *b += guidance * (p - *b);
+        let velocity = |x: &[f32], at| {
+            let pos = flow.velocity(x, &text, side, at)?;
+            match &neg {
+                Some(neg) => Ok(guide(&pos, flow.velocity(x, neg, side, at)?, guidance)),
+                None => Ok(pos),
             }
-            Ok(base)
         };
-        euler(&mut x, &mut sigmas(rows, self.steps), side, hook, velocity)?;
+        euler(&mut x, &mut times, side, hook, velocity)?;
         if self.offload {
             self.flow = None;
         }
@@ -329,15 +424,44 @@ impl Worker<Klein> {
     }
 }
 
-impl GenerateImage for Worker<Klein> {
+/// A pipeline that paints square pictures from prompts.
+pub(crate) trait Paint: Words {
+    /// Pixels a token, most tokens a side, default size.
+    fn extent(&self) -> [usize; 3];
+    /// Tokens a side per size step.
+    const STEP: usize;
+    /// Values per latent token.
+    const WIDTH: usize;
+    fn picture(&mut self, prompt: &str, side: usize, noise: &[f32]) -> Result<Image, Error>;
+}
+
+impl Words for Klein {
+    fn words(&self) -> &Hf {
+        &self.tokenizer
+    }
+}
+
+impl Paint for Klein {
+    const STEP: usize = 1;
+    const WIDTH: usize = LATENT;
+
+    fn extent(&self) -> [usize; 3] {
+        [self.patch, self.largest, 512]
+    }
+
+    fn picture(&mut self, prompt: &str, side: usize, noise: &[f32]) -> Result<Image, Error> {
+        self.paint(prompt, side, noise)
+    }
+}
+
+impl<T: Paint> GenerateImage for Worker<T> {
     fn sizes(&self) -> Sizes {
-        let (largest, patch) = self
-            .run(|k| (k.largest * k.patch, k.patch))
-            .unwrap_or((1, 1));
+        let [patch, largest, size] = self.run(|p| p.extent()).unwrap_or([1; 3]);
+        let largest = largest * patch;
         Sizes {
-            step: patch,
+            step: patch * T::STEP,
             largest,
-            default: largest.min(512),
+            default: largest.min(size),
         }
     }
 
@@ -349,23 +473,10 @@ impl GenerateImage for Worker<Klein> {
         size: usize,
     ) -> Result<Vec<Image>, Error> {
         let prompt = prompt.to_string();
-        self.run(move |k| {
-            let side = size / k.patch;
-            let one = |i: usize| noise(u64::from(seed) + i as u64, side * side * LATENT);
-            (0..n).map(|i| k.paint(&prompt, side, &one(i))).collect()
+        self.run(move |p| {
+            let side = size / p.extent()[0];
+            let one = |i: usize| noise(u64::from(seed) + i as u64, side * side * T::WIDTH);
+            (0..n).map(|i| p.picture(&prompt, side, &one(i))).collect()
         })?
-    }
-}
-
-impl Tokens for Worker<Klein> {
-    fn encode(&self, text: &str) -> Result<Vec<u32>, Error> {
-        let text = text.to_string();
-        self.run(move |k| k.tokenizer().encode_special(&text))?
-    }
-
-    fn decode(&self, ids: &[u32]) -> String {
-        let ids = ids.to_vec();
-        self.run(move |k| k.tokenizer().decode(&ids))
-            .unwrap_or_default()
     }
 }
