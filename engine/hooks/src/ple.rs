@@ -7,7 +7,6 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tessera_interp::Tensor;
-use tessera_kv::file_at::FileExt;
 
 mod format;
 #[cfg(test)]
