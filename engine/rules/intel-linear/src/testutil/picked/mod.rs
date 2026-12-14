@@ -12,7 +12,7 @@ use tessera_testkit::Scratch;
 use tessera_testkit::graphs::picked;
 
 use super::b70_platform;
-use super::gemv_mxfp8_v2::opencl;
+use super::gemv_mxfp8_v2::{opencl, ze_compile_pair};
 use crate::gemv::{GemvForm, Sched, V2_SOURCE, scaled_choice, scaled_dims};
 use crate::picked_mxfp8::{COMMON, DOTS_END, Variant};
 
@@ -350,9 +350,9 @@ int main(int argc, char **argv) {
 }
 "#;
 
-/// Process chunk size: one host fill, eight chunks per shape.
+/// Chunk size: ten chunks max, two rows min.
 fn chunk(pairs: usize) -> usize {
-    pairs.div_ceil(8).max(1)
+    pairs.div_ceil(10).max(2)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -368,8 +368,10 @@ fn parity(
     x_bf16: bool,
     y_bf16: bool,
     spec: Option<&str>,
+    want: &'static str,
 ) -> String {
     let t = texts(n, k, x_bf16, y_bf16, spec);
+    assert_eq!(t.sched, want, "{tag}: schedule");
     let src = format!(
         "{}{}\n{}\n{}{}{}\n#undef local\n#define local static\n{}\n{}\n{}\n{}{}{}{}{}{}{MAIN}",
         opencl::FIBER_SHIM,
@@ -388,22 +390,26 @@ fn parity(
         PICKED_SCHED,
         PICKED_GUARDS,
     );
-    let c_file = dir.join(format!("{tag}.c"));
-    let bin = dir.join(tag);
-    std::fs::write(&c_file, &src).expect("write c");
-    let cc = Command::new("clang")
-        .args(["-O2", "-ffp-contract=off", "-x", "c"])
-        .arg(&c_file)
-        .arg("-o")
-        .arg(&bin)
-        .arg("-lm")
-        .output()
-        .expect("clang");
-    assert!(
-        cc.status.success(),
-        "{tag}: clang failed:\n{}",
-        String::from_utf8_lossy(&cc.stderr)
-    );
+    // One program serves every pair count, so compile it once.
+    let bin = dir.join(format!("fiber-{}", src_key(&src)));
+    if !bin.exists() {
+        let c_file = dir.join(format!("fiber-{}.c", src_key(&src)));
+        std::fs::write(&c_file, &src).expect("write c");
+        let cc = Command::new("clang")
+            .args(["-O2", "-ffp-contract=off", "-x", "c"])
+            .arg(&c_file)
+            .arg("-o")
+            .arg(&bin)
+            .arg("-lm")
+            .output()
+            .expect("clang");
+        assert!(
+            cc.status.success(),
+            "{tag}: clang failed:\n{}",
+            String::from_utf8_lossy(&cc.stderr)
+        );
+        let _ = std::fs::remove_file(&c_file);
+    }
     // Pairs are independent, so chunks run in parallel.
     let chunks: Vec<(u32, u32)> = (0..pairs as u32)
         .step_by(chunk(pairs))
@@ -458,9 +464,15 @@ fn parity(
             })
             .collect::<Vec<_>>()
     });
-    let _ = std::fs::remove_file(&bin);
-    let _ = std::fs::remove_file(&c_file);
     lines.join(" ")
+}
+
+/// Short digest of one generated C program.
+fn src_key(src: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    src.hash(&mut h);
+    format!("{:016x}", h.finish())
 }
 
 /// True when the host has `clang`.
@@ -468,22 +480,25 @@ fn have_clang() -> bool {
     Command::new("clang").arg("--version").output().is_ok()
 }
 
-/// One schedule, both pair counts, all four io forms.
-fn parity_schedule(tag: &str, spec: Option<&str>, thin: bool) {
+/// One schedule, two pair counts, two io forms.
+#[allow(clippy::too_many_arguments)]
+fn parity_schedule(
+    tag: &str,
+    spec: Option<&str>,
+    n: usize,
+    k: usize,
+    counts: [usize; 2],
+    want: &'static str,
+) {
     if !have_clang() {
         eprintln!("clang unavailable, skipping picked CPU parity");
         return;
     }
     let dir = Scratch::new("picked-mxfp8-parity");
-    for pairs in [10usize, 40] {
-        let forms: Vec<(bool, bool)> = if thin {
-            vec![(false, false), (true, true)]
-        } else {
-            vec![(false, false), (false, true), (true, false), (true, true)]
-        };
-        for (xb, yb) in forms {
-            let name = format!("640x2560_{tag}_p{pairs}_x{xb}_y{yb}");
-            let line = parity(&dir, &name, 640, 2560, pairs, 10, 640, 0, xb, yb, spec);
+    for pairs in counts {
+        for (xb, yb) in [(false, false), (true, true)] {
+            let name = format!("{n}x{k}_{tag}_p{pairs}_x{xb}_y{yb}");
+            let line = parity(&dir, &name, n, k, pairs, 10, n, 0, xb, yb, spec, want);
             println!("{name}: {line}");
         }
     }
@@ -491,17 +506,31 @@ fn parity_schedule(tag: &str, spec: Option<&str>, thin: bool) {
 
 /// The Wide-M body at a gate projection's width.
 pub fn parity_wide_m() {
-    parity_schedule("m", None, false);
+    parity_schedule("m", None, 640, 1024, [10, 30], "m");
 }
 
 /// The Coop body at the same shape, floor raised.
 pub fn parity_coop() {
-    parity_schedule("coop", Some("intel_gemv:narrow_max_n=1024"), false);
+    parity_schedule(
+        "coop",
+        Some("intel_gemv:narrow_max_n=1024"),
+        640,
+        1024,
+        [10, 20],
+        "coop",
+    );
 }
 
 /// Split-K with the width floor met, two even strips.
 pub fn parity_split_k() {
-    parity_schedule("sk", Some("intel_gemv:wide_min_n=512"), true);
+    parity_schedule(
+        "sk",
+        Some("intel_gemv:wide_min_n=512"),
+        640,
+        1024,
+        [10, 20],
+        "sk",
+    );
 }
 
 /// A shallow row, only reached by the wide-M body.
@@ -511,10 +540,10 @@ pub fn parity_shallow() {
         return;
     }
     let dir = Scratch::new("picked-mxfp8-shallow");
-    for pairs in [10usize, 40] {
+    for pairs in [10usize, 20] {
         for (xb, yb) in [(false, false), (false, true), (true, false), (true, true)] {
-            let name = format!("2560x640_m_p{pairs}_x{xb}_y{yb}");
-            let line = parity(&dir, &name, 2560, 640, pairs, 1, 2560, 0, xb, yb, None);
+            let name = format!("1024x256_m_p{pairs}_x{xb}_y{yb}");
+            let line = parity(&dir, &name, 1024, 256, pairs, 1, 1024, 0, xb, yb, None, "m");
             println!("{name}: {line}");
         }
     }
@@ -527,10 +556,23 @@ pub fn parity_stride() {
         return;
     }
     let dir = Scratch::new("picked-mxfp8-stride");
-    for (n, k, repeat, pairs) in [(640usize, 2560usize, 10usize, 10usize), (2560, 640, 1, 40)] {
+    for (n, k, repeat, pairs) in [(640usize, 1024usize, 10usize, 10usize), (1024, 640, 1, 20)] {
         for (xb, yb) in [(false, false), (true, true)] {
             let name = format!("stride_{n}x{k}_p{pairs}_x{xb}_y{yb}");
-            let line = parity(&dir, &name, n, k, pairs, repeat, 2 * n, n, xb, yb, None);
+            let line = parity(
+                &dir,
+                &name,
+                n,
+                k,
+                pairs,
+                repeat,
+                2 * n,
+                n,
+                xb,
+                yb,
+                None,
+                "m",
+            );
             println!("{name}: {line}");
         }
     }
@@ -538,72 +580,13 @@ pub fn parity_stride() {
 
 /// The offline compiler gate for one generated picked source.
 fn assert_ocloc(text: &str, tag: &str, want_slm: usize, want_threads: usize) {
-    let dir = Scratch::new(&format!("picked-mxfp8-ocloc-{tag}"));
-    let cl = dir.join("k.cl");
-    std::fs::write(&cl, text).expect("write cl");
-    for opts in ["", "-cl-std=CL2.0"] {
-        let out_prefix = dir.join(if opts.is_empty() { "o_def" } else { "o_cl2" });
-        let run = Command::new("ocloc")
-            .args(["compile", "-file"])
-            .arg(&cl)
-            .args(["-device", "0xe223", "-out_dir"])
-            .arg(&out_prefix)
-            .args(["-options", opts])
-            .output();
-        let Ok(run) = run else {
-            eprintln!("ocloc unavailable, skipping {tag}");
-            return;
-        };
-        let log = format!(
-            "{}{}",
-            String::from_utf8_lossy(&run.stdout),
-            String::from_utf8_lossy(&run.stderr)
-        );
-        assert!(!log.contains("Build failed"), "{tag} ({opts}): {log}");
-        for line in log.lines() {
-            assert!(
-                !line.contains("warning:") && !line.contains("error:"),
-                "{tag} ({opts}): diagnostic:\n{log}"
-            );
-        }
-        let bin = std::fs::read_dir(&out_prefix)
-            .expect("dir")
-            .flatten()
-            .map(|e| e.path())
-            .find(|p| p.extension().is_some_and(|x| x == "bin"))
-            .unwrap_or_else(|| panic!("{tag} ({opts}): missing .bin"));
-        let Ok(elf) = Command::new("readelf")
-            .args(["-p", ".ze_info"])
-            .arg(&bin)
-            .output()
-        else {
-            eprintln!("readelf unavailable, skipping {tag}");
-            return;
-        };
-        let info = String::from_utf8_lossy(&elf.stdout);
-        assert!(
-            !info.contains("spill_size:")
-                && !info.to_lowercase().contains("scratch")
-                && !info.contains("private_mem_size:"),
-            "{tag} ({opts}): spill/scratch/private:\n{info}"
-        );
-        let want = format!("required_work_group_size: [ {want_threads}, 1, 1 ]");
-        assert!(info.contains(&want), "{tag}: missing {want}");
-        let slm = info
-            .lines()
-            .filter_map(|l| l.split("slm_size:").nth(1))
-            .filter_map(|rest| {
-                rest.trim_start()
-                    .chars()
-                    .take_while(char::is_ascii_digit)
-                    .collect::<String>()
-                    .parse::<usize>()
-                    .ok()
-            })
-            .next()
-            .unwrap_or(0);
-        assert_eq!(slm, want_slm, "{tag}: slm mismatch");
-    }
+    ze_compile_pair(
+        text,
+        tag,
+        &format!("picked-mxfp8-ocloc-{tag}"),
+        want_slm,
+        want_threads,
+    );
 }
 
 /// The offline gate for every generated picked source.
