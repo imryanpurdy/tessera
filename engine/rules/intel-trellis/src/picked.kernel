@@ -262,6 +262,19 @@ static inline void picked_load_x_v2(global const float *x, ulong xbase, bool x_b
         }                                                                       \
     } while (0)
 
+// Eight pair calls with words and slots as parameters.
+#define PICKED_PAIRS_V2(XT, BOOK, STSH, STEP, A0, A1, A2, A3,                   \
+                        LA, RA, SA, LB, RB, SB, LC, RC, SC, LD, RD, SD,         \
+                        LE, RE, SE, LF, RF, SF, LG, RG, SG, LH, RH, SH)         \
+        PICKED_PAIR_V2(LA, RA, SA, XT, 0u, BOOK, STSH, STEP, A0, A1, A2, A3);   \
+        PICKED_PAIR_V2(LB, RB, SB, XT, 1u, BOOK, STSH, STEP, A0, A1, A2, A3);   \
+        PICKED_PAIR_V2(LC, RC, SC, XT, 2u, BOOK, STSH, STEP, A0, A1, A2, A3);   \
+        PICKED_PAIR_V2(LD, RD, SD, XT, 3u, BOOK, STSH, STEP, A0, A1, A2, A3);   \
+        PICKED_PAIR_V2(LE, RE, SE, XT, 4u, BOOK, STSH, STEP, A0, A1, A2, A3);   \
+        PICKED_PAIR_V2(LF, RF, SF, XT, 5u, BOOK, STSH, STEP, A0, A1, A2, A3);   \
+        PICKED_PAIR_V2(LG, RG, SG, XT, 6u, BOOK, STSH, STEP, A0, A1, A2, A3);   \
+        PICKED_PAIR_V2(LH, RH, SH, XT, 7u, BOOK, STSH, STEP, A0, A1, A2, A3);
+
 #if TRELLIS_K2 == 4u
 #define PICKED_DOT_V2(W0, W1, Q0, R0, HI, XT, BOOK, STSH, STEP, A0, A1, A2, A3) \
     do {                                                                        \
@@ -272,14 +285,10 @@ static inline void picked_load_x_v2(global const float *x, ulong xbase, bool x_b
         uint s0_ = (R0), s1_ = ((R0) + 16u) & 31u;                              \
         uint s4_ = (R0) + 4u, s5_ = ((R0) + 20u) & 31u;                         \
         (void)(W1); (void)(HI);                                                 \
-        PICKED_PAIR_V2(q0_, q1_, s0_, (XT), 0u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q1_, q2_, s1_, (XT), 1u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q1_, q2_, s0_, (XT), 2u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q2_, q3_, s1_, (XT), 3u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q0_, q1_, s4_, (XT), 4u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q1_, q2_, s5_, (XT), 5u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q1_, q2_, s4_, (XT), 6u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q2_, q3_, s5_, (XT), 7u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_PAIRS_V2((XT), (BOOK), (STSH), (STEP), A0, A1, A2, A3,           \
+                        q0_, q1_, s0_, q1_, q2_, s1_, q1_, q2_, s0_,            \
+                        q2_, q3_, s1_, q0_, q1_, s4_, q1_, q2_, s5_,            \
+                        q1_, q2_, s4_, q2_, q3_, s5_)                           \
     } while (0)
 #elif TRELLIS_K2 == 6u
 #define PICKED_DOT_V2(W0, W1, Q0, R0, HI, XT, BOOK, STSH, STEP, A0, A1, A2, A3) \
@@ -296,14 +305,12 @@ static inline void picked_load_x_v2(global const float *x, ulong xbase, bool x_b
         uint q4_ = tword(i4_, (W0), (W1));                                      \
         uint p3a_ = (HI) ? q3_ : q2_, p3b_ = (HI) ? q4_ : q3_;                  \
         uint p4a_ = (HI) ? q1_ : q0_, p4b_ = (HI) ? q2_ : q1_;                  \
-        PICKED_PAIR_V2(q0_, q1_, (R0), (XT), 0u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q1_, q2_, ((R0) + 24u) & 31u, (XT), 1u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q2_, q3_, ((R0) + 16u) & 31u, (XT), 2u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(p3a_, p3b_, ((R0) + 8u) & 31u, (XT), 3u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(p4a_, p4b_, ((R0) + 6u) & 31u, (XT), 4u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q1_, q2_, ((R0) + 30u) & 31u, (XT), 5u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q2_, q3_, ((R0) + 22u) & 31u, (XT), 6u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q3_, q4_, ((R0) + 14u) & 31u, (XT), 7u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_PAIRS_V2((XT), (BOOK), (STSH), (STEP), A0, A1, A2, A3,           \
+                        q0_, q1_, (R0), q1_, q2_, ((R0) + 24u) & 31u,           \
+                        q2_, q3_, ((R0) + 16u) & 31u, p3a_, p3b_,               \
+                        ((R0) + 8u) & 31u, p4a_, p4b_, ((R0) + 6u) & 31u,       \
+                        q1_, q2_, ((R0) + 30u) & 31u, q2_, q3_,                 \
+                        ((R0) + 22u) & 31u, q3_, q4_, ((R0) + 14u) & 31u)       \
     } while (0)
 #elif TRELLIS_K2 == 8u
 #define PICKED_DOT_V2(W0, W1, Q0, R0, HI, XT, BOOK, STSH, STEP, A0, A1, A2, A3) \
@@ -315,14 +322,10 @@ static inline void picked_load_x_v2(global const float *x, ulong xbase, bool x_b
         uint q4_ = tword(((Q0) + 4u) & 31u, (W0), (W1));                        \
         uint shhi_ = (R0) + 8u;                                                 \
         (void)(HI);                                                             \
-        PICKED_PAIR_V2(q0_, q1_, (R0), (XT), 0u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q1_, q2_, (R0), (XT), 1u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q2_, q3_, (R0), (XT), 2u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q3_, q4_, (R0), (XT), 3u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q0_, q1_, shhi_, (XT), 4u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q1_, q2_, shhi_, (XT), 5u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q2_, q3_, shhi_, (XT), 6u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
-        PICKED_PAIR_V2(q3_, q4_, shhi_, (XT), 7u, (BOOK), (STSH), (STEP), A0, A1, A2, A3); \
+        PICKED_PAIRS_V2((XT), (BOOK), (STSH), (STEP), A0, A1, A2, A3,           \
+                        q0_, q1_, (R0), q1_, q2_, (R0), q2_, q3_, (R0),         \
+                        q3_, q4_, (R0), q0_, q1_, shhi_, q1_, q2_, shhi_,       \
+                        q2_, q3_, shhi_, q3_, q4_, shhi_)                       \
     } while (0)
 #endif
 
