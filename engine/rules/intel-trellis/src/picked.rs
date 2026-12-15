@@ -277,6 +277,33 @@ fn picked_emits(k: &IntelPicked, form: &dyn Stored) -> bool {
     form.name() == if k.y_bf16 { "bf16" } else { "f32" }
 }
 
+/// Args both picked launches share after the turn rows.
+fn picked_args(
+    step: &Step,
+    turn: Vec<Arg>,
+    dims: (usize, usize, usize),
+    count: usize,
+    first: usize,
+    repeat: usize,
+    flags: [bool; 3],
+) -> Vec<Arg> {
+    let (picks, n, k) = dims;
+    let mut args = vec![step.read(0), step.read(1)];
+    args.extend(turn);
+    args.extend([
+        step.read(2),
+        step.out(),
+        Arg::count(picks),
+        Arg::count(n),
+        Arg::count(k),
+        Arg::count(count),
+        Arg::count(first),
+        Arg::count(repeat),
+        Arg::value(&dense_flags(flags[0], flags[1], flags[2])),
+    ]);
+    args
+}
+
 fn picked_launches(k: &IntelPicked, step: &Step) -> Vec<Launch> {
     let turn = |i: usize, at: usize| {
         if k.turn.is_some() {
@@ -286,21 +313,15 @@ fn picked_launches(k: &IntelPicked, step: &Step) -> Vec<Launch> {
         }
     };
     vec![Launch {
-        args: vec![
-            step.read(0),
-            step.read(1),
-            turn(3, k.su_first * k.k),
-            turn(4, k.sv_first * k.n),
-            step.read(2),
-            step.out(),
-            Arg::count(k.picks),
-            Arg::count(k.n),
-            Arg::count(k.k),
-            Arg::count(k.count),
-            Arg::count(k.first),
-            Arg::count(k.repeat),
-            Arg::value(&dense_flags(k.x_bf16, k.y_bf16, k.turn.is_some())),
-        ],
+        args: picked_args(
+            step,
+            vec![turn(3, k.su_first * k.k), turn(4, k.sv_first * k.n)],
+            (k.picks, k.n, k.k),
+            k.count,
+            k.first,
+            k.repeat,
+            [k.x_bf16, k.y_bf16, k.turn.is_some()],
+        ),
         shape: picked_shape(k),
     }]
 }
@@ -415,20 +436,15 @@ fn split_launches(k: &IntelPickedSplit, step: &Step) -> Vec<Launch> {
         step.read(0)
     };
     vec![Launch {
-        args: vec![
-            step.read(0),
-            step.read(1),
-            su,
-            step.read(2),
-            step.out(),
-            Arg::count(k.picks),
-            Arg::count(k.n),
-            Arg::count(k.k),
-            Arg::count(k.count),
-            Arg::count(k.first),
-            Arg::count(k.repeat),
-            Arg::value(&dense_flags(k.x_bf16, false, k.turn.is_some())),
-        ],
+        args: picked_args(
+            step,
+            vec![su],
+            (k.picks, k.n, k.k),
+            k.count,
+            k.first,
+            k.repeat,
+            [k.x_bf16, false, k.turn.is_some()],
+        ),
         shape: split_shape(k),
     }]
 }
