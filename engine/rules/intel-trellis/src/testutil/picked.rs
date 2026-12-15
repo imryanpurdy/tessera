@@ -97,6 +97,34 @@ fn picked_source(k2: u32, book: u32, stripes: usize) -> String {
     )
 }
 
+/// Image info of an `ocloc` build, `None` if absent.
+fn build_info(
+    out: &std::path::Path,
+    build: std::io::Result<std::process::Output>,
+    tag: &str,
+) -> Option<String> {
+    let Ok(build) = build else {
+        eprintln!("ocloc unavailable, skipping {tag}");
+        return None;
+    };
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(log.contains("Build succeeded"), "{tag}: {log}");
+    let bin = std::fs::read_dir(out)
+        .expect("out dir")
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "bin"))
+        .unwrap_or_else(|| panic!("{tag}: no image"));
+    Some(sh(
+        Command::new("readelf").args(["-p", ".ze_info"]).arg(&bin),
+        tag,
+    ))
+}
+
 /// Every codebook, window and stripe count fits the register budget.
 pub fn picked_variant_fits() {
     let root = PathBuf::from("/tmp").join(format!("tessera-picked75-{}", std::process::id()));
@@ -132,27 +160,11 @@ pub fn picked_variant_fits() {
                     .args(["-device", "0xe223", "-options", "-cl-std=CL2.0", "-out_dir"])
                     .arg(&out)
                     .output();
-                let Ok(build) = build else {
-                    eprintln!("ocloc unavailable, skipping k2={k2} b{book} s{stripes}");
+                let tag = format!("k2={k2} b{book} s{stripes}");
+                let Some(info) = build_info(&out, build, &tag) else {
                     let _ = std::fs::remove_dir_all(&root);
                     return;
                 };
-                let log = format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&build.stdout),
-                    String::from_utf8_lossy(&build.stderr)
-                );
-                assert!(log.contains("Build succeeded"), "k2={k2} b{book}: {log}");
-                let bin = std::fs::read_dir(&out)
-                    .expect("out dir")
-                    .flatten()
-                    .map(|e| e.path())
-                    .find(|p| p.extension().is_some_and(|x| x == "bin"))
-                    .unwrap_or_else(|| panic!("k2={k2} b{book}: no image"));
-                let info = sh(
-                    Command::new("readelf").args(["-p", ".ze_info"]).arg(&bin),
-                    &format!("k2={k2} b{book} s{stripes}"),
-                );
                 let split = format!("{PICKED_ENTRY}_s{stripes}");
                 let red = format!("{split}_red");
                 let entries: Vec<(&str, u32)> = if stripes > 1 {
@@ -849,27 +861,10 @@ pub fn check_qwen4_split_fits(plan: &Plan) {
         .args(["-device", "bmg", "-options", "-cl-std=CL2.0", "-out_dir"])
         .arg(&out)
         .output();
-    let Ok(build) = build else {
-        eprintln!("ocloc unavailable, skipping the 16-stripe gate");
+    let Some(info) = build_info(&out, build, "picked s16") else {
         let _ = std::fs::remove_dir_all(&root);
         return;
     };
-    let log = format!(
-        "{}{}",
-        String::from_utf8_lossy(&build.stdout),
-        String::from_utf8_lossy(&build.stderr)
-    );
-    assert!(log.contains("Build succeeded"), "{log}");
-    let bin = std::fs::read_dir(&out)
-        .expect("out dir")
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| p.extension().is_some_and(|x| x == "bin"))
-        .expect("no image");
-    let info = sh(
-        Command::new("readelf").args(["-p", ".ze_info"]).arg(&bin),
-        "picked s16",
-    );
     let name = "intel_trellis_picked_s16";
     let grf = metric(&info, name, "grf_count").expect("grf_count");
     assert!(grf <= 128, "{name}: grf {grf} over 128");
