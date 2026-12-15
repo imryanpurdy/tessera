@@ -31,7 +31,7 @@ static inline ushort qk_to_bf16(float x) {
     return (ushort)((b + 0x7fffu + ((b >> 16u) & 1u)) >> 16u);
 }
 
-// Scalar key load: kind 0 = f32, 1 = bf16, 2 = fp8 e4m3.
+// Scalar key load by kind: f32, bf16 or fp8.
 static inline float qk_ld1(global const uchar *base, ulong idx, uint kind) {
     if (kind == 2u) {
         return qk_e4m3_to_f32(base[idx]);
