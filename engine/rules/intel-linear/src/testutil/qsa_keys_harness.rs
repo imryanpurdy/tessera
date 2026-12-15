@@ -311,7 +311,10 @@ pub fn emits_slm_tables() {
         assert!(text.contains("local ulong qk_rows["), "{dim} lost rows");
         assert!(text.contains("local ulong qk_dstt["), "{dim} lost indices");
         assert!(text.contains("ang[j]"), "{dim} lost the angle read");
-        assert!(text.contains("qk_st1(out_buf, dstt[j],"), "{dim} lost dstt writes");
+        assert!(
+            text.contains("qk_st1(out_buf, dstt[j],"),
+            "{dim} lost dstt writes"
+        );
         assert!(
             text.contains("qk_grp_max_store"),
             "{dim} lost the butterfly"
