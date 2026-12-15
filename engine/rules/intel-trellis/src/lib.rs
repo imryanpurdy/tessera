@@ -29,11 +29,18 @@ pub(crate) const INTEL_LACKS: &[Backend] = Backend::Intel.others();
 
 pub(crate) const COMMON: &str = include_str!("trellis.kernel");
 const DECODE: &str = include_str!("decode.kernel");
+// The shared register transform precedes both decode walks.
 pub(crate) const PICKED: &str = concat!(
     include_str!("trellis.kernel"),
+    include_str!("wht128.kernel"),
     include_str!("picked.kernel")
 );
-const MOE: &str = concat!(include_str!("trellis.kernel"), include_str!("moe.kernel"));
+pub(crate) const MOE: &str = concat!(
+    include_str!("trellis.kernel"),
+    include_str!("moe_head.kernel"),
+    include_str!("wht128.kernel"),
+    include_str!("moe.kernel")
+);
 pub(crate) const ROUTE: &str = include_str!("route.kernel");
 pub(crate) const MIX: &str = concat!(include_str!("trellis.kernel"), include_str!("mix.kernel"));
 pub(crate) const PREFILL: &str =

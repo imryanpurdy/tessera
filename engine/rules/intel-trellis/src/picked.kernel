@@ -69,38 +69,7 @@ static inline uint tword(uint q, uint w0, uint w1) {
 // Both halfwords of one quad share one e4m3 round.
 #define PICKED_NARROW_PAIR(H0, H1) te4m3_fast_f16x2(((H1) << 16u) | (H0))
 
-// 128-point WHT of one block, in registers only.
-
-// Four lane shuffles rotate channel bits 0-3.
-
-// Three butterflies cover bits 4-6 in the `twht` order.
-static inline void picked_wht128_reg(float v[8]) {
-    uint lane = (uint)get_sub_group_local_id();
-#pragma unroll
-    for (uint m = 1u; m < 16u; m <<= 1u) {
-        float s = ((lane & m) != 0u) ? -1.0f : 1.0f;
-#pragma unroll
-        for (uint i = 0u; i < 8u; i++) {
-            v[i] = intel_sub_group_shuffle_xor(v[i], m) + s * v[i];
-        }
-    }
-#pragma unroll
-    for (uint b = 1u; b < 8u; b <<= 1u) {
-        float t[8];
-#pragma unroll
-        for (uint i = 0u; i < 8u; i++) {
-            t[i] = v[i];
-        }
-#pragma unroll
-        for (uint i = 0u; i < 8u; i++) {
-            v[i] = t[i ^ b] + (((i & b) != 0u) ? -t[i] : t[i]);
-        }
-    }
-#pragma unroll
-    for (uint i = 0u; i < 8u; i++) {
-        v[i] *= TRELLIS_INV_SQRT128;
-    }
-}
+// The register WHT is the shared `moe_wht128`.
 
 // Per-lane window slots of k2 = 8, hoisted once.
 
@@ -264,7 +233,7 @@ static inline void picked_load_x_v2(global const float *x, ulong xbase, bool x_b
         xv[2] *= as_float(su.s2); xv[3] *= as_float(su.s3);
         xv[4] *= as_float(su.s4); xv[5] *= as_float(su.s5);
         xv[6] *= as_float(su.s6); xv[7] *= as_float(su.s7);
-        picked_wht128_reg(xv);
+        moe_wht128(xv);
     }
 }
 

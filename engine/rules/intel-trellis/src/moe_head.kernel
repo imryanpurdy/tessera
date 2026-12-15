@@ -1,0 +1,53 @@
+// Intel Xe2 EXLR8 picked MoE decode kernels.
+
+#ifndef INTEL_TRELLIS_MOE
+#define INTEL_TRELLIS_MOE
+
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+
+// Enable 8-col/lane pipelined v2 unless disabled at runtime.
+#ifndef TRELLIS_MOE_V2
+#define TRELLIS_MOE_V2 1u
+#endif
+
+#define TRELLIS_X_BF16 1u
+#define TRELLIS_UP_CAP 2u
+#define TRELLIS_UP_BF16 4u
+#define TRELLIS_GATE_CAP 8u
+#define TRELLIS_INNER_BF16 16u
+#define TRELLIS_UP_CLAMP 32u
+#define TRELLIS_GATE_CLAMP 64u
+
+#define TRELLIS_DOWN_BF16 1u
+#define TRELLIS_WEIGHT_BF16 2u
+#define TRELLIS_OUT_BF16 4u
+
+// Shared SwiGLU epilogue with optional caps, clamps and bf16.
+#define MOE_SWIGLU(G, U, UC, UL, UB, GC, GL, IB, UCAP, GCAP, ACT)   \
+    do {                                                             \
+        float g_ = (G), u_ = (U);                                    \
+        if (UC) {                                                    \
+            u_ = (UCAP) * tanh(u_ / (UCAP));                         \
+        } else if (UL) {                                             \
+            u_ = clamp(u_, -(UCAP), (UCAP));                         \
+        }                                                            \
+        if (UB) {                                                    \
+            u_ = tbf(tbfbits(u_));                                   \
+        }                                                            \
+        float a_;                                                    \
+        if (GC) {                                                    \
+            float sc_ = ((GCAP) * tanh(g_ / (GCAP))) * 0.5f;         \
+            a_ = (sc_ + sc_ * tanh(0.5f * g_)) * u_;                 \
+        } else if (GL) {                                             \
+            float t_ = fmin(g_, (GCAP));                             \
+            a_ = (t_ / (1.0f + exp(-t_))) * u_;                      \
+        } else {                                                     \
+            a_ = (g_ / (1.0f + exp(-g_))) * u_;                      \
+        }                                                            \
+        (ACT) = (IB) ? tbf(tbfbits(a_)) : a_;                        \
+    } while (0)
+
+#if TRELLIS_MOE_V2 == 1u
+// v2 helpers continue in `wht128.kernel` and `moe.kernel`.
+

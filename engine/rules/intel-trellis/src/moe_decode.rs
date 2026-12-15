@@ -20,7 +20,7 @@ const FC1_SPLIT_ENTRY: &str = "intel_trellis_fc1_split";
 const FC1_RED_ENTRY: &str = "intel_trellis_fc1_red";
 const DOWN_SPLIT_ENTRY: &str = "intel_trellis_down_split";
 const DOWN_RED_ENTRY: &str = "intel_trellis_down_red";
-const MOE_SRC: &str = concat!(include_str!("trellis.kernel"), include_str!("moe.kernel"));
+const MOE_SRC: &str = crate::MOE;
 
 type SplitKey = (u32, u32, u32, u32, usize);
 type SplitCache = std::sync::Mutex<std::collections::HashMap<SplitKey, &'static str>>;

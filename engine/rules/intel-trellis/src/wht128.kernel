@@ -1,0 +1,29 @@
+// 128-point WHT in registers, matching `twht` stage order.
+static inline void moe_wht128(float v[8]) {
+    uint lane = (uint)get_sub_group_local_id();
+#pragma unroll
+    for (uint m = 1u; m < 16u; m <<= 1u) {
+        float s = ((lane & m) != 0u) ? -1.0f : 1.0f;
+#pragma unroll
+        for (uint i = 0u; i < 8u; i++) {
+            v[i] = intel_sub_group_shuffle_xor(v[i], m) + s * v[i];
+        }
+    }
+#pragma unroll
+    for (uint b = 1u; b < 8u; b <<= 1u) {
+        float t[8];
+#pragma unroll
+        for (uint i = 0u; i < 8u; i++) {
+            t[i] = v[i];
+        }
+#pragma unroll
+        for (uint i = 0u; i < 8u; i++) {
+            v[i] = t[i ^ b] + (((i & b) != 0u) ? -t[i] : t[i]);
+        }
+    }
+#pragma unroll
+    for (uint i = 0u; i < 8u; i++) {
+        v[i] *= TRELLIS_INV_SQRT128;
+    }
+}
+
