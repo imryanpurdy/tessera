@@ -35,6 +35,12 @@ pub(crate) const PICKED: &str = concat!(
     include_str!("trellis.kernel"),
     include_str!("picked.kernel")
 );
+/// Picked text plus the expert-bucketed multi-row fold entries.
+pub(crate) const PICKED_FOLD: &str = concat!(
+    include_str!("trellis.kernel"),
+    include_str!("picked.kernel"),
+    include_str!("picked_fold.kernel")
+);
 const MOE: &str = concat!(include_str!("trellis.kernel"), include_str!("moe.kernel"));
 pub(crate) const ROUTE: &str = include_str!("route.kernel");
 pub(crate) const MIX: &str = concat!(include_str!("trellis.kernel"), include_str!("mix.kernel"));
@@ -230,3 +236,54 @@ pub(crate) struct Picked {
 
 type PickedCache =
     std::sync::Mutex<std::collections::HashMap<(u32, u32, usize, usize, usize), &'static Picked>>;
+
+/// Fold source for one codebook, stripes and narrow.
+pub(crate) fn picked_fold_meta(
+    k2: u32,
+    book: u32,
+    stripes: usize,
+    tile_read: usize,
+    bm: usize,
+    narrow: usize,
+) -> &'static PickedFold {
+    static CACHE: std::sync::OnceLock<PickedFoldCache> = std::sync::OnceLock::new();
+    let map = CACHE.get_or_init(Default::default);
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (k2, book, stripes, tile_read, bm, narrow);
+    if let Some(hit) = guard.get(&key) {
+        return hit;
+    }
+    let split = format!("{PICKED_ENTRY}_s{stripes}");
+    let entry = format!("{PICKED_ENTRY}_fold_self_b{bm}_s{stripes}");
+    let text = format!(
+        "#define TRELLIS_K2 {k2}u\n\
+         #define TRELLIS_BOOK {book}u\n\
+         #define TRELLIS_PICKED_STRIPES {stripes}u\n\
+         #define TRELLIS_PICKED_READ {tile_read}u\n\
+         #define TRELLIS_NARROW_SHORT {narrow}u\n\
+         #define TRELLIS_PICKED_BM {bm}u\n\
+         #define INTEL_TRELLIS_PICKED_ENTRY {PICKED_ENTRY}\n\
+         #define INTEL_TRELLIS_PICKED_SPLIT {split}\n\
+         #define INTEL_TRELLIS_PICKED_RED {split}_red\n\
+         #define INTEL_TRELLIS_PICKED_GROUP {entry}\n\
+         {PICKED_FOLD}"
+    );
+    let spec = Box::leak(Box::new(PickedFold {
+        text: Box::leak(text.into_boxed_str()),
+        entry: Box::leak(entry.into_boxed_str()),
+    }));
+    guard.insert(key, spec);
+    spec
+}
+
+/// Fold source and the entry of its self-grouping walk.
+pub(crate) struct PickedFold {
+    /// Compiled source, carrying the codebook and fold defines.
+    pub(crate) text: &'static str,
+    /// Entry grouping this launch's picks by expert.
+    pub(crate) entry: &'static str,
+}
+
+type PickedFoldCache = std::sync::Mutex<
+    std::collections::HashMap<(u32, u32, usize, usize, usize, usize), &'static PickedFold>,
+>;
