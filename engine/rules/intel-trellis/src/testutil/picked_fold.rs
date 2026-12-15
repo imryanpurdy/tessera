@@ -11,19 +11,27 @@ use tessera_lower::{Backend, Plan, Shape, Source};
 
 use super::picked::{metric, ze_info};
 use super::picked_fold_host::{
-    Cfg, FOLD_BM, FOLD_BOOK, FOLD_K2, clang_ready, host_dir, run_cfg, run_cfg_dump,
+    Cfg, FOLD_BM, FOLD_BOOK, FOLD_K2, build_all, clang_ready, host_dir, run_cfg, run_cfg_dump,
 };
 use crate::PICKED_ENTRY;
 use crate::picked::PICKED_FOLD_KILL;
 use crate::picked_fold_meta;
 use crate::testutil::{b70_preset, intel_src};
 
-/// Served shapes: `(label, k, n, stripes)`.
-const SHAPES: [(&str, usize, usize, usize); 4] = [
-    ("up", 2560, 640, 11),
-    ("up", 640, 2560, 5),
-    ("down", 640, 2560, 5),
-    ("up_s3", 640, 2560, 3),
+/// Cases: `(label, k, n, stripes, rows, first)`.
+///
+/// Served shapes run whole at two and four rows. Deep row counts and
+/// offsets run on 256 columns: the fold does not depend on `n`.
+const CASES: [(&str, usize, usize, usize, usize, u32); 9] = [
+    ("up", 2560, 640, 11, 2, 0),
+    ("up", 2560, 640, 11, 4, 0),
+    ("down", 640, 2560, 5, 4, 0),
+    ("down", 640, 256, 5, 2, 0),
+    ("down", 640, 256, 5, 6, 0),
+    ("down", 640, 256, 5, 12, 0),
+    ("up_s3", 640, 256, 3, 8, 128),
+    ("up_s3", 640, 256, 3, 12, 256),
+    ("up", 2560, 256, 11, 8, 128),
 ];
 
 /// Bit parity with the one-row split: outputs and stripes.
@@ -32,20 +40,19 @@ pub fn fold_k3_bits() {
         return;
     }
     let dir = host_dir();
-    let cfgs: Vec<Cfg> = SHAPES
+    let cfgs: Vec<Cfg> = CASES
         .iter()
-        .flat_map(|(label, k, n, stripes)| {
-            [(2usize, 0u32), (4, 0), (6, 0), (8, 128), (12, 256)].map(move |(m, first)| Cfg {
-                name: label,
-                stripes: *stripes,
-                m,
-                k: *k,
-                n: *n,
-                first,
-                narrow: 0,
-            })
+        .map(|&(name, k, n, stripes, m, first)| Cfg {
+            name,
+            stripes,
+            m,
+            k,
+            n,
+            first,
+            narrow: 0,
         })
         .collect();
+    build_all(&dir, &cfgs);
     std::thread::scope(|s| {
         for cfg in &cfgs {
             s.spawn(|| run_cfg(&dir, cfg));
@@ -59,7 +66,7 @@ pub fn fold_k3_narrow() {
         return;
     }
     let dir = host_dir();
-    for (k, n, stripes) in [(2560usize, 640usize, 11usize), (640, 2560, 5)] {
+    for (k, n, stripes) in [(2560usize, 256usize, 11usize), (640, 256, 5)] {
         let cfgs = [0u32, 1].map(|narrow| Cfg {
             name: if narrow == 0 { "narrow0" } else { "narrow1" },
             stripes,
@@ -69,6 +76,7 @@ pub fn fold_k3_narrow() {
             first: 0,
             narrow,
         });
+        build_all(&dir, &cfgs);
         let mut dumps: [Vec<(String, String)>; 2] = Default::default();
         std::thread::scope(|s| {
             for (slot, cfg) in dumps.iter_mut().zip(cfgs.iter()) {

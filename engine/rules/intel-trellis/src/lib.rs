@@ -187,6 +187,33 @@ pub(crate) fn dense_meta_stripes(
         })
 }
 
+/// Defines every picked module starts with.
+fn picked_head(k2: u32, book: u32, stripes: usize, tile_read: usize, narrow: usize) -> String {
+    let split = format!("{PICKED_ENTRY}_s{stripes}");
+    format!(
+        "#define TRELLIS_K2 {k2}u\n\
+         #define TRELLIS_BOOK {book}u\n\
+         #define TRELLIS_PICKED_STRIPES {stripes}u\n\
+         #define TRELLIS_PICKED_READ {tile_read}u\n\
+         #define TRELLIS_NARROW_SHORT {narrow}u\n\
+         #define INTEL_TRELLIS_PICKED_ENTRY {PICKED_ENTRY}\n\
+         #define INTEL_TRELLIS_PICKED_SPLIT {split}\n\
+         #define INTEL_TRELLIS_PICKED_RED {split}_red\n"
+    )
+}
+
+/// The cached value for `key`, built once and leaked.
+fn leak_cached<K: std::hash::Hash + Eq, V>(
+    cache: &std::sync::Mutex<std::collections::HashMap<K, &'static V>>,
+    key: K,
+    make: impl FnOnce() -> V,
+) -> &'static V {
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(key)
+        .or_insert_with(|| Box::leak(Box::new(make())))
+}
+
 /// Picked source for one codebook, stripe count and tile read.
 pub(crate) fn picked_meta(
     k2: u32,
@@ -196,32 +223,17 @@ pub(crate) fn picked_meta(
     narrow: usize,
 ) -> &'static Picked {
     static CACHE: std::sync::OnceLock<PickedCache> = std::sync::OnceLock::new();
-    let map = CACHE.get_or_init(Default::default);
-    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     let key = (k2, book, stripes, tile_read, narrow);
-    if let Some(hit) = guard.get(&key) {
-        return hit;
-    }
-    let split = format!("{PICKED_ENTRY}_s{stripes}");
-    let red = format!("{split}_red");
-    let text = format!(
-        "#define TRELLIS_K2 {k2}u\n\
-         #define TRELLIS_BOOK {book}u\n\
-         #define TRELLIS_PICKED_STRIPES {stripes}u\n\
-         #define TRELLIS_PICKED_READ {tile_read}u\n\
-         #define TRELLIS_NARROW_SHORT {narrow}u\n\
-         #define INTEL_TRELLIS_PICKED_ENTRY {PICKED_ENTRY}\n\
-         #define INTEL_TRELLIS_PICKED_SPLIT {split}\n\
-         #define INTEL_TRELLIS_PICKED_RED {red}\n\
-         {PICKED}"
-    );
-    let spec = Box::leak(Box::new(Picked {
-        text: Box::leak(text.into_boxed_str()),
-        split: Box::leak(split.into_boxed_str()),
-        red: Box::leak(red.into_boxed_str()),
-    }));
-    guard.insert(key, spec);
-    spec
+    leak_cached(CACHE.get_or_init(Default::default), key, || {
+        let split = format!("{PICKED_ENTRY}_s{stripes}");
+        let red = format!("{split}_red");
+        let text = picked_head(k2, book, stripes, tile_read, narrow) + PICKED;
+        Picked {
+            text: Box::leak(text.into_boxed_str()),
+            split: Box::leak(split.into_boxed_str()),
+            red: Box::leak(red.into_boxed_str()),
+        }
+    })
 }
 
 /// Picked source and the entry names of its K-split pair.
@@ -247,33 +259,19 @@ pub(crate) fn picked_fold_meta(
     narrow: usize,
 ) -> &'static PickedFold {
     static CACHE: std::sync::OnceLock<PickedFoldCache> = std::sync::OnceLock::new();
-    let map = CACHE.get_or_init(Default::default);
-    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     let key = (k2, book, stripes, tile_read, bm, narrow);
-    if let Some(hit) = guard.get(&key) {
-        return hit;
-    }
-    let split = format!("{PICKED_ENTRY}_s{stripes}");
-    let entry = format!("{PICKED_ENTRY}_fold_self_b{bm}_s{stripes}");
-    let text = format!(
-        "#define TRELLIS_K2 {k2}u\n\
-         #define TRELLIS_BOOK {book}u\n\
-         #define TRELLIS_PICKED_STRIPES {stripes}u\n\
-         #define TRELLIS_PICKED_READ {tile_read}u\n\
-         #define TRELLIS_NARROW_SHORT {narrow}u\n\
-         #define TRELLIS_PICKED_BM {bm}u\n\
-         #define INTEL_TRELLIS_PICKED_ENTRY {PICKED_ENTRY}\n\
-         #define INTEL_TRELLIS_PICKED_SPLIT {split}\n\
-         #define INTEL_TRELLIS_PICKED_RED {split}_red\n\
-         #define INTEL_TRELLIS_PICKED_GROUP {entry}\n\
-         {PICKED_FOLD}"
-    );
-    let spec = Box::leak(Box::new(PickedFold {
-        text: Box::leak(text.into_boxed_str()),
-        entry: Box::leak(entry.into_boxed_str()),
-    }));
-    guard.insert(key, spec);
-    spec
+    leak_cached(CACHE.get_or_init(Default::default), key, || {
+        let entry = format!("{PICKED_ENTRY}_fold_self_b{bm}_s{stripes}");
+        let text = format!(
+            "{}#define TRELLIS_PICKED_BM {bm}u\n\
+             #define INTEL_TRELLIS_PICKED_GROUP {entry}\n{PICKED_FOLD}",
+            picked_head(k2, book, stripes, tile_read, narrow)
+        );
+        PickedFold {
+            text: Box::leak(text.into_boxed_str()),
+            entry: Box::leak(entry.into_boxed_str()),
+        }
+    })
 }
 
 /// Fold source and the entry of its self-grouping walk.

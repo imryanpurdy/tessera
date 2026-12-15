@@ -141,43 +141,10 @@ static inline void picked_fold_tile(global const float *x, global const uchar *w
 // A tile leader publishes the partials of every row.
 __attribute__((reqd_work_group_size(128, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(16)))
-kernel void INTEL_TRELLIS_PICKED_GROUP(
-    global const float *x,
-    global const uchar *w,
-    global const float *suh,
-    global const uint *ids,
-    global float *part,
-    uint picks,
-    uint n,
-    uint k,
-    uint count,
-    uint first,
-    uint repeat,
-    uint flags)
+kernel void INTEL_TRELLIS_PICKED_GROUP(PICKED_SPLIT_ARGS)
 {
-    // Zero rows skip ids, staging and weights.
-
-    // The reduce publishes their zeros.
-    if (count == 0u) {
-        return;
-    }
-    uint lid = get_local_id(0);
+    PICKED_SPLIT_HEAD();
     uint sg = lid >> 4u;
-    uint lane = get_sub_group_local_id();
-    ulong gc = ((ulong)get_group_id(0) << 7u) + lid;
-    uint col = (uint)(gc < (ulong)n ? gc : (ulong)(n - 1u));
-    uint down = get_group_id(1);
-    uint pick = down / TRELLIS_PICKED_STRIPES;
-    uint stripe = down % TRELLIS_PICKED_STRIPES;
-    if (pick >= picks) {
-        return;
-    }
-    uint id = ids[pick];
-    // A uniform off-slice early exit publishes this pick's zero partial.
-    if (id < first || (id - first) >= count) {
-        part[(ulong)down * n + col] = 0.0f;
-        return;
-    }
     local uint tl[TRELLIS_PICKED_BM];
     local float xsm[TRELLIS_PICKED_BM][128];
     if (sg == 0u) {

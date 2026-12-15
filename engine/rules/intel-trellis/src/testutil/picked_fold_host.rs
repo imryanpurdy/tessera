@@ -284,8 +284,8 @@ static float rng_f(float scale) {
 
 #define STRIPES ((uint)TRELLIS_PICKED_STRIPES)
 static uint g_m;
-static const uint K = HOST_K_DEF, N = HOST_N_DEF, E = HOST_E_DEF;
-static const uint FIRST = HOST_FIRST_DEF, REPEAT = 2u;
+static uint K = HOST_K_DEF, N = HOST_N_DEF, FIRST = HOST_FIRST_DEF;
+static const uint E = HOST_E_DEF, REPEAT = 2u;
 #define TILE_BYTES (16u * TRELLIS_K2)
 
 static uint g_picks;
@@ -410,6 +410,9 @@ static int cmp_words(const uint *got, const uint *want, size_t n, const char *wh
 int main(int argc, char **argv) {
     g_m = (argc > 1) ? (uint)atoi(argv[1]) : HOST_M_DEF;
     g_parts_on = (argc > 3 && strcmp(argv[3], "parts") == 0);
+    K = (argc > 4) ? (uint)atoi(argv[4]) : K;
+    N = (argc > 5) ? (uint)atoi(argv[5]) : N;
+    FIRST = (argc > 6) ? (uint)atoi(argv[6]) : FIRST;
     g_rng = 0x9E3779B9u ^ (g_m * 2654435761u);
     g_picks = g_m * REPEAT;
     if (fill_ids(g_ids) != 0) {
@@ -525,7 +528,7 @@ fn rewrite_vec_ctors(src: &str, ty: &str) -> String {
 }
 
 /// One host program: defines, shim, kernels, driver.
-fn host_program(stripes: usize, m: usize, k: usize, n: usize, first: u32, narrow: u32) -> String {
+fn host_program(stripes: usize, narrow: u32) -> String {
     let prep = |src: &str| -> String {
         let s = src
             .replace("local float sm[128];", "static float sm[128];")
@@ -543,9 +546,9 @@ fn host_program(stripes: usize, m: usize, k: usize, n: usize, first: u32, narrow
         rewrite_vec_ctors(&s, "uint8")
     };
     format!(
-        "{}\n#define TRELLIS_PICKED_STRIPES {stripes}\n#define HOST_M_DEF {m}u\n\
-         #define HOST_K_DEF {k}u\n#define HOST_N_DEF {n}u\n#define HOST_E_DEF {HOST_EXPERTS}u\n\
-         #define HOST_FIRST_DEF {first}u\n#define HOST_SPLIT intel_trellis_picked_s{stripes}\n\
+        "{}\n#define TRELLIS_PICKED_STRIPES {stripes}\n#define HOST_M_DEF 4u\n\
+         #define HOST_K_DEF 2560u\n#define HOST_N_DEF 640u\n#define HOST_E_DEF {HOST_EXPERTS}u\n\
+         #define HOST_FIRST_DEF 0u\n#define HOST_SPLIT intel_trellis_picked_s{stripes}\n\
          #define HOST_RED intel_trellis_picked_s{stripes}_red\n\
          #define HOST_FOLD intel_trellis_picked_fold_self_b{FOLD_BM}_s{stripes}\n\
          {HOST_SHIM}\n{common}\n{picked}\n{fold}\n{HOST_DRIVER}\n",
@@ -576,21 +579,45 @@ pub(super) struct Cfg {
     pub(super) narrow: u32,
 }
 
+impl Cfg {
+    /// The shape and first expert, as the driver reads them.
+    fn shape_args(&self) -> [String; 3] {
+        [self.k, self.n, self.first as usize].map(|v| v.to_string())
+    }
+}
+
+/// Builds each distinct program of `cfgs` once, in parallel.
+pub(super) fn build_all(dir: &Path, cfgs: &[Cfg]) {
+    let mut seen = std::collections::HashSet::new();
+    let unique: Vec<&Cfg> = cfgs
+        .iter()
+        .filter(|c| seen.insert((c.stripes, c.narrow)))
+        .collect();
+    std::thread::scope(|s| {
+        for cfg in unique {
+            s.spawn(move || build_cfg(dir, cfg));
+        }
+    });
+}
+
 /// Write and build one host program, cached by hash.
-fn build_cfg(dir: &Path, cfg: &Cfg) -> PathBuf {
-    let src = host_program(cfg.stripes, cfg.m, cfg.k, cfg.n, cfg.first, cfg.narrow);
-    let tag = format!("{}-{:016x}", cfg.name, src_tag(&src));
+pub(super) fn build_cfg(dir: &Path, cfg: &Cfg) -> PathBuf {
+    let src = host_program(cfg.stripes, cfg.narrow);
+    let tag = format!("s{}-n{}-{:016x}", cfg.stripes, cfg.narrow, src_tag(&src));
     let bin_path = dir.join(&tag);
     if bin_path.exists() {
         return bin_path;
     }
     fs::write(dir.join(format!("{tag}.c")), src).expect("write host c");
     let tmp = dir.join(format!("{tag}.building"));
-    let built = Command::new("clang")
+    let mut cc = Command::new("clang");
+    cc.args(["-O2", "-ffp-contract=off"]);
+    // AArch64 rounds each half op already and rejects this flag.
+    if cfg!(target_arch = "x86_64") {
+        cc.arg("-fexcess-precision=16");
+    }
+    let built = cc
         .args([
-            "-O2",
-            "-ffp-contract=off",
-            "-fexcess-precision=16",
             "-Wno-unused-function",
             "-Wno-unused-variable",
             "-Wno-unused-parameter",
@@ -616,6 +643,7 @@ pub(super) fn run_cfg(dir: &Path, cfg: &Cfg) {
     let run = Command::new(&bin)
         .arg(cfg.m.to_string())
         .args(["run", "parts"])
+        .args(cfg.shape_args())
         .output()
         .expect("run the parity walk");
     assert!(
@@ -634,6 +662,7 @@ pub(super) fn run_cfg_dump(dir: &Path, cfg: &Cfg, m: usize) -> Vec<(String, Stri
     let bin = build_cfg(dir, cfg);
     let run = Command::new(&bin)
         .args([m.to_string(), "dump".into(), "parts".into()])
+        .args(cfg.shape_args())
         .output()
         .expect("run the dump walk");
     assert!(

@@ -456,42 +456,38 @@ kernel void INTEL_TRELLIS_PICKED_ENTRY(
 
 #if TRELLIS_PICKED_STRIPES > 1u
 
+// Arguments of the split entry and of the fold entry.
+#define PICKED_SPLIT_ARGS                                                       \
+    global const float *x, global const uchar *w, global const float *suh,     \
+    global const uint *ids, global float *part, uint picks, uint n, uint k,     \
+    uint count, uint first, uint repeat, uint flags
+
+// Column, pick, stripe and the zero-count and off-slice exits.
+#define PICKED_SPLIT_HEAD()                                                     \
+    if (count == 0u) {                                                          \
+        return;                                                                 \
+    }                                                                           \
+    uint lid = get_local_id(0);                                                 \
+    uint lane = get_sub_group_local_id();                                       \
+    ulong gc = ((ulong)get_group_id(0) << 7u) + lid;                            \
+    uint col = (uint)(gc < (ulong)n ? gc : (ulong)(n - 1u));                    \
+    uint down = get_group_id(1);                                                \
+    uint pick = down / TRELLIS_PICKED_STRIPES;                                  \
+    uint stripe = down % TRELLIS_PICKED_STRIPES;                                \
+    if (pick >= picks) {                                                        \
+        return;                                                                 \
+    }                                                                           \
+    uint id = ids[pick];                                                        \
+    bool live = id >= first && (id - first) < count;                            \
+    if (!live) {                                                                \
+        part[(ulong)down * n + col] = 0.0f;                                     \
+        return;                                                                 \
+    }
+
 __attribute__((intel_reqd_sub_group_size(16)))
-kernel void INTEL_TRELLIS_PICKED_SPLIT(
-    global const float *x,
-    global const uchar *w,
-    global const float *suh,
-    global const uint *ids,
-    global float *part,
-    uint picks,
-    uint n,
-    uint k,
-    uint count,
-    uint first,
-    uint repeat,
-    uint flags)
+kernel void INTEL_TRELLIS_PICKED_SPLIT(PICKED_SPLIT_ARGS)
 {
-    // A zero count skips the walk, the reduce publishes.
-    if (count == 0u) {
-        return;
-    }
-    uint lid = get_local_id(0);
-    uint lane = get_sub_group_local_id();
-    ulong gc = ((ulong)get_group_id(0) << 7u) + lid;
-    uint col = (uint)(gc < (ulong)n ? gc : (ulong)(n - 1u));
-    uint down = get_group_id(1);
-    uint pick = down / TRELLIS_PICKED_STRIPES;
-    uint stripe = down % TRELLIS_PICKED_STRIPES;
-    if (pick >= picks) {
-        return;
-    }
-    uint id = ids[pick];
-    // Uniform off-slice early exit publishes zero partial.
-    bool live = id >= first && (id - first) < count;
-    if (!live) {
-        part[(ulong)down * n + col] = 0.0f;
-        return;
-    }
+    PICKED_SPLIT_HEAD();
     uint e = id - first;
     uint k2 = TRELLIS_K2, book = TRELLIS_BOOK;
     uint st_sh = (book >= BOOK_PMCGX) ? 12u : 16u;
