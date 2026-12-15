@@ -580,7 +580,7 @@ pub(super) struct Cfg {
 }
 
 impl Cfg {
-    /// The shape and first expert, as the driver reads them.
+    /// Shape and first expert as program arguments.
     fn shape_args(&self) -> [String; 3] {
         [self.k, self.n, self.first as usize].map(|v| v.to_string())
     }

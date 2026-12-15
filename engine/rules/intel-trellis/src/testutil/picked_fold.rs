@@ -18,10 +18,7 @@ use crate::picked::PICKED_FOLD_KILL;
 use crate::picked_fold_meta;
 use crate::testutil::{b70_preset, intel_src};
 
-/// Cases: `(label, k, n, stripes, rows, first)`.
-///
-/// Served shapes run whole at two and four rows. Deep row counts and
-/// offsets run on 256 columns: the fold does not depend on `n`.
+/// Parity cases: label, k, n, stripes, rows, first.
 const CASES: [(&str, usize, usize, usize, usize, u32); 9] = [
     ("up", 2560, 640, 11, 2, 0),
     ("up", 2560, 640, 11, 4, 0),
