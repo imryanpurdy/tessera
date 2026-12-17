@@ -242,25 +242,14 @@ kernel void INTEL_TRELLIS_ENTRY(
     }
     for (uint b = 0u; b < blocks; b++) {
         uint cb = b << 7u;
-        // Rows past `m` stage zeros and are never stored.
 #pragma unroll
         for (uint row = 0u; row < TRELLIS_M_CHUNK; row++) {
-            float xv = 0.0f;
-            if (r0 + row < m) {
-                xv = tloadf(x, (ulong)(r0 + row) * k + cb + cl, x_bf);
-                if (turned) {
-                    xv *= suh[cb + cl];
-                    xv = twht(xv, sm, cl);
-                }
-            }
-            sa[row][cl] = xv;
+            sa[row][cl] = trellis_stage_row(x, r0 + row, m, k, cb, cl, x_bf, suh, turned, sm);
         }
         barrier(CLK_LOCAL_MEM_FENCE);
         for (uint t = 0u; t < 8u; t++) {
-            uint ti = (b << 3u) + t;
             global const uint *tw =
-                (global const uint *)(w + wbase +
-                                      tlocal(ti, to, k, n, side) * (16u * k2));
+                trellis_tile_ptr(w, wbase, (b << 3u) + t, to, k, n, side, k2);
             uint w0 = 0u, w1 = 0u;
             TRELLIS_TILE_WORDS(tw, lane, wc, w0, w1);
             // Lane `i` holds channel `16t + i` per row.
