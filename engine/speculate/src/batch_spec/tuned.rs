@@ -61,6 +61,21 @@ tessera_lower::knob_table! {
     dual_margin = 80, knob 0..=1000;
 }
 
+/// Served `kernel:name` at `target`, with chip entries for `spec`.
+pub fn served_knob(
+    knobs: &tessera_lower::Knobs,
+    kernel: &str,
+    name: &str,
+    target: &tessera_lower::module::Target,
+) -> Option<usize> {
+    let entries = if kernel == SpecKnobs::KERNEL {
+        SpecKnobs::ENTRIES
+    } else {
+        &[]
+    };
+    knobs.read_opt(kernel, name, Some(target), entries)
+}
+
 /// Reads `kernel:name` from the recipe of the target.
 pub(crate) type Knob<'k> = &'k dyn Fn(&str, &str) -> Option<usize>;
 
