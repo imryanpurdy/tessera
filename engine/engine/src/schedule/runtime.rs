@@ -93,6 +93,11 @@ impl Engine {
         tessera_speculate::served_knob(&self.device.knobs, kernel, name, &self.target(decoding))
     }
 
+    /// Whether `spec:exact_sampled` is on: only kept picks draw.
+    pub(crate) fn exact_sampled(&self) -> bool {
+        self.knob("spec", "exact_sampled", 0).is_some_and(|v| v > 0)
+    }
+
     /// A `batch` knob read by the count of decoding answers.
     pub(super) fn batch_by<T: 'static>(
         &self,

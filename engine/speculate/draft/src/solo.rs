@@ -41,6 +41,8 @@ pub struct SpecReq {
     pub draft_temp_cap: Option<f32>,
     pub tree: Option<TreeConfig>,
     pub guided: bool,
+    /// Verify redraws from residual weights, from the policy.
+    pub residual: bool,
 }
 
 /// Validates a request and broadcasts its header once to followers.
@@ -282,7 +284,8 @@ fn run_solo_inner<D: SoloDraft>(
         hash: FNV_SEED,
         sampler: Sampler::of(&request)
             .with_gumbel(spec_req.gumbel)
-            .with_draft_temp_cap(spec_req.draft_temp_cap),
+            .with_draft_temp_cap(spec_req.draft_temp_cap)
+            .with_residual(spec_req.residual),
     };
     let sampling = !request.fast_greedy();
     let mut prompt = std::mem::take(&mut request.tokens);
