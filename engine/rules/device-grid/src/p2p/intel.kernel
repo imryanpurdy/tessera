@@ -397,6 +397,9 @@ static inline void store_peer4(ulong slot_ptr, uint j, float4 v, const uint wire
 // `sched` bit selecting the lean one-shot sum diet.
 #define SCHED_LEAN_SUM 32u
 
+// `sched` bit selecting the fast one-shot path.
+#define SCHED_FAST_OS 64u
+
 // Caps poll delay: 4 near, 64 otherwise.
 static inline uint spin_cap(bool lean, ulong want, ulong seq) {
     return (lean && want + 1ul >= seq) ? P2P_LEAN_BACKOFF_MAX : P2P_SPIN_BACKOFF_MAX;

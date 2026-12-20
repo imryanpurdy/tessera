@@ -1,12 +1,14 @@
 //! Tests for the fused Intel consumers and residency.
 
 use super::fused::{
-    DISABLE_LEAN_SUM_ENV, HC_POST_BF16_ENTRY, HC_POST_ENTRY, ONE_SHOT_MAX, SCHED_LEAN_SUM,
-    SUM_NORM_BF16_ENTRY, SUM_NORM_ENTRY, VERIFY_ONE_SHOT_MAX, ack_offset, area_bytes,
-    fused_by_wire, hc_post_fusable, intel_sched, intel_source, lean_sched, lean_sum_from,
-    norm_flags, resident_payload, resident_ranges, source, touched_ranges,
+    DISABLE_LEAN_SUM_ENV, DISABLE_P2P_FAST_ENV, FUSED_ADD_NORM, FUSED_HC_POST, HC_POST_BF16_ENTRY,
+    HC_POST_ENTRY, ONE_SHOT_MAX, SCHED_FAST_OS, SCHED_LEAN_SUM, SUM_NORM_BF16_ENTRY,
+    SUM_NORM_ENTRY, VERIFY_ONE_SHOT_MAX, ack_offset, area_bytes, fast_sched, fused_by_wire,
+    hc_post_fusable, intel_sched, intel_source, lean_sched, lean_sum_from, norm_flags,
+    report_fused, report_path, resident_payload, resident_ranges, source, sum_plan, touched_ranges,
 };
-use super::{LARGE_GRID, MAX_BYTES, Schedule, pick, resolve_knobs};
+use super::{LARGE_GRID, MAX_BYTES, Schedule, pick, resolve_knobs, resolved_grids};
+use tessera_gpukit::backend::Backend as Gpu;
 use tessera_lower::Knobs;
 use tessera_mem::DType;
 use tessera_run::HcPostSum;
@@ -167,4 +169,73 @@ fn lean_plan_audit() {
     for raw in ["1", "true", "TRUE", "on", " yes "] {
         assert!(!lean_sum_from(Some(raw)));
     }
+}
+
+#[test]
+fn fast_oneshot_audit() {
+    let p = |k: &Knobs, chip, b, fast_on| {
+        let r = resolve_knobs(k, chip);
+        let (s, g) = pick(b, b, 4, Schedule::Auto, r.cross);
+        let (s, g) = intel_sched(true, s, g, 4, b, r.one_shot_max);
+        let g = [g, resolved_grids(&r, 32).0][usize::from(g > 1)];
+        let s = lean_sched(s, g, r.lean_sum);
+        (fast_sched(s, g, 4, r.p2p_fast && fast_on), g)
+    };
+    let (k, lean) = (Knobs::default(), 4 | SCHED_LEAN_SUM);
+    let (fast, b70) = (lean | SCHED_FAST_OS, resolve_knobs(&k, "0xe223"));
+    assert!(b70.p2p_fast && b70.hc_post_sum);
+    for chip in ["0xe20b", "sm_121", "sm_120"] {
+        let r = resolve_knobs(&k, chip);
+        assert!(!r.p2p_fast && r.hc_post_sum, "{chip}");
+    }
+    for b in [5120, 16384, 20480, 40960, 81920] {
+        assert_eq!(p(&k, "0xe223", b, true), (fast, 1));
+        assert_eq!(p(&k, "0xe223", b, false), (lean, 1));
+        let g = [1, LARGE_GRID][usize::from(b >= 24 << 10)];
+        let want = [(2, g), (4, 1)][usize::from(b <= ONE_SHOT_MAX)];
+        assert_eq!(p(&k, "0xe20b", b, true), want);
+        let sp = sum_plan(&k, "0xe223", Gpu::Intel, 4, b / 2, DType::Bf16, true);
+        assert_eq!(sp, (4, 1));
+    }
+    for (s, g, r) in [(4, 2, 4), (4, 1, 2), (2, 1, 4)] {
+        assert_eq!(fast_sched(s, g, r, true), s);
+    }
+    let mut ov = Knobs::default();
+    ov.parse("p2p_sum:intel_p2p_fast=0").unwrap();
+    assert!(!resolve_knobs(&ov, "0xe223").p2p_fast);
+    assert!(DISABLE_P2P_FAST_ENV == "TESSERA_DISABLE_P2P_FAST" && !lean_sum_from(Some("1")));
+    for n in [5usize, 13, 19, 35, 67] {
+        let (hi, p1) = (n / 4, (n / 4) & !1);
+        let got: Vec<_> = (0..(p1 >> 1))
+            .flat_map(|q| [q * 2, q * 2 + 1])
+            .chain(p1..hi)
+            .collect();
+        assert_eq!(got, (0..hi).collect::<Vec<_>>(), "cover n={n}");
+    }
+    for h in [0x0000u16, 0x8000, 0x0001, 0x3f80, 0x7f7f, 0x7f80, 0xff80] {
+        let b = u32::from(h) << 16;
+        assert_eq!((b.wrapping_add(0x7fff + ((b >> 16) & 1)) >> 16) as u16, h);
+    }
+}
+
+#[test]
+fn report_codes_distinct() {
+    let (mut seen, mut all, b) = (0u64, 0u64, DType::Bf16);
+    let (rn, rh) = (FUSED_ADD_NORM, FUSED_HC_POST);
+    for once in [true, false] {
+        assert_eq!(report_path(&mut seen, 0, 4, true, b, 1, 2560), once);
+        assert_eq!(report_fused(&mut seen, 0, rn, true, b, 2560), once);
+        assert_eq!(report_fused(&mut seen, 0, rh, true, b, 2560), once);
+        for io in [false, true] {
+            for w in [DType::F32, b, DType::F16, DType::Fp8] {
+                for s in 0..=4u32 {
+                    assert_eq!(report_path(&mut all, 0, s, io, w, 1, 64), once);
+                }
+                for f in [rn, rh] {
+                    assert_eq!(report_fused(&mut all, 0, f, io, w, 64), once);
+                }
+            }
+        }
+    }
+    assert_eq!(all.count_ones(), 56);
 }

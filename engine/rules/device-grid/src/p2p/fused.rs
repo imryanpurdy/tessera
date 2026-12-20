@@ -45,6 +45,7 @@ pub(crate) struct P2pKnobs {
     pub hc_post_sum: bool,
     pub fused_max_width: usize,
     pub lean_sum: bool,
+    pub p2p_fast: bool,
 }
 
 /// Chip-scoped knobs and one-shot cap. Protocols stay group-wide.
@@ -66,6 +67,7 @@ pub(crate) fn resolve_knobs(knobs: &Knobs, arch: &str) -> P2pKnobs {
         hc_post_sum: group.hc_post_sum() != 0,
         fused_max_width: group.fused_max_width(),
         lean_sum: local.intel_lean_sum() != 0,
+        p2p_fast: local.intel_p2p_fast() != 0,
     }
 }
 
@@ -77,8 +79,14 @@ pub(crate) const VERIFY_ONE_SHOT_MAX: usize = 16 * 6144 * 4;
 /// Bit flag in `sched` selecting the lean one-shot diet.
 pub(crate) const SCHED_LEAN_SUM: u32 = 32;
 
+/// Bit flag in `sched` selecting the fast one-shot path.
+pub(crate) const SCHED_FAST_OS: u32 = 64;
+
 /// Env kill switch for the lean one-shot fence diet.
 pub(crate) const DISABLE_LEAN_SUM_ENV: &str = "TESSERA_DISABLE_P2P_LEAN_FENCE";
+
+/// Env kill switch for the fast one-shot kernel path.
+pub(crate) const DISABLE_P2P_FAST_ENV: &str = "TESSERA_DISABLE_P2P_FAST";
 
 /// Whether the kill switch leaves the lean one-shot diet on.
 pub(crate) fn lean_sum_from(raw: Option<&str>) -> bool {
@@ -97,10 +105,28 @@ pub(crate) fn lean_sum_on() -> bool {
     lean_sum_from(std::env::var(DISABLE_LEAN_SUM_ENV).ok().as_deref())
 }
 
+/// Reads the fast one-shot kill switch at P2P context startup.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "runtime kill switch for fast one-shot A/B"
+)]
+pub(crate) fn p2p_fast_on() -> bool {
+    lean_sum_from(std::env::var(DISABLE_P2P_FAST_ENV).ok().as_deref())
+}
+
 /// Adds the lean bit to a single-CTA one-shot `sched` word.
 pub(crate) const fn lean_sched(sched: u32, grid: u32, on: bool) -> u32 {
     if on && grid == 1 && sched & 7 == 4 {
         sched | SCHED_LEAN_SUM
+    } else {
+        sched
+    }
+}
+
+/// Adds the fast bit to a four-rank one-shot `sched`.
+pub(crate) const fn fast_sched(sched: u32, grid: u32, ranks: u32, on: bool) -> u32 {
+    if on && grid == 1 && ranks == 4 && sched & 7 == 4 {
+        sched | SCHED_FAST_OS
     } else {
         sched
     }
@@ -279,6 +305,7 @@ fn wire_name(wire: DType) -> &'static str {
 
 /// Marks report code `code`, true when new to this rank.
 fn seen_once(seen: &mut u64, code: u64) -> bool {
+    debug_assert!(code < 64, "report code {code} overflows seen_paths");
     let bit = 1u64 << code;
     if *seen & bit != 0 {
         return false;
@@ -296,10 +323,14 @@ pub(super) fn report_path(
     wire: DType,
     grid: u32,
     n: u32,
-) {
-    let code = u64::from(sched & 7) | (u64::from(bf16) << 3) | ((wire_code(wire) as u64) << 4);
+) -> bool {
+    let kind = match sched & 7 {
+        1..=4 => u64::from(sched & 7),
+        _ => 0,
+    };
+    let code = (kind << 3) | (u64::from(bf16) << 2) | (wire_code(wire) as u64);
     if !seen_once(seen, code) {
-        return;
+        return false;
     }
     let io = if bf16 { "bf16" } else { "f32" };
     eprintln!(
@@ -311,6 +342,7 @@ pub(super) fn report_path(
         grid,
         n
     );
+    true
 }
 
 /// Reports each fused consumer path once per rank.
@@ -321,10 +353,11 @@ pub(super) fn report_fused(
     io_bf16: bool,
     wire: DType,
     n: u32,
-) {
-    let code = 4 | (u64::from(io_bf16) << 3) | ((wire_code(wire) as u64) << 4) | (fused << 7);
+) -> bool {
+    let kind = if fused == FUSED_HC_POST { 6 } else { 5 };
+    let code = (kind << 3) | (u64::from(io_bf16) << 2) | (wire_code(wire) as u64);
     if !seen_once(seen, code) {
-        return;
+        return false;
     }
     let io = if io_bf16 { "bf16" } else { "f32" };
     let name = if fused == FUSED_HC_POST {
@@ -338,6 +371,7 @@ pub(super) fn report_fused(
         io,
         wire_name(wire)
     );
+    true
 }
 
 // The wire form picks the entry.

@@ -275,6 +275,8 @@ fn intel_one_shot_dispatch() {
     let intel = intel_source();
     for s in [
         "else if (sched == 4u && blocks == 1u",
+        "write_slice_all(",
+        "sum_slice_fast(",
         "if (!lean && !spin_peers(areas, mine, seq, me, nr, seq - (ulong)2",
         "if (lean) barrier(CLK_GLOBAL_MEM_FENCE);",
         "if (!lean) fence_acq();",
@@ -302,12 +304,10 @@ fn intel_one_shot_dispatch() {
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).unwrap();
     fs::write(format!("{d}/k.cl"), &intel).unwrap();
-    let b = run(&format!(
-        "compile -file {d}/k.cl -device 0xe223 -output {d}/k -options -cl-std=CL2.0"
-    ))
-    .unwrap();
-    let cmd = format!("disasm -file {d}/k_bmg.bin -device 0xe223 -dump {d} -q");
-    let dis = b.status.success() && run(&cmd).unwrap().status.success();
+    let cl = format!("compile -file {d}/k.cl -device 0xe223 -output {d}/k -options -cl-std=CL2.0");
+    let b = run(&cl).unwrap();
+    let dm = format!("disasm -file {d}/k_bmg.bin -device 0xe223 -dump {d} -q");
+    let dis = b.status.success() && run(&dm).unwrap().status.success();
     let rd = |f| fs::read_to_string(format!("{d}/{f}")).unwrap_or_default();
     let (ze, a0, a1) = (
         rd(".ze_info"),
@@ -319,9 +319,8 @@ fn intel_one_shot_dispatch() {
     assert!(dis && !log.contains("warning:"), "ocloc:\n{log}");
     assert!(!ze.contains("spill_mem_size:") && !ze.contains("scratch_mem_size:"));
     let ops = "fence.ugm.evict.sysrel fence.ugm.invalidate.gpus load.ugm.d32x2.a64.uc.uc store.ugm.d32x2.a64.uc.uc";
-    for asm in [a0, a1] {
-        for op in ops.split(' ') {
-            assert!(asm.contains(op), "missing {op}");
-        }
+    for op in ops.split(' ') {
+        assert!(a0.contains(op) && a1.contains(op), "missing {op}");
     }
+    assert!(a0.contains("load.ugm.d32x4.a64.uc.uc") && a0.contains("store.ugm.d32x4.a64.uc.uc"));
 }
