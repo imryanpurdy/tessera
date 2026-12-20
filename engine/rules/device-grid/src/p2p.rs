@@ -19,8 +19,9 @@ pub use fused::sum_plan;
 use fused::{FUSED_MAX_WIDTH, P2pKnobs, Peers};
 pub(crate) use fused::{
     HC_POST_BF16_ENTRY, HC_POST_ENTRY, ONE_SHOT_MAX, SUM_NORM_BF16_ENTRY, SUM_NORM_ENTRY,
-    VERIFY_ONE_SHOT_MAX, ack_offset, area_bytes, fast_sched, intel_sched, intel_source, lean_sched,
-    lean_sum_on, p2p_fast_on, resident_payload, resident_ranges, resolve_knobs, source,
+    VERIFY_ONE_SHOT_MAX, ack_offset, area_bytes, fast_sched, fast_sync_sched, intel_sched,
+    intel_source, lean_sched, lean_sum_on, p2p_fast_on, p2p_fast_sync_on, resident_payload,
+    resident_ranges, resolve_knobs, source,
 };
 
 const ENTRY: &str = "tessera_p2p_sum";
@@ -96,6 +97,8 @@ tessera_lower::knob_table! {
     intel_lean_sum = 1, chip "0xe223";
     intel_p2p_fast = 0, knob 0..=1;
     intel_p2p_fast = 1, chip "0xe223";
+    intel_p2p_fast_sync = 0, knob 0..=1;
+    intel_p2p_fast_sync = 1, chip "0xe223";
 }
 pub(crate) fn resolved_grids(resolved: &P2pKnobs, units: u32) -> (u32, u32) {
     let units = units.max(1);
@@ -245,6 +248,7 @@ pub struct P2p<D: Device> {
     broken: bool,
     lean_sum: bool,
     p2p_fast: bool,
+    p2p_fast_sync: bool,
 }
 
 /// How long drop waits for peers' final acks.
@@ -499,6 +503,7 @@ where
             broken: false,
             lean_sum: resolved.lean_sum && lean_sum_on(),
             p2p_fast: resolved.p2p_fast && p2p_fast_on(),
+            p2p_fast_sync: resolved.p2p_fast_sync && p2p_fast_sync_on(),
         })
     }
 
@@ -559,6 +564,7 @@ where
         }
         sched = lean_sched(sched, grid, self.lean_sum);
         sched = fast_sched(sched, grid, self.ranks, self.p2p_fast);
+        sched = fast_sync_sched(sched, grid, self.ranks, self.p2p_fast_sync);
         Ok((sched, grid))
     }
 

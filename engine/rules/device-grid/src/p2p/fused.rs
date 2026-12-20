@@ -46,6 +46,7 @@ pub(crate) struct P2pKnobs {
     pub fused_max_width: usize,
     pub lean_sum: bool,
     pub p2p_fast: bool,
+    pub p2p_fast_sync: bool,
 }
 
 /// Chip-scoped knobs and one-shot cap. Protocols stay group-wide.
@@ -68,6 +69,7 @@ pub(crate) fn resolve_knobs(knobs: &Knobs, arch: &str) -> P2pKnobs {
         fused_max_width: group.fused_max_width(),
         lean_sum: local.intel_lean_sum() != 0,
         p2p_fast: local.intel_p2p_fast() != 0,
+        p2p_fast_sync: local.intel_p2p_fast_sync() != 0,
     }
 }
 
@@ -82,11 +84,17 @@ pub(crate) const SCHED_LEAN_SUM: u32 = 32;
 /// Bit flag in `sched` selecting the fast one-shot path.
 pub(crate) const SCHED_FAST_OS: u32 = 64;
 
+/// Bit flag in `sched` selecting fast one-shot sync.
+pub(crate) const SCHED_FAST_SYNC: u32 = 128;
+
 /// Env kill switch for the lean one-shot fence diet.
 pub(crate) const DISABLE_LEAN_SUM_ENV: &str = "TESSERA_DISABLE_P2P_LEAN_FENCE";
 
 /// Env kill switch for the fast one-shot kernel path.
 pub(crate) const DISABLE_P2P_FAST_ENV: &str = "TESSERA_DISABLE_P2P_FAST";
+
+/// Env kill switch for fast one-shot sync.
+pub(crate) const DISABLE_P2P_FAST_SYNC_ENV: &str = "TESSERA_DISABLE_P2P_FAST_SYNC";
 
 /// Whether the kill switch leaves the lean one-shot diet on.
 pub(crate) fn lean_sum_from(raw: Option<&str>) -> bool {
@@ -114,6 +122,15 @@ pub(crate) fn p2p_fast_on() -> bool {
     lean_sum_from(std::env::var(DISABLE_P2P_FAST_ENV).ok().as_deref())
 }
 
+/// Reads the fast-sync kill switch at P2P context startup.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "runtime kill switch for fast-sync A/B"
+)]
+pub(crate) fn p2p_fast_sync_on() -> bool {
+    lean_sum_from(std::env::var(DISABLE_P2P_FAST_SYNC_ENV).ok().as_deref())
+}
+
 /// Adds the lean bit to a single-CTA one-shot `sched` word.
 pub(crate) const fn lean_sched(sched: u32, grid: u32, on: bool) -> u32 {
     if on && grid == 1 && sched & 7 == 4 {
@@ -127,6 +144,16 @@ pub(crate) const fn lean_sched(sched: u32, grid: u32, on: bool) -> u32 {
 pub(crate) const fn fast_sched(sched: u32, grid: u32, ranks: u32, on: bool) -> u32 {
     if on && grid == 1 && ranks == 4 && sched & 7 == 4 {
         sched | SCHED_FAST_OS
+    } else {
+        sched
+    }
+}
+
+/// Adds the fast-sync bit when fast and lean both hold.
+pub(crate) const fn fast_sync_sched(sched: u32, grid: u32, ranks: u32, on: bool) -> u32 {
+    let both = SCHED_FAST_OS | SCHED_LEAN_SUM;
+    if on && grid == 1 && ranks == 4 && sched & both == both {
+        sched | SCHED_FAST_SYNC
     } else {
         sched
     }
