@@ -31,11 +31,12 @@ P2P_FN bool peers_at(
     return true;
 }
 
-// Leader polls all peer flags, then one barrier and fence.
+// Leader polls all peer flags, then one barrier.
 P2P_FN bool spin_peers(
     P2P_GLOBAL const ulong* areas, ulong mine, ulong seq, uint me, uint nr,
-    ulong want, bool acks P2P_SYNC_PARAMS) {
+    ulong want, bool acks, bool lean P2P_SYNC_PARAMS) {
     if (is_leader_thread()) {
+        uint cap = spin_cap(lean, want, seq);
         ulong spin = 1ul;
         uint steps = 1u;
         ulong next_check = 256ul;
@@ -53,25 +54,37 @@ P2P_FN bool spin_peers(
                 }
             }
             spin += spin_delay(spin, steps);
-            steps = steps < P2P_SPIN_BACKOFF_MAX ? (steps << 1u) : P2P_SPIN_BACKOFF_MAX;
+            steps = steps < cap ? (steps << 1u) : cap;
             spin++;
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     if (*stop != 0) return false;
-    fence_acq();
+    // Peer loads bypass caches, so lean skips this fence.
+    if (!lean) fence_acq();
     return true;
 }
 
+// Lean drops the WAR ack poll and post-sum system fence.
+
+// Generation g-1 observed every peer tail, stored after g-2 acks.
+
+// Acks are monotone, so the ack poll never spins.
+
+// Initial acks cover the first two generations.
+
+// The post-sum gate needs only a global barrier.
 P2P_W_TMPL
 P2P_FN bool one_shot(
     P2P_GLOBAL const ulong* areas, P2P_GLOBAL ulong* seq_ptr, ulong mine, ulong seq,
     uint me, uint nr, ulong src, ulong dst,
     uint n, uint lo4, uint hi4,
-    bool aligned_src, bool aligned_dst, bool io_bf16, bool last P2P_SYNC_PARAMS
+    bool aligned_src, bool aligned_dst, bool io_bf16, bool last, bool lean P2P_SYNC_PARAMS
     P2P_TIMING_PARAM P2P_W_PARAM) {
     // Acks from every peer precede the slot write.
-    if (!spin_peers(areas, mine, seq, me, nr, seq - (ulong)2, true P2P_SYNC_ARGS)) return false;
+    if (!lean && !spin_peers(areas, mine, seq, me, nr, seq - (ulong)2, true, lean P2P_SYNC_ARGS)) {
+        return false;
+    }
     for (uint k = 1u; k < nr; k++) {
         uint peer = (me + k) % nr;
         P2P_W_CALL(write_slice)(
@@ -85,11 +98,12 @@ P2P_FN bool one_shot(
         }
     }
     // Every peer tail published before the sum reads.
-    if (!spin_peers(areas, mine, seq, me, nr, seq, false P2P_SYNC_ARGS)) return false;
+    if (!spin_peers(areas, mine, seq, me, nr, seq, false, lean P2P_SYNC_ARGS)) return false;
     P2P_TIMING_MARK(tm);
     P2P_W_CALL(sum_slice)(
         areas, seq, me, nr, src, dst, n, lo4, hi4, aligned_src, aligned_dst, io_bf16 P2P_W_ARG);
-    one_shot_gate(true);
+    if (lean) barrier(CLK_GLOBAL_MEM_FENCE);
+    else one_shot_gate(true);
     if (is_leader_thread()) {
         if (last) store_rel_sys(seq_ptr, seq + (ulong)1);
         for (uint k = 1u; k < nr; k++) {

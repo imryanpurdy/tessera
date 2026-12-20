@@ -273,15 +273,23 @@ fn p2p_grid_and_packer() {
 fn intel_one_shot_dispatch() {
     use std::{fs, process::Command};
     let intel = intel_source();
-    assert!(intel.contains("else if (sched == 4u && blocks == 1u"));
-    assert_eq!(intel.matches("spin_peers(areas, mine").count(), 3);
-    // Post-broadcast barrier prevents multi-row SLM WAR hazard.
+    for s in [
+        "else if (sched == 4u && blocks == 1u",
+        "if (!lean && !spin_peers(areas, mine, seq, me, nr, seq - (ulong)2",
+        "if (lean) barrier(CLK_GLOBAL_MEM_FENCE);",
+        "if (!lean) fence_acq();",
+    ] {
+        assert!(intel.contains(s), "missing {s}");
+    }
+    assert_eq!(intel.matches("spin_peers(areas, mine").count(), 4);
+    let f = &intel[intel.find("static inline bool fused_push(").unwrap()..][..1400];
+    assert!(f.contains(
+        "if (lean) {\n        return spin_peers(areas, mine, seq, me, nr, seq, false, lean,"
+    ));
     let wg = intel.find("norm_wg_sum(").unwrap();
     assert!(intel[wg..wg + 500].contains("res = red[0];\n    barrier(CLK_LOCAL_MEM_FENCE);"));
-    // Peer ack wait precedes slot writes in `fused_push`.
-    let p = &intel[intel.find("fused_push(").unwrap()..][..1024];
-    let ack = p.find("spin_peers(areas, mine, seq, me, nr, seq - (ulong)2, true");
-    assert!(ack.unwrap() < p.find("write_slice(").unwrap());
+    let ack = f.find("spin_peers(areas, mine, seq, me, nr, seq - (ulong)2, true");
+    assert!(ack.unwrap() < f.find("write_slice(").unwrap());
     let c = crate::p2p::ONE_SHOT_MAX;
     assert_eq!(crate::p2p::intel_sched(true, 0, 1, 4, 5120, c), (4, 1));
     assert_eq!(crate::p2p::intel_sched(true, 0, 1, 4, 8192, c), (4, 1));

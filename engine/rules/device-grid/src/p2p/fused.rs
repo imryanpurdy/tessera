@@ -2,7 +2,7 @@
 
 use super::{
     AddNorm, COLLECT_GRID_BYTES, DType, Device, Error, HcPostSum, KernelArgs, Launch, MAX_BYTES,
-    P2p, SCHED_IO_BF16, SLOT_BYTES, Schedule, pick, resolve_knobs, resolved_grids, wire_bytes,
+    P2p, SCHED_IO_BF16, SLOT_BYTES, Schedule, pick, resolved_grids, wire_bytes,
 };
 use tessera_gpukit::backend::Backend as Gpu;
 use tessera_lower::Knobs;
@@ -31,10 +31,80 @@ pub(crate) const SUM_NORM_BF16_ENTRY: &str = "tessera_p2p_sum_norm_bf16";
 pub(crate) const HC_POST_ENTRY: &str = "tessera_p2p_hc_post";
 pub(crate) const HC_POST_BF16_ENTRY: &str = "tessera_p2p_hc_post_bf16";
 
+/// Rank-local launch knobs and group-wide schedule thresholds.
+pub(crate) struct P2pKnobs {
+    pub threads: u32,
+    pub grid: Option<usize>,
+    pub collect_grid: Option<usize>,
+    pub min_blocks: Option<usize>,
+    pub cross: [usize; 2],
+    pub intel_spins: usize,
+    pub one_shot_max: usize,
+    pub resident: bool,
+    pub sum_add_norm: bool,
+    pub hc_post_sum: bool,
+    pub fused_max_width: usize,
+    pub lean_sum: bool,
+}
+
+/// Chip-scoped knobs and one-shot cap. Protocols stay group-wide.
+pub(crate) fn resolve_knobs(knobs: &Knobs, arch: &str) -> P2pKnobs {
+    let scoped = crate::chip_knobs(knobs, arch);
+    let local = super::Tune::of(&scoped);
+    let group = super::Tune::of(knobs);
+    P2pKnobs {
+        threads: local.threads() as u32,
+        grid: local.grid(),
+        collect_grid: local.collect_grid(),
+        min_blocks: local.min_blocks(),
+        cross: [group.crossover(), group.scatter_crossover()],
+        intel_spins: local.intel_spins(),
+        one_shot_max: local.one_shot_max_bytes(),
+        resident: local.resident() != 0,
+        // Fusion changes the wire protocol, so it stays group-wide.
+        sum_add_norm: group.sum_add_norm() != 0,
+        hc_post_sum: group.hc_post_sum() != 0,
+        fused_max_width: group.fused_max_width(),
+        lean_sum: local.intel_lean_sum() != 0,
+    }
+}
+
 /// Payload bytes where Intel Auto picks a one-shot push sum.
 pub(crate) const ONE_SHOT_MAX: usize = 16 << 10;
 /// 16 rows of 6144 f32 columns.
 pub(crate) const VERIFY_ONE_SHOT_MAX: usize = 16 * 6144 * 4;
+
+/// Bit flag in `sched` selecting the lean one-shot diet.
+pub(crate) const SCHED_LEAN_SUM: u32 = 32;
+
+/// Env kill switch for the lean one-shot fence diet.
+pub(crate) const DISABLE_LEAN_SUM_ENV: &str = "TESSERA_DISABLE_P2P_LEAN_FENCE";
+
+/// Whether the kill switch leaves the lean one-shot diet on.
+pub(crate) fn lean_sum_from(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+/// Reads the lean one-shot kill switch at P2P context startup.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "runtime kill switch for the lean one-shot A/B"
+)]
+pub(crate) fn lean_sum_on() -> bool {
+    lean_sum_from(std::env::var(DISABLE_LEAN_SUM_ENV).ok().as_deref())
+}
+
+/// Adds the lean bit to a single-CTA one-shot `sched` word.
+pub(crate) const fn lean_sched(sched: u32, grid: u32, on: bool) -> u32 {
+    if on && grid == 1 && sched & 7 == 4 {
+        sched | SCHED_LEAN_SUM
+    } else {
+        sched
+    }
+}
 
 /// Widest row the fused-norm path serves.
 pub(crate) const FUSED_MAX_WIDTH: usize = 3072;

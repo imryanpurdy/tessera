@@ -391,6 +391,17 @@ static inline void store_peer4(ulong slot_ptr, uint j, float4 v, const uint wire
 // Upper bound on the delay inserted between two peer-flag polls.
 #define P2P_SPIN_BACKOFF_MAX 64u
 
+// Poll cap for near waits under the lean diet.
+#define P2P_LEAN_BACKOFF_MAX 4u
+
+// `sched` bit selecting the lean one-shot sum diet.
+#define SCHED_LEAN_SUM 32u
+
+// Caps poll delay: 4 near, 64 otherwise.
+static inline uint spin_cap(bool lean, ulong want, ulong seq) {
+    return (lean && want + 1ul >= seq) ? P2P_LEAN_BACKOFF_MAX : P2P_SPIN_BACKOFF_MAX;
+}
+
 // Delays the next peer-flag poll to pace a long wait.
 
 // Polls stay sys-scope acquire loads at a slower cadence.
