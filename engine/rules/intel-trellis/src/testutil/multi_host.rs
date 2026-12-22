@@ -2,6 +2,7 @@
 
 use std::process::Command;
 
+use super::picked_fold_host::clang_ready;
 use crate::{COMMON, DECODE, DECODE_MULTI};
 
 /// Half ops round as on the device.
@@ -346,15 +347,6 @@ fn build_source(k2: u32, book: u32, flag: u32, stripes: Stripes, kernel: &str) -
     ));
     s.push_str(DRIVER_C);
     s
-}
-
-/// Gate availability: the host walk needs `clang`.
-fn clang_ready(tag: &str) -> bool {
-    if Command::new("clang").arg("--version").output().is_err() {
-        eprintln!("clang unavailable, skipping {tag}");
-        return false;
-    }
-    true
 }
 
 /// Runs each combo, four at a time, joining passing outputs.
