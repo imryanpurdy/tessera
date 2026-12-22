@@ -21,10 +21,14 @@ tessera_lower::knob_table! {
     tile_read = 0, knob 0..=1;
     multi_stripes = 0, knob 0..=1;
     multi_stripes = 1, chip "0xe223";
+    pair_decode = 0, knob 0..=1;
+    pair_decode = 1, chip "0xe223";
 }
 
 /// Kill switch that forces the multi-row path off.
 const MULTI_STRIPES_KILL: &str = "TESSERA_DISABLE_TRELLIS_MULTI_STRIPES";
+/// Kill switch that forces the paired decode off.
+const PAIR_DECODE_KILL: &str = "TESSERA_DISABLE_TRELLIS_PAIR_DECODE";
 
 #[allow(
     clippy::disallowed_methods,
@@ -33,6 +37,15 @@ const MULTI_STRIPES_KILL: &str = "TESSERA_DISABLE_TRELLIS_MULTI_STRIPES";
 fn multi_stripes_on(tune: &DenseTune) -> bool {
     tune.multi_stripes() != 0
         && std::env::var_os(MULTI_STRIPES_KILL).as_deref() != Some(std::ffi::OsStr::new("1"))
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "runtime kill switch for the paired dense decode"
+)]
+fn pair_decode_on(tune: &DenseTune) -> bool {
+    tune.pair_decode() != 0
+        && std::env::var_os(PAIR_DECODE_KILL).as_deref() != Some(std::ffi::OsStr::new("1"))
 }
 
 /// Flags read by the dense kernel.
@@ -135,6 +148,7 @@ macro_rules! walk_kernel {
             rows: usize,
             $($f: $t,)*
             tile_read: usize,
+            pair_decode: usize,
             turned: bool,
             x_bf16: bool,
             y_bf16: bool,
@@ -151,6 +165,7 @@ macro_rules! stripe_kernel {
             $($h: $ht,)*
             stripes: usize,
             tile_read: usize,
+            pair_decode: usize,
             turned: bool,
             $($t: $tt,)*
         }
@@ -171,7 +186,7 @@ macro_rules! split_kernel {
                 accepts = xw_accepts($s.x_bf16, $s.form, 2, $input, $form),
                 launches = $s.walk_launches($step),
                 load = split_load($s.form, [$xm, $s.n, $s.k, $s.stripes], $s.x_bf16, $s.turned),
-                load_key = load_key(($($s.$h,)* $s.stripes, $s.tile_read, $s.turned, $s.x_bf16)),
+                load_key = load_key(($($s.$h,)* $s.stripes, $s.tile_read, $s.pair_decode, $s.turned, $s.x_bf16)),
                 source = intel($s.walk_meta()),
                 shape = Shape::grid(($s.n / BLOCK, $s.stripes), THREADS),
             )]
@@ -184,7 +199,7 @@ walk_kernel! { self, input, form, step; (
     needs = group_needs((self.rows + 1 + usize::from(self.stripes > 1)) * self.stripes * BLOCK * 4, THREADS * self.stripes),
     shape = Shape::grid((self.n / BLOCK, 1), THREADS * self.stripes),
     load = walk_load(self.form.bytes(self.m * self.n * self.k), width(self.x_bf16) * self.m * self.k, turn_widths(self.turned, &[self.k, self.n]), [(self.n / BLOCK) * THREADS * self.stripes, THREADS * self.stripes, (self.k / BLOCK) / self.stripes], width(self.y_bf16) * self.m * self.n),
-    load_key = load_key((self.m, self.n, self.k, self.k2, self.book, self.rows, self.stripes, self.tile_read, self.turned, self.x_bf16, self.y_bf16)),
+    load_key = load_key((self.m, self.n, self.k, self.k2, self.book, self.rows, self.stripes, self.tile_read, self.pair_decode, self.turned, self.x_bf16, self.y_bf16)),
 )
 /// Dense trellis matmul for few rows, one column per work-item.
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -258,7 +273,7 @@ walk_kernel! { self, input, form, step; (
     shape = Shape::grid((self.n / BLOCK, self.chunks().1), THREADS),
     // Every row group reads the whole weight.
     load = walk_load(self.chunks().1 * self.form.bytes(self.n * self.k), width(self.x_bf16) * self.m * self.k, turn_widths(self.turned, &[self.k, self.n]), [(self.n / BLOCK) * self.chunks().1 * THREADS, THREADS, self.k / BLOCK], width(self.y_bf16) * self.m * self.n),
-    load_key = load_key((self.m, self.n, self.k, self.k2, self.book, self.rows, self.tile_read, self.turned, self.x_bf16, self.y_bf16)),
+    load_key = load_key((self.m, self.n, self.k, self.k2, self.book, self.rows, self.tile_read, self.pair_decode, self.turned, self.x_bf16, self.y_bf16)),
 )
 /// Dense trellis decode for 2..=16 rows, unstriped.
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -333,7 +348,7 @@ macro_rules! walk_hooks {
         impl $name {
             fn walk_meta(&self) -> (&'static str, &'static str) {
                 let (rows, stripes) = (walk_field!(self.$rows), walk_field!(self.$stripes));
-                $meta(self.k2, self.book, rows, stripes, self.tile_read, $multi)
+                $meta(self.k2, self.book, rows, stripes, self.tile_read, self.pair_decode, $multi)
             }
 
             fn walk_launches(&self, step: &Step) -> Vec<Launch> {
@@ -413,6 +428,7 @@ fn check_dense(tree: &Tree, at: T) -> Option<Result<IntelDense, String>> {
     let rows = rows_for(site.m);
     let stripes = stripe_count(&tune, site.k, site.n, rows);
     let tile_read = tile_read(&tune, k2);
+    let chip = DenseTune::at(&tree.knobs, tessera_lower::plan_target(tree, rows));
     Some(Ok(IntelDense {
         x: site.x,
         w: site.w,
@@ -425,6 +441,7 @@ fn check_dense(tree: &Tree, at: T) -> Option<Result<IntelDense, String>> {
         rows,
         stripes,
         tile_read,
+        pair_decode: usize::from(pair_decode_on(&chip)),
         turned: site.turn.is_some(),
         x_bf16: site.x_bf16,
         y_bf16: site.y_bf16,
@@ -460,6 +477,7 @@ fn propose_intel_trellis(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 rows: site.rows,
                 stripes,
                 tile_read: site.tile_read,
+                pair_decode: site.pair_decode,
                 turned: site.turned,
                 x_bf16: site.x_bf16,
                 form: site.form,
@@ -472,6 +490,7 @@ fn propose_intel_trellis(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 rows: site.rows,
                 stripes,
                 tile_read: site.tile_read,
+                pair_decode: site.pair_decode,
                 turned: site.turned,
                 y_bf16: site.y_bf16,
             };
@@ -488,6 +507,7 @@ fn propose_intel_trellis(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             book: site.book,
             stripes,
             tile_read: site.tile_read,
+            pair_decode: site.pair_decode,
             turned: site.turned,
             x_bf16: site.x_bf16,
             form: site.form,
@@ -498,6 +518,7 @@ fn propose_intel_trellis(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             book: site.book,
             stripes,
             tile_read: site.tile_read,
+            pair_decode: site.pair_decode,
             turned: site.turned,
             y_bf16: site.y_bf16,
         };
@@ -518,6 +539,7 @@ fn propose_intel_trellis(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             book: site.book,
             rows: site.rows,
             tile_read: site.tile_read,
+            pair_decode: site.pair_decode,
             turned: site.turned,
             x_bf16: site.x_bf16,
             y_bf16: site.y_bf16,

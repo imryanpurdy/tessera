@@ -311,6 +311,7 @@ static inline float tpmul1x_fast(uint st, uint odd) {
 }
 
 // Split-path weights of rows 2i and 2i+1.
+#if defined(TRELLIS_PAIR_DECODE) && TRELLIS_PAIR_DECODE
 static inline float2 tweight_pair(uint st0, uint st1, uint book) {
     float v0, v1;
     if (book == BOOK_PMUL1X_F16) {
@@ -329,6 +330,7 @@ static inline float2 tweight_pair(uint st0, uint st1, uint book) {
     }
     return (float2)(v0, v1);
 }
+#endif
 
 // Books whose paired decode wins without spills.
 #define TRELLIS_PAIR_FAST(BOOK, ROWS) \

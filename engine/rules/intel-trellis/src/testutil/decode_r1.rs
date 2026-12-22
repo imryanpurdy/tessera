@@ -233,7 +233,7 @@ pub fn ocloc_ze_info_gates() {
     let src = tessera_testkit::scratch(&format!("decode_r1_gate_{tag}.cl"));
     let out = tessera_testkit::scratch(&format!("decode_r1_gate_{tag}"));
     let bin = tessera_testkit::scratch(&format!("decode_r1_gate_{tag}_bmg.bin"));
-    std::fs::write(&src, crate::dense_meta(8, 0, 1, 8, 0, false).0).expect("write source");
+    std::fs::write(&src, crate::dense_meta(8, 0, 1, 8, 0, 1, false).0).expect("write source");
     let args = [
         "compile",
         "-file",
