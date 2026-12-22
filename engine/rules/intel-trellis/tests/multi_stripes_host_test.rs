@@ -167,4 +167,5 @@ fn decoder_pair_control() {
         return;
     };
     assert_eq!(out.matches(" bad=1\n").count(), 6, "{out}");
+    assert!(out.contains("pairs=2688 moved=1\n"), "{out}");
 }

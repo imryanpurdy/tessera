@@ -345,6 +345,15 @@ fn build_source(k2: u32, book: u32, flag: u32, stripes: Stripes, kernel: &str) -
     s
 }
 
+/// Gate availability: the host walk needs `clang`.
+fn clang_ready(tag: &str) -> bool {
+    if Command::new("clang").arg("--version").output().is_err() {
+        eprintln!("clang unavailable, skipping {tag}");
+        return false;
+    }
+    true
+}
+
 /// Runs each combo, four at a time, joining passing outputs.
 pub fn run_host_parity(combos: &[(u32, u32, u32, Stripes)]) -> String {
     let runs = run_combos(combos, DECODE_MULTI, "host");
@@ -356,6 +365,9 @@ pub fn run_host_parity(combos: &[(u32, u32, u32, Stripes)]) -> String {
 
 /// Positive control: row five sums its four lanes reversed.
 pub fn run_host_control() {
+    if !clang_ready("the multi-row host control") {
+        return;
+    }
     assert_eq!(DECODE_MULTI.matches(MULTI_SUM).count(), 1, "sum moved");
     let flipped = "acc[row][3] + acc[row][2] + acc[row][1] + acc[row][0]";
     let mutated = DECODE_MULTI.replace(
@@ -375,6 +387,9 @@ pub fn run_host_control() {
 
 /// Per combo: whether it printed PASS, and its log.
 fn run_combos(combos: &[(u32, u32, u32, Stripes)], kernel: &str, tag: &str) -> Vec<(bool, String)> {
+    if !clang_ready(tag) {
+        return Vec::new();
+    }
     let opts = "-O2 -fno-unroll-loops -ffp-contract=off -Wno-unknown-pragmas \
         -Wno-unused-function -Wno-unused-variable -Wno-unused-value -pthread -std=gnu11";
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -578,8 +593,13 @@ int main(void) {
     for (uint book = 2u; book <= 4u; book++)
         for (uint k2 = 3u; k2 <= 9u; k2++)
             for (uint c = 0u; c < 16u; c++)
-                for (uint r = 0u; r < 16u; r += 2u, pairs++)
-                    moved += tstart(tslot(r, c), k2, book) != tstart(tslot(r + 1u, c), k2, book);
+                for (uint r = 0u; r < 16u; r += 2u, pairs++) {
+                    uint s0 = tstart(tslot(r, c), k2, book);
+                    uint s1 = tstart(tslot(r + 1u, c), k2, book);
+                    // The control moves one odd start.
+                    if (SWEEP_CONTROL && book == 2u && k2 == 3u && c == 0u && r == 0u) s1 += 1u;
+                    moved += s0 != s1;
+                }
     printf("pairs=%llu moved=%llu\n", pairs, moved);
     // Every f16 up to 448 through all three narrows.
     uint halves = 0u, nbad = 0u;
@@ -599,6 +619,9 @@ int main(void) {
 /// Runs the decoder sweep, `None` without clang.
 pub fn decoder_sweep(control: bool) -> Option<String> {
     let tag = format!("decoder-sweep-{}", u8::from(control));
+    if !clang_ready(&tag) {
+        return None;
+    }
     let text = format!(
         "#define SWEEP_CONTROL {}u\n#define TRELLIS_PAIR_DECODE 1u\n{HOST_HEAD}{}{HOST_SHIM}{}{SWEEP_C}",
         u8::from(control),
