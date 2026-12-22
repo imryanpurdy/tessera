@@ -151,7 +151,11 @@ const MULTI_ROWS: [usize; 4] = [2, 4, 8, 16];
 const MULTI_SUM: &str = "acc[row][0] + acc[row][1] + acc[row][2] + acc[row][3]";
 
 /// One kernel text, helpers renamed to `tag`, plus run wrappers.
-fn section(tag: &str, (k2, book, rows, stripes): (u32, u32, usize, usize), text: &str) -> String {
+fn section(
+    tag: &str,
+    (k2, book, rows, stripes, pair): (u32, u32, usize, usize, usize),
+    text: &str,
+) -> String {
     let split = usize::from(stripes > 1);
     let chunk = crate::multi_chunk(k2, book, rows);
     let mut s = format!(
@@ -159,7 +163,7 @@ fn section(tag: &str, (k2, book, rows, stripes): (u32, u32, usize, usize), text:
          #define TRELLIS_ROWS {rows}u\n#define TRELLIS_FOLD 2u\n\
          #define TRELLIS_M_CHUNK {chunk}u\n\
          #define TRELLIS_KSTRIPES {stripes}u\n#define TRELLIS_TILE_READ 0u\n\
-         #define TRELLIS_PAIR_DECODE 1u\n#define TRELLIS_SPLIT {split}u\n\
+         TRELLIS_PAIR_DECODE {pair}u\\n#define TRELLIS_SPLIT {split}u
          #define INTEL_TRELLIS_ENTRY e_{tag}\n#define INTEL_TRELLIS_ENTRY_RED r_{tag}\n"
     );
     let multi = text.contains("INTEL_TRELLIS_DECODE_MULTI");
@@ -310,10 +314,11 @@ fn build_source(k2: u32, book: u32, flag: u32, stripes: Stripes, kernel: &str) -
         }
     };
     for &n in &uniq {
-        s.push_str(&section(&format!("ref{n}"), (k2, book, 1, n), DECODE));
+        // Reference keeps the per-row decode: pair decode off.
+        s.push_str(&section(&format!("ref{n}"), (k2, book, 1, n, 0), DECODE));
         for &rows in variants(n) {
             let tag = format!("mul{n}_r{rows}");
-            s.push_str(&section(&tag, (k2, book, rows, n), kernel));
+            s.push_str(&section(&tag, (k2, book, rows, n, 1), kernel));
         }
     }
     let mut rows = String::new();

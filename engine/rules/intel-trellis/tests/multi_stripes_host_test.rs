@@ -108,7 +108,7 @@ fn host_parity(combos: &[(u32, u32, u32)]) {
         .collect();
     let out = multi_host::run_host_parity(&jobs);
     eprint!("{out}");
-    // One-row unsplit outputs of the per-row `tweight` decode.
+    // One-row unsplit outputs, compiled with the pair decode off.
     for &(k2, book, flags, hash) in &PINS {
         if out.is_empty() || !combos.contains(&(k2, book, flags)) {
             continue;
@@ -120,7 +120,7 @@ fn host_parity(combos: &[(u32, u32, u32)]) {
     }
 }
 
-/// Reference hashes, pinned from the per-row decode.
+/// Reference hashes, pinned from the one-row decode with pair off.
 const PINS: [(u32, u32, u32, &str); 9] = [
     (4, 2, 0, "082b7da1"),
     (6, 2, 0, "788a40ac"),
