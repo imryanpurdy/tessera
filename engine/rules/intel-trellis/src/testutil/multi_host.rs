@@ -159,7 +159,7 @@ fn section(tag: &str, (k2, book, rows, stripes): (u32, u32, usize, usize), text:
          #define TRELLIS_ROWS {rows}u\n#define TRELLIS_FOLD 2u\n\
          #define TRELLIS_M_CHUNK {chunk}u\n\
          #define TRELLIS_KSTRIPES {stripes}u\n#define TRELLIS_TILE_READ 0u\n\
-         #define TRELLIS_SPLIT {split}u\n\
+         #define TRELLIS_PAIR_DECODE 1u\n#define TRELLIS_SPLIT {split}u\n\
          #define INTEL_TRELLIS_ENTRY e_{tag}\n#define INTEL_TRELLIS_ENTRY_RED r_{tag}\n"
     );
     let multi = text.contains("INTEL_TRELLIS_DECODE_MULTI");
@@ -404,8 +404,8 @@ fn run_combos(combos: &[(u32, u32, u32, Stripes)], kernel: &str, tag: &str) -> V
 
 /// Gate-module undefs beyond `UNDEF_MULTI`.
 const UNDEF_GATE: &str = "TRELLIS_FLAG_XBF16 TRELLIS_FLAG_YBF16 TRELLIS_FLAG_TURNED \
-    TRELLIS_FOLD TRELLIS_TILE_READ TRELLIS_K2 TRELLIS_BOOK TRELLIS_ROWS TRELLIS_KSTRIPES \
-    TRELLIS_SPLIT INTEL_TRELLIS_ENTRY INTEL_TRELLIS_ENTRY_RED";
+    TRELLIS_FOLD TRELLIS_TILE_READ TRELLIS_PAIR_DECODE TRELLIS_K2 TRELLIS_BOOK TRELLIS_ROWS \
+    TRELLIS_KSTRIPES TRELLIS_SPLIT INTEL_TRELLIS_ENTRY INTEL_TRELLIS_ENTRY_RED";
 
 /// Book 2 at every stripe count, other books unsplit.
 fn gate_cases() -> Vec<(u32, usize, usize, bool)> {
@@ -422,7 +422,7 @@ fn gate_source(k2: u32) -> (String, Vec<(String, bool)>) {
     out.push('\n');
     let mut names = Vec::new();
     for (book, rows, stripes, split) in gate_cases() {
-        let (_, entry) = crate::dense_meta(k2, book, rows, stripes, 0, true);
+        let (_, entry) = crate::dense_meta(k2, book, rows, stripes, 0, 1, true);
         let chunk = crate::multi_chunk(k2, book, rows);
         let tag = format!("b{book}_r{rows}_s{stripes}");
         out.push_str(&format!(
@@ -431,6 +431,7 @@ fn gate_source(k2: u32) -> (String, Vec<(String, bool)>) {
              #define TRELLIS_M_CHUNK {chunk}u\n\
              #define TRELLIS_KSTRIPES {stripes}u\n\
              #define TRELLIS_TILE_READ 0u\n\
+             #define TRELLIS_PAIR_DECODE 1u\n\
              #define TRELLIS_SPLIT {}\n\
              #define INTEL_TRELLIS_ENTRY {entry}\n\
              #define INTEL_TRELLIS_ENTRY_RED {entry}_red\n",
@@ -594,7 +595,7 @@ int main(void) {
 pub fn decoder_sweep(control: bool) -> Option<String> {
     let tag = format!("decoder-sweep-{}", u8::from(control));
     let text = format!(
-        "#define SWEEP_CONTROL {}u\n{HOST_HEAD}{}{HOST_SHIM}{}{SWEEP_C}",
+        "#define SWEEP_CONTROL {}u\n#define TRELLIS_PAIR_DECODE 1u\n{HOST_HEAD}{}{HOST_SHIM}{}{SWEEP_C}",
         u8::from(control),
         super::FIBER_WALK,
         host_c(COMMON)
@@ -604,6 +605,29 @@ pub fn decoder_sweep(control: bool) -> Option<String> {
     let run = clang_run(&tag, &text, opts)?;
     assert!(run.status.success(), "the sweep failed");
     Some(String::from_utf8_lossy(&run.stdout).into_owned())
+}
+
+/// Preprocesses OpenCL `text` as C, `None` without clang.
+pub(crate) fn preprocess(text: &str) -> Option<String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new("clang")
+        .args(["-E", "-P", "-x", "c", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take().expect("clang stdin");
+    stdin.write_all(text.as_bytes()).expect("write the source");
+    drop(stdin);
+    let out = child.wait_with_output().expect("clang output");
+    assert!(
+        out.status.success(),
+        "preprocess: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Builds C `text` with clang, then runs it once.

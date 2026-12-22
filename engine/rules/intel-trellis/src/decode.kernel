@@ -306,7 +306,7 @@ kernel void INTEL_TRELLIS_ENTRY(
             w1 = (lane + 16u) < wc ? tw[lane + 16u] : 0u;
 #endif
 #if TRELLIS_ROWS == 1u
-#if TRELLIS_BOOK == BOOK_PMCGX || (TRELLIS_BOOK == BOOK_MCG && TRELLIS_ROWS == 1u)
+#if TRELLIS_PAIR_DECODE && TRELLIS_PAIR_FAST(TRELLIS_BOOK, TRELLIS_ROWS)
 #pragma unroll
             for (uint r = 0u; r < 16u; r += 4u) {
                 float v0, v1, v2, v3;
@@ -332,7 +332,7 @@ kernel void INTEL_TRELLIS_ENTRY(
             }
 #endif
 #else
-#if TRELLIS_BOOK == BOOK_PMCGX || (TRELLIS_BOOK == BOOK_MCG && TRELLIS_ROWS == 1u)
+#if TRELLIS_PAIR_DECODE && TRELLIS_PAIR_FAST(TRELLIS_BOOK, TRELLIS_ROWS)
 #pragma unroll 2
             for (uint r = 0u; r < 16u; r += 2u) {
                 float v0, v1;
