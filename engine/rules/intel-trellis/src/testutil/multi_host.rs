@@ -639,29 +639,6 @@ pub fn decoder_sweep(control: bool) -> Option<String> {
     Some(String::from_utf8_lossy(&run.stdout).into_owned())
 }
 
-/// Preprocesses OpenCL `text` as C, `None` without clang.
-pub(crate) fn preprocess(text: &str) -> Option<String> {
-    use std::io::Write;
-    use std::process::Stdio;
-    let mut child = Command::new("clang")
-        .args(["-E", "-P", "-x", "c", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
-    let mut stdin = child.stdin.take().expect("clang stdin");
-    stdin.write_all(text.as_bytes()).expect("write the source");
-    drop(stdin);
-    let out = child.wait_with_output().expect("clang output");
-    assert!(
-        out.status.success(),
-        "preprocess: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
 /// Builds C `text` with clang, then runs it once.
 pub(crate) fn clang_run(tag: &str, text: &str, opts: &str) -> Option<std::process::Output> {
     let dir = tessera_testkit::scratch(&format!("{tag}-{}", std::process::id()));
