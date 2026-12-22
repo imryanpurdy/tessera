@@ -16,7 +16,7 @@ fn pair_fast(book: u32, rows: usize) -> bool {
     book == 2 || (book == 0 && rows == 1)
 }
 
-/// Whether the kernel text takes the paired path for `book` and `rows`.
+/// Whether the kernel text takes the paired path.
 fn selects_pair(text: &str, book: u32, rows: usize) -> bool {
     let guard = "#if TRELLIS_PAIR_DECODE && TRELLIS_PAIR_FAST(TRELLIS_BOOK, TRELLIS_ROWS)";
     assert!(text.contains(guard), "the pair guard is missing");
@@ -45,9 +45,9 @@ fn plan_text(plat: tessera_lower::Platform) -> String {
         .join("\n")
 }
 
-/// Knob off pairs nothing; knob on pairs the fast entries only.
+/// Knob off pairs nothing. Knob on pairs fast entries.
 #[test]
-fn pair_decode_selects_kernel_path() {
+fn pair_decode_kernel_path() {
     for k2 in [4u32, 6, 8] {
         for book in 0..5u32 {
             for rows in [1usize, 2, 4, 8, 16] {
