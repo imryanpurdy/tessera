@@ -163,7 +163,8 @@ fn section(
          #define TRELLIS_ROWS {rows}u\n#define TRELLIS_FOLD 2u\n\
          #define TRELLIS_M_CHUNK {chunk}u\n\
          #define TRELLIS_KSTRIPES {stripes}u\n#define TRELLIS_TILE_READ 0u\n\
-         TRELLIS_PAIR_DECODE {pair}u\\n#define TRELLIS_SPLIT {split}u
+         #define TRELLIS_PAIR_DECODE {pair}u\n\
+         #define TRELLIS_SPLIT {split}u\n\
          #define INTEL_TRELLIS_ENTRY e_{tag}\n#define INTEL_TRELLIS_ENTRY_RED r_{tag}\n"
     );
     let multi = text.contains("INTEL_TRELLIS_DECODE_MULTI");
@@ -301,6 +302,8 @@ fn build_source(k2: u32, book: u32, flag: u32, stripes: Stripes, kernel: &str) -
     let mut s = String::from(HOST_HEAD);
     s.push_str(super::FIBER_WALK);
     s.push_str(HOST_SHIM);
+    // Paired sections need the pair helper from the common header.
+    s.push_str("#define TRELLIS_PAIR_DECODE 1u\n");
     s.push_str(&host_c(COMMON));
     let mut uniq = stripes.clone();
     uniq.sort_unstable();
@@ -438,7 +441,8 @@ fn gate_cases() -> Vec<(u32, usize, usize, bool)> {
 
 /// Every gate case, renamed to share one module.
 fn gate_source(k2: u32) -> (String, Vec<(String, bool)>) {
-    let mut out = String::from(COMMON);
+    let mut out = String::from("#define TRELLIS_PAIR_DECODE 1u\n");
+    out.push_str(COMMON);
     out.push('\n');
     let mut names = Vec::new();
     for (book, rows, stripes, split) in gate_cases() {

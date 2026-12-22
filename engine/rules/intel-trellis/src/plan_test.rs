@@ -668,7 +668,7 @@ fn multi_stripes_knob_zero() {
             );
             if entries[0] == format!("intel_trellis_k8_b2_r{rows}") {
                 assert_eq!(entries, vec![format!("intel_trellis_k8_b2_r{rows}")]);
-                assert_eq!(plan_text(&p), dense_meta(8, 2, rows, 1, 0, false).0);
+                assert_eq!(plan_text(&p), dense_meta(8, 2, rows, 1, 0, 1, false).0);
             } else {
                 assert!(entries[0].starts_with("linear_trellis"), "{entries:?}");
             }
@@ -791,7 +791,7 @@ fn pair_decode_plan_chip() {
     let multi = dense_plan_fav(4, 2560, 128, None, true);
     assert!(plan_text(&multi).contains("#define TRELLIS_PAIR_DECODE 1u"));
     // Another chip keeps the per-row decode.
-    let form = named("trellis_k8_pmcgx").expect("a trellis form");
+    let form = named("trellis_k4_pmcgx").expect("a trellis form");
     let pins = Pins::all(form).activations(F32_FORM).outputs(F32_FORM);
     let dev = Device::default()
         .on(crate::testutil::other_intel())
