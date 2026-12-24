@@ -144,7 +144,7 @@ fn multi_stripes_ocloc_gate() {
     ocloc_multi_gate();
 }
 
-/// Checks one sweep, `pairs` state pairs for each two-state book.
+/// Checks one sweep over `pairs` state pairs.
 fn check_sweep(full: bool, pairs: u64) {
     let Some(out) = multi_host::decoder_sweep(false, full) else {
         return;
