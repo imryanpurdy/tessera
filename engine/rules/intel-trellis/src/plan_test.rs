@@ -433,7 +433,10 @@ fn dense_stripes_clamp() {
         dense_meta_red(8, 0, 1, 4, 0, 0, false).1,
         "intel_trellis_k8_b0_r1_s4_red"
     );
-    assert_eq!(dense_meta(8, 0, 1, 1, 0, 0, false).1, "intel_trellis_k8_b0_r1");
+    assert_eq!(
+        dense_meta(8, 0, 1, 1, 0, 0, false).1,
+        "intel_trellis_k8_b0_r1"
+    );
     let (dt, de) = dense_meta(8, 0, 1, 4, 1, 0, false);
     assert!(de == "intel_trellis_k8_b0_r1_s4_d2" && dt.contains("#define TRELLIS_TILE_READ 1u"));
 }
@@ -813,4 +816,3 @@ fn pair_decode_kill() {
     assert_eq!(plan_entries(&killed), plan_entries(&off));
     assert_eq!(plan_text(&killed), plan_text(&off));
 }
-
