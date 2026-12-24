@@ -8,8 +8,8 @@ use tessera_lower::{Device, Knobs, Pins, lower};
 use tessera_testkit::graphs::linear;
 
 use crate::decode::DenseTune;
-use crate::testutil::{b70_preset, intel_src, other_intel};
 use crate::dense_meta;
+use crate::testutil::{b70_preset, intel_src, other_intel};
 
 /// Books and rows the kernel's pair guard admits.
 fn pair_fast(book: u32, rows: usize) -> bool {

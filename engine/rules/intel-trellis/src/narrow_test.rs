@@ -84,7 +84,8 @@ fn program(narrow: u32) -> String {
 /// Builds and runs one sweep, `None` without clang.
 fn sweep(narrow: u32) -> Option<String> {
     let tag = format!("narrow{narrow}");
-    let out = crate::testutil::multi_host::clang_run(&tag, &program(narrow), "-O2 -ffp-contract=off")?;
+    let out =
+        crate::testutil::multi_host::clang_run(&tag, &program(narrow), "-O2 -ffp-contract=off")?;
     assert!(out.status.success(), "narrow {narrow}: the sweep failed");
     Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
