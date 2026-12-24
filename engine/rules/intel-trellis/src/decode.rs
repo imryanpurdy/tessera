@@ -157,6 +157,13 @@ macro_rules! walk_kernel {
     };
 }
 
+/// A kernel from its `site`: own fields first, then the ones it copies.
+macro_rules! of_site {
+    ($t:ident, $s:ident; $($own:ident),*; $($f:ident),*) => {
+        $t { $($own,)* $($f: $s.$f,)* }
+    };
+}
+
 /// A split kernel: `stripes`, `tile_read` and `turned` between field sets.
 macro_rules! stripe_kernel {
     ($(#[$m:meta])* struct $name:ident { $($h:ident: $ht:ty),* } { $($t:ident: $tt:ty),* }) => {
@@ -468,83 +475,23 @@ fn propose_intel_trellis(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         let reads = vec![Read::Node(site.x), Read::Node(site.w), Read::Node(suh)];
         let red_reads = vec![Read::Draft(0), Read::Node(svh)];
         if multi {
-            let split = IntelMultiSplit {
-                m,
-                n,
-                k: site.k,
-                k2: site.k2,
-                book: site.book,
-                rows: site.rows,
-                stripes,
-                tile_read: site.tile_read,
-                pair_decode: site.pair_decode,
-                turned: site.turned,
-                x_bf16: site.x_bf16,
-                form: site.form,
-            };
-            let red = IntelMultiRed {
-                m,
-                n,
-                k2: site.k2,
-                book: site.book,
-                rows: site.rows,
-                stripes,
-                tile_read: site.tile_read,
-                pair_decode: site.pair_decode,
-                turned: site.turned,
-                y_bf16: site.y_bf16,
-            };
+            let split = of_site!(IntelMultiSplit, site; m, n, stripes; k, k2, book, rows, tile_read, pair_decode, turned, x_bf16, form);
+            let red = of_site!(IntelMultiRed, site; m, n, stripes; k2, book, rows, tile_read, pair_decode, turned, y_bf16);
             return Some(vec![
                 Draft::new(split, reads, stripes * m * n),
                 Draft::new(red, red_reads, m * n),
             ]);
         }
-        let split = IntelSplit {
-            m,
-            n,
-            k: site.k,
-            k2: site.k2,
-            book: site.book,
-            stripes,
-            tile_read: site.tile_read,
-            pair_decode: site.pair_decode,
-            turned: site.turned,
-            x_bf16: site.x_bf16,
-            form: site.form,
-        };
-        let red = IntelRed {
-            n,
-            k2: site.k2,
-            book: site.book,
-            stripes,
-            tile_read: site.tile_read,
-            pair_decode: site.pair_decode,
-            turned: site.turned,
-            y_bf16: site.y_bf16,
-        };
+        let split = of_site!(IntelSplit, site; m, n, stripes; k, k2, book, tile_read, pair_decode, turned, x_bf16, form);
+        let red =
+            of_site!(IntelRed, site; n, stripes; k2, book, tile_read, pair_decode, turned, y_bf16);
         return Some(vec![
             Draft::new(split, reads, stripes * n),
             Draft::new(red, red_reads, m * n),
         ]);
     }
     if multi {
-        let dense = IntelMultiDense {
-            x: site.x,
-            w: site.w,
-            turn: site.turn,
-            m,
-            n,
-            k: site.k,
-            k2: site.k2,
-            book: site.book,
-            rows: site.rows,
-            tile_read: site.tile_read,
-            pair_decode: site.pair_decode,
-            turned: site.turned,
-            x_bf16: site.x_bf16,
-            y_bf16: site.y_bf16,
-            form: site.form,
-        };
+        let dense = of_site!(IntelMultiDense, site; m, n; x, w, turn, k, k2, book, rows, tile_read, pair_decode, turned, x_bf16, y_bf16, form);
         let reads = dense_reads(dense.x, dense.w, dense.turn);
         return Some(vec![Draft::new(dense, reads, m * n)]);
     }

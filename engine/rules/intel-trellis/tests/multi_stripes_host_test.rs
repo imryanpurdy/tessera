@@ -144,15 +144,13 @@ fn multi_stripes_ocloc_gate() {
     ocloc_multi_gate();
 }
 
-/// Fast and `tweight` decoders agree on every served state.
-#[test]
-fn decoder_pair_exhaustive() {
-    let Some(out) = multi_host::decoder_sweep(false) else {
+/// Checks one sweep, `pairs` state pairs for each two-state book.
+fn check_sweep(full: bool, pairs: u64) {
+    let Some(out) = multi_host::decoder_sweep(false, full) else {
         return;
     };
-    let full = 1u64 << 32;
     for book in 0..=4u64 {
-        let n = if book < 2 { full } else { 1 << 20 };
+        let n = if book < 2 { pairs } else { 1 << 20 };
         let want = format!("book={book} inputs={n} bad=0");
         assert!(out.contains(&want), "{want}:\n{out}");
     }
@@ -160,10 +158,23 @@ fn decoder_pair_exhaustive() {
     assert!(out.contains("halves=48642 bad=0"), "{out}");
 }
 
+/// Fast and `tweight` decoders agree on every state, 64 partners each.
+#[test]
+fn decoder_pair_states() {
+    check_sweep(false, 1 << 23);
+}
+
+/// The same over all 2^32 state pairs.
+#[test]
+#[ignore = "over a minute of host CPU, selected separately"]
+fn decoder_pair_exhaustive() {
+    check_sweep(true, 1 << 32);
+}
+
 /// The sweep sees one weight moved by one ulp.
 #[test]
 fn decoder_pair_control() {
-    let Some(out) = multi_host::decoder_sweep(true) else {
+    let Some(out) = multi_host::decoder_sweep(true, false) else {
         return;
     };
     assert_eq!(out.matches(" bad=1\n").count(), 6, "{out}");
