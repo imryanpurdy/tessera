@@ -548,15 +548,15 @@ pub fn ocloc_multi_gate() {
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
-/// Every state each unsplit decode reads, both decoders. Two-state books pair
-/// each state with `OTHERS` partners, or with all of them under `SWEEP_FULL`.
+/// Every state each unsplit decode reads, both decoders.
 const SWEEP_C: &str = r#"
 #include <pthread.h>
 static uint g_book, g_tw1[65536];
 static unsigned long long g_bad[4];
 // The control moves one weight by one f32 ulp.
 static inline uint flip(uint a, uint b) { return SWEEP_CONTROL && a == 4097u && b == 77u; }
-// Partner states: one bit set, one bit clear, the ends, the control's, spread.
+// Partner states; `SWEEP_FULL` takes all 65536.
+// One bit set, one clear, ends, control, spread.
 #define OTHERS 64u
 static inline uint other(uint i) {
     if (i < 16u) return 1u << i;

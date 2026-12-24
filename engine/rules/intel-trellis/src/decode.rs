@@ -157,7 +157,7 @@ macro_rules! walk_kernel {
     };
 }
 
-/// A kernel from its `site`: own fields first, then the ones it copies.
+/// A kernel: own fields, then the ones its `site` gives.
 macro_rules! of_site {
     ($t:ident, $s:ident; $($own:ident),*; $($f:ident),*) => {
         $t { $($own,)* $($f: $s.$f,)* }
