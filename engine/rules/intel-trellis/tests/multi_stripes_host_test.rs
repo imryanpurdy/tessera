@@ -158,7 +158,7 @@ fn check_sweep(full: bool, pairs: u64) {
     assert!(out.contains("halves=48642 bad=0"), "{out}");
 }
 
-/// Fast and `tweight` decoders agree on every state, 64 partners each.
+/// Fast and `tweight` decoders agree, 64 partners per state.
 #[test]
 fn decoder_pair_states() {
     check_sweep(false, 1 << 23);
