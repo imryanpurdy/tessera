@@ -6,8 +6,8 @@ use tessera_graph::Order;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::kept::Layout;
 use tessera_lower::{
-    Arg, Backend, Draft, Extent, GUESS, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source,
-    Step, T, Tree,
+    Arg, Backend, Draft, Extent, GUESS, Kernel, Lanes, Launch, Load, Needs, Ops, Read, Shape,
+    Source, Step, T, Tree,
 };
 
 tessera_lower::knob_table! {
@@ -161,7 +161,7 @@ fn split_emits(_: &IntelListedSplit, form: &dyn Stored) -> bool {
 
 fn split_needs(s: &SplitSpec) -> Needs {
     Needs {
-        lanes: 0,
+        lanes: Lanes::Any,
         group_bytes: split_slm(s.warps),
         group_threads: s.warps * LANES,
         compiler: true,
@@ -247,7 +247,7 @@ fn merge_emits(k: &IntelListedMerge, form: &dyn Stored) -> bool {
 
 fn merge_needs() -> Needs {
     Needs {
-        lanes: 0,
+        lanes: Lanes::Any,
         group_bytes: MERGE_SLM,
         group_threads: MERGE_THREADS,
         compiler: true,
