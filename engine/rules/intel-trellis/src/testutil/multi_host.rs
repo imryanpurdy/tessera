@@ -548,13 +548,31 @@ pub fn ocloc_multi_gate() {
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
-/// Every state each unsplit decode reads, both decoders.
+/// Every state each unsplit decode reads, both decoders. Two-state books pair
+/// each state with `OTHERS` partners, or with all of them under `SWEEP_FULL`.
 const SWEEP_C: &str = r#"
 #include <pthread.h>
 static uint g_book, g_tw1[65536];
 static unsigned long long g_bad[4];
 // The control moves one weight by one f32 ulp.
 static inline uint flip(uint a, uint b) { return SWEEP_CONTROL && a == 4097u && b == 77u; }
+// Partner states: one bit set, one bit clear, the ends, the control's, spread.
+#define OTHERS 64u
+static inline uint other(uint i) {
+    if (i < 16u) return 1u << i;
+    if (i < 32u) return 0xFFFFu ^ (1u << (i - 16u));
+    if (i < 34u) return i == 32u ? 0u : 0xFFFFu;
+    return i == 34u ? 4097u : (i * 40503u) & 0xFFFFu;
+}
+static unsigned long long few_states(uint book) {
+    unsigned long long bad = 0;
+    for (uint i = 0u; i < OTHERS; i++)
+        for (uint a = 0u, o = other(i); a < 65536u; a++) {
+            bad += as_uint(tweight_pair(a, o, book).s0) != as_uint(tweight(a, 0u, book));
+            bad += (as_uint(tweight_pair(o, a, book).s1) ^ flip(o, a)) != as_uint(tweight(a, 1u, book));
+        }
+    return bad;
+}
 static void *two_states(void *arg) {
     uint t = (uint)(unsigned long)arg; unsigned long long bad = 0;
     for (uint a = t; a < 65536u; a += 4u) {
@@ -569,7 +587,10 @@ static void *two_states(void *arg) {
 int main(void) {
     for (uint book = 0u; book <= 4u; book++) {
         unsigned long long bad = 0, seen = 0;
-        if (book == BOOK_MCG || book == BOOK_MUL1) {
+        if ((book == BOOK_MCG || book == BOOK_MUL1) && !SWEEP_FULL) {
+            bad = few_states(book);
+            seen = 2ull * OTHERS * 65536u;
+        } else if (book == BOOK_MCG || book == BOOK_MUL1) {
             g_book = book; pthread_t th[4];
             for (uint b = 0u; b < 65536u; b++) g_tw1[b] = as_uint(tweight(b, 1u, book));
             for (unsigned long t = 0; t < 4; t++) pthread_create(&th[t], NULL, two_states, (void *)t);
@@ -613,14 +634,15 @@ int main(void) {
 "#;
 
 /// Runs the decoder sweep, `None` without clang.
-pub fn decoder_sweep(control: bool) -> Option<String> {
-    let tag = format!("decoder-sweep-{}", u8::from(control));
+pub fn decoder_sweep(control: bool, full: bool) -> Option<String> {
+    let tag = format!("decoder-sweep-{}{}", u8::from(control), u8::from(full));
     if !clang_ready(&tag) {
         return None;
     }
     let text = format!(
-        "#define SWEEP_CONTROL {}u\n#define TRELLIS_PAIR_DECODE 1u\n{HOST_HEAD}{}{HOST_SHIM}{}{SWEEP_C}",
+        "#define SWEEP_CONTROL {}u\n#define SWEEP_FULL {}u\n#define TRELLIS_PAIR_DECODE 1u\n{HOST_HEAD}{}{HOST_SHIM}{}{SWEEP_C}",
         u8::from(control),
+        u8::from(full),
         super::FIBER_WALK,
         host_c(COMMON)
     );
