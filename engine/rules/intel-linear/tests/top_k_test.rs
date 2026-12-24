@@ -1,4 +1,4 @@
-//! The one-thread top-k on `0xe223`.
+//! The SIMD32 top-k on `0xe223`.
 
 use tessera_gpukit::testing;
 use tessera_intel_linear::testutil::top_k::{compile_gate, device_parity, host_parity, plan_gate};

@@ -1,9 +1,9 @@
-//! Intel Xe2 top-k of narrow rows, one thread a row.
+//! Intel Xe2 top-k of narrow rows, one SIMD32 thread each.
 
 use tessera_lower::form::bf16_flag;
 use tessera_lower::{
-    Backend, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree, load_key,
-    plan_target, sites,
+    Backend, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Tree,
+    load_key, plan_target, sites,
 };
 
 const KERNEL: &str = include_str!("top_k.kernel");
@@ -61,11 +61,22 @@ fn top_launches(t: &IntelTopK, step: &Step) -> Vec<Launch> {
 
 fn top_load(t: &IntelTopK, _: usize) -> Option<Load> {
     let word = if t.bf16 { 2 } else { 4 };
+    // One pass fills the slots, then one a pick.
+    let passes = (1 + t.k) as f64;
+    let trips = passes * SLOTS as f64;
     Some(Load {
         threads: t.rows * LANES,
         group: LANES,
-        // One pass reads the keys, then one a pick.
-        trips: (SLOTS * (1 + t.k)) as f64,
+        trips,
+        // A slot: two compares, two selects, a maximum, its index.
+        trip: Ops {
+            int: 6.0,
+            // The first pass loads, in one overlapping burst.
+            loads: 1.0 / passes,
+            fresh: 1.0 / trips,
+            width: word as f64,
+            ..Ops::default()
+        },
         reads: vec![(word * t.rows * t.width) as f64],
         written: (4 * t.rows * t.k) as f64,
         flight: LANES as f64,

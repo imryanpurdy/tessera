@@ -1,4 +1,4 @@
-//! The one-thread top-k against the generic `top_k`.
+//! The SIMD32 top-k against the generic `top_k`.
 
 use std::process::Command;
 use std::time::Instant;
@@ -77,6 +77,7 @@ pub fn plan_gate() {
     // SAFETY: each test runs in its own process.
     unsafe { std::env::set_var(KILL, "1") };
     generic(ROUTER, "0xe223");
+    unsafe { std::env::remove_var(KILL) };
 }
 
 /// Built-ins of both kernels. A pthread stands for a lane.
