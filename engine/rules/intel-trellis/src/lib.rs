@@ -5,6 +5,8 @@ mod mix;
 mod moe_decode;
 #[cfg(test)]
 mod narrow_test;
+#[cfg(test)]
+mod pair_decode_test;
 mod picked;
 #[cfg(test)]
 mod plan_test;
