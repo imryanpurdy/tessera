@@ -1,7 +1,7 @@
 //! Per-slot recurrent checkpoints for stateful prefix reuse.
 
-use crate::kept::{FIRST_BUCKET, Kept, PROMPT_END};
-use crate::{Error, ExactAdopt, Head, Hooks, SnapTrack};
+use crate::kept::{FIRST_BUCKET, Kept, PROMPT_END, Worth};
+use crate::{ColdCuts, Error, ExactAdopt, Head, Hooks, SnapTrack};
 use tessera_engine_comm::{Reader, Writer};
 use tessera_kv::{PageCopy, RunId};
 
@@ -13,9 +13,12 @@ pub(crate) struct ExactSlot {
     pub(crate) run: RunId,
     pub(crate) tail: Vec<u128>,
     pub(crate) snaps: Vec<(usize, u32)>,
+    /// Tokens of the prompt, the answer behind them.
+    pub(crate) asked: usize,
     pub(crate) kept_at: u64,
     pub(crate) floor: usize,
     pub(crate) yoco_floor: usize,
+    pub(crate) worth: Worth,
 }
 
 impl ExactSlot {
@@ -23,44 +26,57 @@ impl ExactSlot {
     pub(crate) fn clean_tail(&self, drop: usize) -> bool {
         self.tail.len().saturating_sub(drop) >= self.yoco_floor
     }
+
+    /// Whether `prompt` goes on behind this whole prompt.
+    fn leads(&self, prompt: &[u128]) -> bool {
+        // A prompt that nobody noted leads none.
+        let own = self.tail.get(..self.asked).filter(|own| !own.is_empty());
+        prompt.len() > self.asked && own.is_some_and(|own| prompt.starts_with(own))
+    }
 }
 
-/// Longest prefix within `limit` plus `drop` tokens. Tail wins ties.
+/// Longest prefix within `limit` plus `past`, maybe only at `cuts`.
 pub(crate) fn match_exact(
     entry: &ExactSlot,
     prompt: &[u128],
     limit: usize,
-    drop: usize,
-    stride: usize,
+    (drop, past): (usize, usize),
+    (stride, cuts): (usize, ColdCuts),
 ) -> Option<(usize, Option<u32>)> {
+    let any = cuts.chunk == 0 || entry.leads(prompt);
+    let fits = |p: usize| any || cuts.at(p, prompt.len());
     let mut best: Option<(usize, Option<u32>)> = None;
     let len = entry.tail.len().saturating_sub(drop);
-    if len > 0 && len <= limit && entry.clean_tail(drop) && prompt.starts_with(&entry.tail) {
+    let clean = len > 0 && len <= limit && entry.clean_tail(drop);
+    if clean && fits(len) && prompt.starts_with(&entry.tail[..len + past]) {
         best = Some((len, None));
     }
     if stride > 0 {
         let cap = entry
             .tail
             .len()
+            .min(len + past)
             .min(prompt.len())
-            .min(limit.saturating_add(drop));
+            .min(limit.saturating_add(past));
         let mut lcp = 0;
         while lcp < cap && entry.tail[lcp] == prompt[lcp] {
             lcp += 1;
         }
         let p = lcp
-            .saturating_sub(drop)
+            .saturating_sub(past)
             .checked_div(stride)
             .map_or(0, |q| q * stride);
         let floor = entry.floor.max(entry.yoco_floor);
-        if p >= crate::EXACT_TAIL_SPLIT && p >= floor && best.is_none_or(|(b, _)| p > b) {
+        let far = p >= crate::EXACT_TAIL_SPLIT.max(floor);
+        if far && fits(p) && best.is_none_or(|(b, _)| p > b) {
             best = Some((p, None));
         }
     }
     for &(p, id) in &entry.snaps {
         if p <= limit
+            && fits(p)
             && p + drop <= entry.tail.len()
-            && prompt.starts_with(&entry.tail[..p + drop])
+            && prompt.starts_with(&entry.tail[..p + past])
             && best.is_none_or(|(b, bs)| (p, false) > (b, bs.is_none()))
         {
             best = Some((p, Some(id)));
@@ -84,6 +100,22 @@ impl ExactAdopt {
 }
 
 impl Kept {
+    /// Lets prompts differ in the token right past exact rows.
+    pub fn set_loose(&mut self, on: bool) {
+        self.loose = on;
+    }
+
+    /// Where a cold read cuts the prompt that comes next.
+    pub fn set_cuts(&mut self, cuts: ColdCuts) -> &mut Self {
+        self.cuts = cuts;
+        self
+    }
+
+    /// Rows a finish drops, and tokens behind that must match.
+    pub(crate) fn shift(&self, drop: usize) -> (usize, usize) {
+        (drop, usize::from(!self.loose) * drop)
+    }
+
     /// Host snapshot IDs `slot`'s kept exact tail reads.
     pub fn snap_ids(&self, slot: u32) -> Vec<u32> {
         let tail = self.exact[slot as usize].as_ref();
@@ -97,15 +129,21 @@ impl Kept {
         tail
     }
 
-    /// Returns idle slots of taken or evicted tails.
-    pub fn take_gone(&mut self) -> Vec<u32> {
-        let mut gone = std::mem::take(&mut self.gone);
-        for (slot, tail) in self.exact.iter_mut().enumerate() {
-            if tail.as_ref().is_some_and(|e| !self.pool.is_retained(e.run)) {
-                *tail = None;
-                gone.push(slot as u32);
+    /// Drops tails whose rows the pool gave to others.
+    pub(crate) fn drop_evicted(&mut self) {
+        for slot in 0..self.exact.len() {
+            let evicted = |e: &mut ExactSlot| !self.pool.is_retained(e.run);
+            if let Some(tail) = self.exact[slot].take_if(evicted) {
+                self.lose(&tail, 0);
+                self.gone.push(slot as u32);
             }
         }
+    }
+
+    /// Returns idle slots of taken or evicted tails.
+    pub fn take_gone(&mut self) -> Vec<u32> {
+        self.drop_evicted();
+        let mut gone = std::mem::take(&mut self.gone);
         // A slot in use again owns its landmarks.
         gone.retain(|&s| self.runs[s as usize].is_none() && self.exact[s as usize].is_none());
         gone.sort_unstable();
@@ -265,7 +303,8 @@ impl SlotSnaps {
         if !on || end == 0 {
             return Ok(());
         }
-        let id = track.pick_or_force(end, n, forced);
+        let last = crate::last_rows(|kernel, name| target.knob(kernel, name));
+        let id = track.pick_cut((end, n), last, forced);
         let saved = if forced {
             target.copy_state(slot, id, true).unwrap_or(false)
         } else {

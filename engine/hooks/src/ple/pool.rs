@@ -845,6 +845,17 @@ impl super::PleStore {
         own: Option<(usize, usize)>,
         inv: Option<&[u32]>,
     ) -> io::Result<tessera_interp::Tensor> {
+        self.fill_lent(rows, filled, (own, inv), &mut super::fill::no_loan)
+    }
+
+    /// As `fill_owned_inv`, into memory from `lend` if there is.
+    pub fn fill_lent(
+        &mut self,
+        rows: &[crate::Row],
+        filled: usize,
+        (own, inv): (Option<(usize, usize)>, Option<&[u32]>),
+        lend: super::Lend<'_>,
+    ) -> io::Result<tessera_interp::Tensor> {
         if !super::valid_inv(rows.len(), Some(filled), inv) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -860,7 +871,7 @@ impl super::PleStore {
         }
         self.state
             .reclaim(self.bg.as_ref())
-            .fill(rows, filled, own, inv)
+            .fill(rows, filled, own, inv, lend)
     }
 
     /// Warms cache entries for owned `rows` without mutating history.

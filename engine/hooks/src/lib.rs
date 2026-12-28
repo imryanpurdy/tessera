@@ -21,6 +21,9 @@ pub mod kept;
 #[cfg(test)]
 mod kept_test;
 pub mod lanes;
+mod line;
+#[cfg(test)]
+mod line_test;
 pub mod live;
 pub mod marks;
 mod place;
@@ -35,6 +38,9 @@ mod rank_wire_test;
 pub mod sample;
 #[cfg(test)]
 mod sample_test;
+mod slicing;
+#[cfg(test)]
+mod slicing_test;
 mod slot_snaps;
 #[cfg(test)]
 mod slot_snaps_test;
@@ -45,8 +51,8 @@ pub mod visual;
 mod yoco;
 
 pub use buckets::{
-    context_bucket, mtp_buckets, mtp_row_bucket, pad_cut, prefill_len, prompt_tail_split,
-    row_bucket, split_len,
+    ColdCuts, context_bucket, cut_start, last_rows, mtp_buckets, mtp_row_bucket, pad_cut,
+    prefill_len, prompt_tail_split, row_bucket, share_rows, slot_cut, split_len,
 };
 pub use coalesce::{
     CoalesceCfg, CoalesceCuts, CoalesceLeader, coalesce_len, pick_waiting, take_cut, trim_slot_rows,
@@ -57,21 +63,23 @@ pub use kept::{
     EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, ExactAdopt, Kept, KeptGrowSnapshot, SnapTrack,
 };
 pub use lanes::{Lanes, LanesSnapshot};
+pub use line::Line;
 pub use live::{Live, LiveBatch, LiveDf, LiveId, LiveMark, check_live_input};
 pub use marks::{Marks, mark_len};
 pub use place::{
-    Place, open_rank, own_shared, own_unshard_elems, resolve_activations, resolve_engine,
-    stored_device,
+    Place, open_rank, own_whole, resolve_activations, resolve_engine, shard_settings, stored_device,
 };
 pub use ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable, TrellisScales};
 pub use sample::{PhaseState, Sampler, ThinkLimit, ThinkPhase, Thought, TokenSeq};
+pub use slicing::{Slicing, cut_settings};
 pub use slot_snaps::{
-    SlotSnaps, StateOp, check_launch_head, decode_head, decode_launch, decode_state_frame,
-    encode_head, encode_launch, encode_state_frame, release_snaps, snap_need, state_ops_fit,
+    SlotSnaps, StateOp, ToldLaunch, check_launch_head, decode_head, decode_launch,
+    decode_state_frame, encode_head, encode_launch, encode_state_frame, release_snaps, snap_need,
+    state_ops_fit,
 };
 pub use taps::{
-    Pick, TapsBuf, TapsIn, TapsSlice, VerifyOut, VerifyRows, copy_pad_rows, read_cols_at,
-    read_dev_cols, read_tap_row, split_taps,
+    LogitsAsked, Pick, TapsBuf, TapsIn, TapsSlice, VerifyOut, VerifyRows, copy_pad_rows,
+    read_cols_at, read_dev_cols, read_tap_row, split_taps,
 };
 pub use visual::{VisualPrompt, VisualSpan, match_key};
 pub use yoco::yoco_tail_split;
@@ -132,6 +140,9 @@ pub struct Request {
     /// Think block phase markers for phase-aware sampling.
     #[serde(default)]
     pub think_phase: Option<ThinkPhase>,
+    /// Id that opens a tool call in the answer.
+    #[serde(default)]
+    pub call: Option<u32>,
     /// Set when the caller no longer wants this answer.
     #[serde(skip)]
     pub cancel: Option<Cancel>,
@@ -244,6 +255,7 @@ impl Request {
                 .as_slice(),
         );
         w.u32s(self.prompt_logprobs.map(|n| n as u32).as_slice());
+        w.u32s(self.call.as_slice());
         self.sampling.encode(w);
     }
 
@@ -289,6 +301,7 @@ impl Request {
         };
         let logprobs = opt(r.u32s()?)?;
         let prompt_logprobs = opt(r.u32s()?)?;
+        let call = opt(r.u32s()?)?.map(|id| id as u32);
         Some(Self {
             max_tokens,
             min_tokens,
@@ -298,6 +311,7 @@ impl Request {
             think_phase,
             logprobs,
             prompt_logprobs,
+            call,
             sampling: sample::Sampling::decode(r)?,
             ..Self::default()
         })
@@ -527,6 +541,10 @@ pub trait Hooks {
     fn draft_vocab_cap(&self) -> Option<usize> {
         None
     }
+    /// Token ids of a shorter draft head's rows, if any.
+    fn draft_ids(&self) -> Option<&Arc<[u32]>> {
+        None
+    }
     /// Vocabulary width of the full entry logits output, if present.
     fn vocab_width(&self) -> Option<usize> {
         None
@@ -559,6 +577,8 @@ pub trait Hooks {
     ) -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
         Err(Error::Taps)
     }
+    /// Tells how many rows the next check may feed.
+    fn expect_check(&mut self, _rows: usize) {}
     /// Routed `(experts, top_k)` for MoE targets, if any.
     fn moe_shape(&self) -> Option<(usize, usize)> {
         None
@@ -569,6 +589,12 @@ pub trait Hooks {
     }
     /// Swaps runtime knobs without relowering plans.
     fn set_knobs(&mut self, _knobs: &tessera_lower::Knobs) {}
+    /// Post-submit flush hook attached to the runner, if any.
+    fn answer_flusher(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        None
+    }
+    /// Flushes any deferred answer stream immediately.
+    fn flush_answers(&self) {}
     /// This engine's rank, when launches cross ranks.
     fn rank(&self) -> Option<u32>;
     /// The page table, when kept rows are paged.
@@ -728,6 +754,12 @@ pub trait Hooks {
     fn warm_ple(&mut self, _rows: Vec<Row>) {}
     /// Local launch returning only taps without the head.
     fn step_taps_only(&mut self, rows: &[Row]) -> Result<TapsBuf, Error>;
+    /// Slices for a piece of `rows`, equal on every rank.
+    fn piece_slices(&mut self, rows: usize, by: Slicing) -> Result<usize, Error> {
+        Ok(by.slices(rows, 0))
+    }
+    /// Logs once why a piece of `rows` ran whole.
+    fn whole_piece(&mut self, _rows: usize, _why: &'static str) {}
     /// Starts a sliced tap prefill, or finishes in one step.
     fn start_slice(&mut self, rows: &[Row], _slices: usize) -> Result<TapsSlice, Error> {
         self.step_taps_only(rows).map(TapsSlice::Done)
@@ -824,6 +856,26 @@ pub trait Hooks {
         taps: bool,
         peek: bool,
     ) -> Result<(Vec<f32>, usize, Option<TapsBuf>), Error>;
+    /// Reads the first `picks` as `asks` need, one each.
+    fn logits_asked(
+        &mut self,
+        rows: &[Row],
+        picks: &[u32],
+        asks: &[sample::Ask],
+        (taps, peek): (bool, bool),
+    ) -> Result<LogitsAsked, Error> {
+        let (all, vocab, taps) = self.logits_local(rows, picks, taps, peek)?;
+        let reads = sample::RowRead::whole(&all, vocab, asks.len());
+        Ok((reads, vocab, taps))
+    }
+    /// Reads logits rows as far as asked, where it can.
+    fn row_cut(&mut self) -> Option<&mut dyn tessera_run::RowCut> {
+        None
+    }
+    /// Whether its last launch may still run.
+    fn runs_ahead(&self) -> bool {
+        false
+    }
     /// Remaining rows in `slot`'s bounded frame before compaction.
     fn bounded_chunk_cap(&self, _slot: u32) -> Option<usize> {
         None
@@ -890,12 +942,8 @@ pub trait Hooks {
 
 /// Pads each non-empty candidate list to power-of-two width `k`.
 pub fn pad_candidates(lists: &[Vec<u32>]) -> (Vec<u32>, usize) {
-    let k = lists
-        .iter()
-        .map(Vec::len)
-        .max()
-        .unwrap_or(1)
-        .next_power_of_two();
+    let k = lists.iter().map(Vec::len).max().unwrap_or(1);
+    let k = k.next_power_of_two();
     let mut flat = Vec::with_capacity(lists.len() * k);
     for list in lists {
         // Repeats of the first id never win over it.

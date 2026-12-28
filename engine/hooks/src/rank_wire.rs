@@ -64,19 +64,20 @@ pub fn exchange_or_abort(control: &mut dyn Transport, part: &[u8]) -> Result<Vec
         .ok_or(Error::Wire)
 }
 
-/// Encodes one rank's owned-attention vote and unified-RAM need.
-pub fn encode_owned_vote(used: bool, min: usize, host: u64, need: u64) -> [u8; 21] {
+/// Encodes one rank's most whole weights and unified-RAM need.
+pub fn encode_owned_vote(level: usize, min: usize, host: u64, need: u64) -> [u8; 21] {
     let mut msg = [0u8; 21];
-    msg[0] = u8::from(used);
+    msg[0] = level as u8;
     msg[1..5].copy_from_slice(&u32::try_from(min).unwrap_or(u32::MAX).to_le_bytes());
     msg[5..13].copy_from_slice(&host.to_le_bytes());
     msg[13..21].copy_from_slice(&need.to_le_bytes());
     msg
 }
 
-/// Reduces owned-attention votes into `(all_attn, agreed_min, any_shared, fit)`.
-pub fn merge_owned_votes(votes: &[Vec<u8>], host: u64) -> (bool, usize, bool, bool) {
-    let all_attn = votes.iter().all(|v| v.first().copied() == Some(1));
+/// Reduces owned votes into `(level, agreed_min, any_shared, fit)`.
+pub fn merge_owned_votes(votes: &[Vec<u8>], host: u64) -> (usize, usize, bool, bool) {
+    let levels = votes.iter().map(|v| v.first().copied().unwrap_or(0));
+    let level = usize::from(levels.min().unwrap_or(0));
     let (mut agreed, mut zero_min) = (0usize, false);
     let (mut shared, mut peers, mut sum) = (false, 0usize, 0u64);
     let mut seen = std::collections::HashSet::new();
@@ -111,7 +112,7 @@ pub fn merge_owned_votes(votes: &[Vec<u8>], host: u64) -> (bool, usize, bool, bo
     } else {
         true
     };
-    (all_attn, agreed, shared, fit)
+    (level, agreed, shared, fit)
 }
 
 /// Wire order of KV move kinds.
@@ -209,8 +210,42 @@ pub fn decode_visual(bytes: &[u8]) -> Option<(u32, Option<VisualPrompt>)> {
     ))
 }
 
+/// A knob, this rank's value, and the plain default.
+pub type Setting = (&'static str, u64, u64);
+
+/// A loaded rank's guard, then its settings unless all plain.
+pub fn encode_ready(g: &Graph, mine: &[Setting]) -> Vec<u8> {
+    let set = mine.iter().any(|(_, value, plain)| value != plain);
+    let values = mine.iter().filter(|_| set);
+    let words = values.flat_map(|(_, value, _)| value.to_le_bytes());
+    guard_fingerprint(g).into_iter().chain(words).collect()
+}
+
+/// Fails alike on every rank when guards or settings differ.
+pub fn check_ready(said: &[Vec<u8>], mine: &[Setting]) -> Result<(), Error> {
+    let Some(rank) = said.iter().position(|other| *other != said[0]) else {
+        return Ok(());
+    };
+    let words = |v: &[u8]| -> Vec<u64> {
+        let (words, _) = v.as_chunks::<8>();
+        let unsaid = mine.iter().skip(words.len().saturating_sub(1));
+        let words = words.iter().map(|w| u64::from_le_bytes(*w));
+        words.chain(unsaid.map(|(.., plain)| *plain)).collect()
+    };
+    let (a, b) = (words(&said[0]), words(&said[rank]));
+    let mut pairs = mine.iter().zip(a.iter().zip(&b).skip(1));
+    let what = match pairs.find(|(_, (a, b))| a != b) {
+        _ if a.first() != b.first() => "router guard configuration differs across ranks".into(),
+        Some(((name, ..), (a, b))) => format!(
+            "{name} is {a} on rank 0 and {b} on rank {rank}. Start every rank with one value"
+        ),
+        None => format!("rank {rank} has other shard settings than rank 0"),
+    };
+    Err(RunError::fatal(&what, RunError::Inconsistent).into())
+}
+
 /// Fingerprints router-guard table digest, weights, and BOS shifts.
-pub fn guard_fingerprint(g: &Graph) -> [u8; 8] {
+fn guard_fingerprint(g: &Graph) -> [u8; 8] {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |bytes: &[u8]| {
         for &b in bytes {

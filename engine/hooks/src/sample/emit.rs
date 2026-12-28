@@ -3,7 +3,7 @@
 use super::take;
 use crate::{Event, Reason, Request, Sink, TokenLogprob};
 
-/// Emits tokens with `lps`. Returns stop reason and delivered count.
+/// Emits tokens with `lps`. Gives stop reason and sent count.
 pub fn commit_tokens(
     request: &Request,
     emitted: &mut usize,
@@ -28,7 +28,7 @@ pub fn commit_tokens(
     (done, sent)
 }
 
-/// Emits one token without `Event::Done`. Adds delivered tokens to `sent`.
+/// Emits one token without `Event::Done`. `sent` counts refused ones.
 #[inline]
 pub fn emit_token(
     request: &Request,
@@ -47,9 +47,8 @@ pub fn emit_token(
             return true;
         };
         tessera_engine_settings::metrics::MADE.add(1);
-        let lp_ok = lp.is_none_or(|e| cb(Event::Logprob(e)));
-        *sent += usize::from(lp_ok);
-        if !(lp_ok && cb(Event::Token(id))) {
+        *sent += 1;
+        if !(lp.is_none_or(|e| cb(Event::Logprob(e))) && cb(Event::Token(id))) {
             *cancelled = true;
             let _ = cb(Event::Done(Reason::Stop));
         }

@@ -4,7 +4,7 @@
 mod test;
 
 use crate::kept::{ExactAdopt, FIRST_BUCKET, Kept, PROMPT_END, SnapTrack, TAG};
-use crate::{Request, Row};
+use crate::{ColdCuts, Request, Row};
 use std::collections::VecDeque;
 use std::ops::{Index, IndexMut};
 
@@ -125,6 +125,7 @@ pub struct CoalesceCfg {
     pub stateful: bool,
     pub pregrow: bool,
     visual_reuse: bool,
+    cuts: ColdCuts,
 }
 
 impl CoalesceCfg {
@@ -137,6 +138,7 @@ impl CoalesceCfg {
             stateful,
             pregrow: true,
             visual_reuse: false,
+            cuts: ColdCuts::default(),
         }
     }
 
@@ -149,6 +151,12 @@ impl CoalesceCfg {
     /// Enables visual matches on drivers that retain visual keys.
     pub fn with_visual_reuse(mut self, enabled: bool) -> Self {
         self.visual_reuse = enabled;
+        self
+    }
+
+    /// Leaves out kept states between the ends of cold pieces.
+    pub fn with_cuts(mut self, cuts: ColdCuts) -> Self {
+        self.cuts = cuts;
         self
     }
 
@@ -203,6 +211,8 @@ pub fn pick_waiting<S>(
                 0,
             );
         };
+        let forced = req.is_guided();
+        k.set_cuts(ColdCuts { forced, ..cfg.cuts });
         let can = cfg.can_coalesce && plain;
         let pool = k.totals().pool;
         match place_coalesce(
@@ -218,7 +228,10 @@ pub fn pick_waiting<S>(
                 let most = cuts.most;
                 add_cut(&mut cuts[slot as usize], target, most);
             }
-            PlaceResult::Adopt(ad) => return (Some((idx, ad, limit)), 0),
+            PlaceResult::Adopt(ad) => {
+                k.asked(ad.slot, req);
+                return (Some((idx, ad, limit)), 0);
+            }
             PlaceResult::Grow(need) => return (None, need),
             PlaceResult::Full => return (None, 0),
         }
@@ -531,12 +544,12 @@ impl SnapTrack {
             .map(|&(_, id)| id)
     }
 
-    /// Picks a checkpoint ID, forcing a host landmark when `forced`.
-    pub fn pick_or_force(&mut self, end: usize, prompt_len: usize, forced: bool) -> u32 {
+    /// Picks a checkpoint ID, a host landmark when `forced`.
+    pub fn pick_cut(&mut self, (end, n): (usize, usize), last: usize, forced: bool) -> u32 {
         if forced {
             self.next_landmark_at(Some(end))
         } else {
-            self.pick_id(end, prompt_len)
+            self.pick_id(end, n, last)
         }
     }
 }

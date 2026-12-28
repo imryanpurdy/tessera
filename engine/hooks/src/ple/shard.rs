@@ -1,5 +1,6 @@
 //! Row-owned and head-sharded PLE feeds across ranks.
 
+use super::fill::no_loan;
 use std::io;
 use tessera_graph::{Graph, NodeId, Op, Stage};
 use tessera_mem::Tensor;
@@ -394,14 +395,16 @@ fn exchange_peer_scales<E>(
 }
 
 impl super::PleInner {
-    pub(super) fn begin_fill_vec_impl(
+    /// Looks `rows` up and writes what is in memory to `out`.
+    pub(super) fn begin_fill(
         &mut self,
         rows: &[crate::Row],
         filled: usize,
         own: Option<(usize, usize)>,
         inv: Option<&[u32]>,
         shard: Option<(usize, usize)>,
-    ) -> io::Result<Vec<f32>> {
+        out: &mut [f32],
+    ) -> io::Result<()> {
         if !super::valid_inv(rows.len(), Some(filled), inv) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -410,8 +413,12 @@ impl super::PleInner {
         }
         let width = shard.map_or(self.embed_dim, |(_, w)| self.embed_dim / w);
         let (base, out_rows) = own.map_or((0, filled), |(lo, hi)| (lo, hi - lo));
-        let mut out = vec![0.0f32; out_rows * width];
+        // Places that no row or padding reaches.
+        if rows.is_empty() || (inv.is_some() && rows.len() < filled) {
+            out.fill(0.0);
+        }
         self.prep_jobs();
+        // Repeats count only within one launch.
         self.prev_pos.fill(u32::MAX);
         self.repeat_buf.clear();
         self.repeat_buf.resize(rows.len(), None);
@@ -460,23 +467,22 @@ impl super::PleInner {
                 (self.prev_pos[s], self.last_slot_buf[s]) = (u32::MAX, None);
             }
         }
-        for (table, jobs) in self.tables.iter_mut().zip(&self.jobs) {
-            table.prepare(jobs, Some(&mut out));
-        }
-        Ok(out)
+        self.prepare_all(out);
+        Ok(())
     }
 
-    pub(super) fn finish_fill_vec_impl(
+    /// Reads the rest, then copies repeats and pads the tail.
+    pub(super) fn finish_fill(
         &mut self,
-        mut out: Vec<f32>,
+        out: &mut [f32],
         (used, filled): (usize, usize),
         own: Option<(usize, usize)>,
         inv: Option<&[u32]>,
         shard: Option<(usize, usize)>,
-    ) -> io::Result<Vec<f32>> {
+    ) -> io::Result<()> {
         let width = shard.map_or(self.embed_dim, |(_, w)| self.embed_dim / w);
         let base = own.map_or(0, |(lo, _)| lo);
-        self.run_spans(Some(&mut out))?;
+        self.run_spans(Some(out))?;
         for (r, &src_d) in self.repeat_buf.iter().enumerate() {
             if let Some(src_d) = src_d {
                 let dst = inv.map_or(r, |v| v[r] as usize);
@@ -489,9 +495,9 @@ impl super::PleInner {
             }
         }
         if inv.is_none() {
-            super::format::pad_tail(&mut out, used, filled, width, own);
+            super::format::pad_tail(out, used, filled, width, own);
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -518,10 +524,10 @@ impl super::PleStore {
         if !self.has_sharded_scales(world) {
             return match prefetched {
                 Some(res) => Ok(res?),
-                None => Ok(self
-                    .state
-                    .reclaim(self.bg.as_ref())
-                    .fill(rows, filled, own, inv)?),
+                None => {
+                    let inner = self.state.reclaim(self.bg.as_ref());
+                    Ok(inner.fill(rows, filled, own, inv, &mut no_loan)?)
+                }
             };
         }
         let inner = self.state.reclaim(self.bg.as_ref());
@@ -529,10 +535,12 @@ impl super::PleStore {
             .tables
             .iter()
             .all(|t| t.scale_bytes == 0 || t.scale_cache.is_some());
+        let (width, out_rows) = (inner.embed_dim, own.map_or(filled, |(lo, hi)| hi - lo));
         let (mut prep_out, mut prep_err, mut plan) = (None, None, RemoteScalePlan::empty(world));
         if prefetched.is_none() {
-            match inner.begin_fill_vec(rows, filled, own, inv, None) {
-                Ok(out) => {
+            let mut out = vec![0.0f32; out_rows * width];
+            match inner.begin_fill(rows, filled, own, inv, None, &mut out) {
+                Ok(()) => {
                     plan = collect_remote_scales(inner, rank, world);
                     prep_out = Some(out);
                 }
@@ -561,11 +569,10 @@ impl super::PleStore {
         if let Some(res) = prefetched {
             return Ok(res?);
         }
-        let Some(prep_out) = prep_out else {
+        let Some(mut out) = prep_out else {
             return Err(io::Error::other("missing prepared PLE output").into());
         };
-        let out = inner.finish_fill_vec(prep_out, (rows.len(), filled), own, inv, None)?;
-        let (width, out_rows) = (inner.embed_dim, own.map_or(filled, |(lo, hi)| hi - lo));
+        inner.finish_fill(&mut out, (rows.len(), filled), own, inv, None)?;
         Ok(Tensor::f32(vec![out_rows, width], out))
     }
 

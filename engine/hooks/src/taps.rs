@@ -1,6 +1,6 @@
 //! Tapped states on device or host.
 
-use crate::sample::Sampler;
+use crate::sample::{Ask, RowRead, Sampler};
 use crate::{Allowed, Error, Request};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -8,12 +8,17 @@ use tessera_run::{Drawn, NO_DRAFT, Run, SampleRow, VerifyRow};
 
 pub use tessera_run::{TapsBuf, TapsIn};
 
-/// A verify row's pick: device top 1, logits or draw.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Rows read as asked, the vocabulary, and taps on request.
+pub type LogitsAsked = (Vec<RowRead>, usize, Option<TapsBuf>);
+
+/// A verify row's pick: top 1, logits, draw or cut.
+#[derive(Clone, Debug, PartialEq)]
 pub enum Pick {
     Top,
     Host,
     Draw(VerifyRow),
+    /// The host draws from what the ask reads.
+    Cut(Ask),
 }
 
 impl Pick {
@@ -59,6 +64,39 @@ impl Pick {
         matches!(self, Pick::Host) || (!drew && matches!(self, Pick::Draw(_)))
     }
 
+    /// The row's needs of its logits.
+    pub fn ask(&self) -> &Ask {
+        match self {
+            Pick::Top => &Ask::TOP,
+            Pick::Cut(ask) => ask,
+            Pick::Host | Pick::Draw(_) => &Ask::WHOLE,
+        }
+    }
+
+    /// `picks` with each top 1 cut from its logits.
+    pub fn without_top(picks: &[Pick]) -> Vec<Pick> {
+        let own = |p: &Pick| match p {
+            Pick::Top => Pick::Cut(Ask::TOP),
+            _ => p.clone(),
+        };
+        picks.iter().map(own).collect()
+    }
+
+    /// Whether any of `picks` reads as far as it asks.
+    pub fn cuts(picks: &[Pick]) -> bool {
+        picks.iter().any(|p| matches!(p, Pick::Cut(_)))
+    }
+
+    /// Rows read one by one: cuts, and host rows beside.
+    pub fn apart(picks: &[Pick], drew: bool) -> Vec<(u32, &Ask)> {
+        let reads = |p: &Pick| matches!(p, Pick::Cut(_)) || p.host(drew);
+        let rows = (0u32..).zip(picks).filter(|(_, p)| reads(p));
+        match Self::cuts(picks) {
+            true => rows.map(|(row, p)| (row, p.ask())).collect(),
+            false => Vec::new(),
+        }
+    }
+
     /// The device draws of `picks`, in row order.
     pub fn draws(picks: &[Pick]) -> Vec<VerifyRow> {
         let draw = |p: &Pick| match p {
@@ -73,7 +111,7 @@ impl Pick {
         if picks.iter().any(|p| match p {
             Pick::Top => false,
             Pick::Draw(v) => !v.sample.temp.is_finite(),
-            Pick::Host => true,
+            Pick::Host | Pick::Cut(_) => true,
         }) {
             return None;
         }
@@ -111,6 +149,8 @@ pub enum VerifyOut {
         vocab: usize,
         lo: usize,
         drawn: Vec<Option<Drawn>>,
+        /// The rows behind the cut picks.
+        reads: Vec<Option<RowRead>>,
     },
 }
 
@@ -138,7 +178,25 @@ impl VerifyOut {
             vocab,
             lo,
             drawn,
+            reads: Vec::new(),
         }
+    }
+
+    /// Mixed outputs with `rows` read at the cut picks.
+    pub fn with_reads(mut self, rows: Vec<Option<RowRead>>) -> Self {
+        if let Self::Mixed { reads, .. } = &mut self {
+            *reads = rows;
+        }
+        self
+    }
+
+    /// Takes `n` rows from `off`, if read as asked.
+    pub fn take_reads(&mut self, off: usize, n: usize) -> Option<(Vec<RowRead>, usize)> {
+        let Self::Mixed { reads, vocab, .. } = self else {
+            return None;
+        };
+        let rows = reads.get_mut(off..off + n)?.iter_mut();
+        Some((rows.map(Option::take).collect::<Option<_>>()?, *vocab))
     }
 
     /// Builds mixed output from per-row screened verify draws.

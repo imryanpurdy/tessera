@@ -1,12 +1,19 @@
 //! Where a rank sits among several, and its runner.
 
 use crate::Error;
+use crate::rank_wire::Setting;
+use std::borrow::Cow;
 use tessera_engine_comm::Transport;
-use tessera_graph::{DType, DimName, Graph, Parts};
-use tessera_graph_passes::{DEFAULT_MIN_GATHER_ELEMS, MoeShard, Whole, shard_with};
+use tessera_graph::{DType, DimName, EntryKind, Graph, Parts};
+use tessera_graph_passes::{
+    DEFAULT_MIN_GATHER_ELEMS, MoeShard, Shared, Unshard, Whole, own_columns, shard_with,
+    whole_prefixes,
+};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
+use tessera_lower::module::Target;
 use tessera_lower::{
     Cluster, Compute, Device, Knobs, Pins, Recipe, Settings, Site, Tag, Wires, ZoneKind, lower,
+    pause_rows,
 };
 use tessera_run::{Rank, Run, Sum, sum_wire};
 
@@ -14,17 +21,61 @@ tessera_lower::knob_table! {
     kernel "shard" as ShardKnobs;
     min_gather_elems = DEFAULT_MIN_GATHER_ELEMS, knob 0..=usize::MAX as u64;
     own_unshard_elems = 0, knob 0..=usize::MAX as u64;
-    own_shared = 0, knob 0..=1;
+    // Whole: 1 MoE pairs, 2 merged sums, 3 dense MLPs.
+    own_shared = 0, knob 0..=3;
+    own_shared = 3, chip "0xe223";
+    // Gathers a narrow product, not its wide input.
+    own_narrow = 0, knob 0..=1;
+    own_narrow = 1, chip "0xe223";
+    // Gathers split columns, not their wide product's sum.
+    own_turn = 0, knob 0..=1;
+    own_turn = 1, chip "0xe223";
+    // Draft heads read all rows, so heads split by rows.
+    whole_prefix = 0, knob 0..=1;
+    whole_prefix = 1, chip "0xe223";
+    // Ranks pick drafts from their own logits, then join.
+    own_drafts = 0, knob 0..=1;
+    own_drafts = 1, chip "0xe223";
+    // The same for speculative checks.
+    own_checks = 0, knob 0..=1;
+    own_checks = 1, chip "0xe223";
+    // Rows of a second, shorter head for drafts. 0: none.
+    draft_rows = 0, knob 0..=usize::MAX as u64;
 }
 
-/// Max elements unsharded in owned graphs (`0` disables).
-pub fn own_unshard_elems(knobs: &Knobs) -> usize {
-    ShardKnobs::of(knobs).own_unshard_elems()
+/// Matmuls that row-owned graphs run whole on `chip`.
+pub fn own_whole(knobs: &Knobs, chip: &str) -> Unshard {
+    let knobs = ShardKnobs::at(knobs, Target { rows: 0, chip });
+    let levels = [Shared::Off, Shared::Pairs, Shared::Sums, Shared::Mlps];
+    Unshard {
+        elems: knobs.own_unshard_elems(),
+        shared: levels[knobs.own_shared()],
+        narrow: knobs.own_narrow() != 0,
+        turn: knobs.own_turn() != 0,
+    }
 }
 
-/// Whether owned graphs run split up/down matmul pairs whole.
-pub fn own_shared(knobs: &Knobs) -> bool {
-    ShardKnobs::of(knobs).own_shared() != 0
+/// Settings that decide the exchanges of a step.
+pub fn shard_settings(knobs: &Knobs, chip: &str) -> Vec<Setting> {
+    let of = |k: ShardKnobs<'_>, pause_rows: usize| {
+        [
+            ("shard:min_gather_elems", k.min_gather_elems()),
+            ("shard:own_unshard_elems", k.own_unshard_elems()),
+            ("shard:own_shared", k.own_shared()),
+            ("shard:own_narrow", k.own_narrow()),
+            ("shard:own_turn", k.own_turn()),
+            ("shard:whole_prefix", k.whole_prefix()),
+            ("shard:own_drafts", k.own_drafts()),
+            ("shard:own_checks", k.own_checks()),
+            ("shard:draft_rows", k.draft_rows()),
+            ("scratch:pause_rows", pause_rows),
+        ]
+    };
+    let target = Target { rows: 0, chip };
+    let mine = of(ShardKnobs::at(knobs, target), pause_rows(knobs, target));
+    let plain = of(ShardKnobs::of(&Knobs::default()), 0);
+    let pair = |((name, value), (_, plain))| (name, value as u64, plain as u64);
+    mine.into_iter().zip(plain).map(pair).collect()
 }
 
 /// Accuracy-sensitive sites kept in f32 under native narrow activations.
@@ -118,6 +169,14 @@ impl Place {
         Self::new(Cluster::mesh(ranks, kind), parts)
     }
 
+    /// Rows of the shorter draft head that `knobs` ask for.
+    pub fn draft_rows(settings: &Settings, knobs: &Knobs) -> usize {
+        let mut device = Device::guess(settings);
+        device.set_knobs(knobs);
+        let chip = &device.platform.arch;
+        ShardKnobs::at(&device.knobs, Target { rows: 0, chip }).draft_rows()
+    }
+
     /// Logs unsharded weights on rank 0.
     pub fn log_whole(&self, g: &Graph, tag: &str, whole: &[Whole]) {
         if self.rank != 0 {
@@ -132,12 +191,27 @@ impl Place {
     pub fn split(
         &self,
         g: &Graph,
-        (pins, wires, knobs): (&Pins, &Wires, &Knobs),
+        (pins, wires, device): (&Pins, &Wires, &Device),
     ) -> Result<Graph, Error> {
-        let min_gather = ShardKnobs::of(knobs).min_gather_elems();
+        let chip = &device.platform.arch;
+        let knobs = ShardKnobs::at(&device.knobs, Target { rows: 0, chip });
+        let whole = knobs.whole_prefix() != 0 && self.parts.ranks() > 1;
+        let g = &match whole {
+            true => Cow::Owned(whole_prefixes(g)?),
+            false => Cow::Borrowed(g),
+        };
+        let min_gather = knobs.min_gather_elems();
         let sharded = shard_with(g, &self.parts, &pins.shares(g), self.moe, min_gather)?;
         self.log_whole(g, "", &sharded.whole);
-        Ok(self.resolve(sharded.graph, wires))
+        let own = [
+            (knobs.own_drafts(), EntryKind::Forward),
+            (knobs.own_checks(), EntryKind::Step),
+        ];
+        let mut graph = sharded.graph;
+        for (_, kind) in own.into_iter().filter(|(on, _)| *on != 0) {
+            graph = own_columns(&graph, kind)?;
+        }
+        Ok(self.resolve(graph, wires))
     }
 
     /// `device`, lowering this rank's copy of the plan.

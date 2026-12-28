@@ -8,6 +8,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tessera_interp::Tensor;
 
+mod fill;
+#[cfg(test)]
+mod fill_test;
 mod format;
 #[cfg(test)]
 mod format_test;
@@ -15,6 +18,7 @@ mod pool;
 #[cfg(test)]
 mod pool_test;
 mod shard;
+pub use fill::Lend;
 pub use format::{HEAD_SHARD_MAX_ROWS, PleShard, engram_tables, ple_table_in};
 use format::{check_shards, hash_all_tables, ple_disk_bytes, table_cache_bytes, use_direct_io};
 use pool::{
@@ -628,6 +632,7 @@ struct PleInner {
     multi: Vec<MultiSpan>,
     cold: Vec<MultiSpan>,
     ids_buf: Vec<u64>,
+    blank: Vec<(usize, usize)>,
     warm_hist: Vec<i32>,
     repeat_buf: Vec<Option<usize>>,
     last_slot_buf: Vec<Option<usize>>,
@@ -668,13 +673,6 @@ impl PleInner {
             }
         }
         Ok(())
-    }
-
-    fn fetch_all(&mut self, out: &mut [f32]) -> io::Result<()> {
-        for (table, jobs) in self.tables.iter_mut().zip(&self.jobs) {
-            table.prepare(jobs, Some(out));
-        }
-        self.run_spans(Some(out))
     }
 }
 
@@ -735,9 +733,11 @@ impl PleInner {
             let (start, step) = shard.unwrap_or((0, 1));
             for (lh, h) in (start..heads).step_by(step).enumerate() {
                 let id = self.ids_buf[h_off + h];
+                let dst_off = row_base.map_or(0, |b| b + col_off + lh * dim);
                 if id != u64::MAX {
-                    let dst_off = row_base.map_or(0, |b| b + col_off + lh * dim);
                     self.jobs[ti].push((id, dst_off));
+                } else if row_base.is_some() {
+                    self.blank.push((dst_off, dim));
                 }
             }
             h_off += heads;
@@ -748,6 +748,7 @@ impl PleInner {
     fn prep_jobs(&mut self) {
         self.ids_buf.resize(self.total_heads(), 0);
         self.jobs.iter_mut().for_each(Vec::clear);
+        self.blank.clear();
     }
 
     fn hash_into(&mut self, history: &[i32]) {
@@ -758,65 +759,6 @@ impl PleInner {
             self.stop_at_eos,
             &mut self.ids_buf,
         );
-    }
-
-    fn begin_fill_vec(
-        &mut self,
-        rows: &[Row],
-        filled: usize,
-        own: Option<(usize, usize)>,
-        inv: Option<&[u32]>,
-        shard: Option<(usize, usize)>,
-    ) -> io::Result<Vec<f32>> {
-        self.begin_fill_vec_impl(rows, filled, own, inv, shard)
-    }
-
-    fn finish_fill_vec(
-        &mut self,
-        out: Vec<f32>,
-        used_filled: (usize, usize),
-        own: Option<(usize, usize)>,
-        inv: Option<&[u32]>,
-        shard: Option<(usize, usize)>,
-    ) -> io::Result<Vec<f32>> {
-        self.finish_fill_vec_impl(out, used_filled, own, inv, shard)
-    }
-
-    fn fill_vec(
-        &mut self,
-        rows: &[Row],
-        filled: usize,
-        own: Option<(usize, usize)>,
-        inv: Option<&[u32]>,
-        shard: Option<(usize, usize)>,
-    ) -> io::Result<Vec<f32>> {
-        let out = self.begin_fill_vec(rows, filled, own, inv, shard)?;
-        self.finish_fill_vec(out, (rows.len(), filled), own, inv, shard)
-    }
-
-    fn fill(
-        &mut self,
-        rows: &[Row],
-        filled: usize,
-        own: Option<(usize, usize)>,
-        inv: Option<&[u32]>,
-    ) -> io::Result<Tensor> {
-        let (width, out_rows) = (self.embed_dim, own.map_or(filled, |(lo, hi)| hi - lo));
-        self.fill_vec(rows, filled, own, inv, None)
-            .map(|out| Tensor::f32(vec![out_rows, width], out))
-    }
-
-    fn fill_tokens(&mut self, tokens: &[u32], filled: usize) -> io::Result<Tensor> {
-        let width = self.embed_dim;
-        let mut out = vec![0.0f32; filled * width];
-        self.prep_jobs();
-        for (r, &tok) in tokens.iter().enumerate() {
-            self.hash_into(&[tok as i32]);
-            self.queue_ids_buf(Some(r * width), None);
-        }
-        self.fetch_all(&mut out)?;
-        format::pad_tail(&mut out, tokens.len(), filled, width, None);
-        Ok(Tensor::f32(vec![filled, width], out))
     }
 }
 
@@ -874,6 +816,7 @@ impl PleStore {
                 multi: Vec::new(),
                 cold: Vec::new(),
                 ids_buf: Vec::new(),
+                blank: Vec::new(),
                 warm_hist: Vec::new(),
                 repeat_buf: Vec::new(),
                 last_slot_buf: Vec::new(),
@@ -928,14 +871,6 @@ impl PleStore {
     /// Fills `[filled, embed_dim]` embeddings for `rows`, padding tail.
     pub fn fill(&mut self, rows: &[Row], filled: usize) -> io::Result<Tensor> {
         self.fill_owned(rows, filled, None)
-    }
-
-    /// Fills `[filled, embed_dim]` direct embeddings for `tokens`.
-    pub fn fill_tokens(&mut self, tokens: &[u32], filled: usize) -> io::Result<Tensor> {
-        self.last_warm.clear();
-        self.state
-            .reclaim(self.bg.as_ref())
-            .fill_tokens(tokens, filled)
     }
 
     #[cfg(test)]

@@ -1,5 +1,6 @@
 //! Verify plans and the sampler draws that walk them.
 
+use super::cut::Source;
 use super::{Sampler, Target, Weights, accept};
 use crate::guide::Rules;
 use crate::{Allowed, PhaseState, ThinkLimit, ThinkPhase, Thought, TokenLogprob};
@@ -102,7 +103,22 @@ impl WalkPlan {
 }
 
 impl Sampler {
-    fn narrow_then_ban(
+    /// A row's weights, read whole or cut.
+    pub(super) fn weights_from(
+        &self,
+        temp: f32,
+        row: &mut Source,
+        allowed: Option<&Allowed>,
+        edits: &[crate::Edit],
+    ) -> Weights {
+        match row {
+            Source::Full(row) => self.weights_with_temp(temp, row, allowed, edits),
+            // Rows with edits never cut.
+            Source::Best(best, vocab) => self.weights_of_best(temp, (best, *vocab), allowed),
+        }
+    }
+
+    pub(super) fn narrow_then_ban(
         &self,
         ahead: Option<(crate::ThinkLimit, crate::Thought)>,
         allowed: Option<&Allowed>,
@@ -146,12 +162,25 @@ impl Sampler {
         vocab: usize,
         top_n: Option<usize>,
     ) -> (usize, u32, Vec<Option<TokenLogprob>>) {
+        let rows = picked_logits.chunks_mut(vocab).map(Source::Full);
+        self.verify_plan_from(plan, fixed, hold, rows, vocab, top_n)
+    }
+
+    /// `verify_plan_lps` over rows read whole or cut.
+    pub(super) fn verify_plan_from<'a>(
+        &mut self,
+        plan: &WalkPlan,
+        fixed: usize,
+        hold: (&[u32], usize),
+        mut rows: impl Iterator<Item = Source<'a>>,
+        vocab: usize,
+        top_n: Option<usize>,
+    ) -> (usize, u32, Vec<Option<TokenLogprob>>) {
         let n = plan.tokens.len();
         let words = Some(vocab.div_ceil(32));
         let mut lps = Vec::new();
         let mut ahead = self.think;
         let mut phase = self.think_phase;
-        let mut at = 0usize;
         let mut drawn = 0u64;
         for i in 0..=n {
             if i < n && plan.forced[i] {
@@ -165,20 +194,23 @@ impl Sampler {
                 }
                 continue;
             }
-            let row = &mut picked_logits[at * vocab..(at + 1) * vocab];
-            at += 1;
+            let mut row = rows.next().expect("each pick has a row");
             let (allowed, edits) = (&plan.rules[i].0, plan.rules[i].1.as_slice());
             let left = hold.1.saturating_sub(i.saturating_sub(fixed));
             let limited = self.narrow_then_ban(ahead, Some(allowed), hold.0, left, words);
             let temp = self.cfg.temp_for(phase.is_some_and(|(_, s)| s.inside));
-            let weights = self.weights_with_temp(temp, row, limited.as_ref(), edits);
+            let weights = self.weights_from(temp, &mut row, limited.as_ref(), edits);
             let id = match self.gumbel {
                 Some((seed, base)) => weights.draw_gumbel(seed, base + drawn),
                 None => weights.draw(self.unit()),
             };
             drawn += 1;
             if let Some(top) = top_n {
-                lps.push(Some(TokenLogprob::scored(&row[..vocab], id, top)));
+                // Cut rows score nothing, but keep their place.
+                lps.push(match &row {
+                    Source::Full(row) => Some(TokenLogprob::scored(row, id, top)),
+                    Source::Best(..) => None,
+                });
             }
             if i < n && id == plan.tokens[i] {
                 if let Some((l, t)) = &mut ahead {
@@ -228,7 +260,7 @@ impl Sampler {
         ahead: &mut Ahead,
         (drafts, rules, fixed): (&[u32], &[Rules], usize),
         i: usize,
-        row: &mut [f32],
+        mut row: Source,
     ) -> Weights {
         if i < fixed {
             return Weights::one(drafts[i]);
@@ -239,7 +271,7 @@ impl Sampler {
         let (limit, phase) = ahead;
         let nar = limit.and_then(|(l, t)| l.narrow(t, al, None, &self.stop));
         let temp = self.cfg.temp_for(phase.is_some_and(|(_, s)| s.inside));
-        let w = self.weights_with_temp(temp, row, nar.as_ref().or(al), ed);
+        let w = self.weights_from(temp, &mut row, nar.as_ref().or(al), ed);
         if let Some(&d) = drafts.get(i) {
             limit.iter_mut().for_each(|(l, t)| *t = l.after(*t, d));
             phase.iter_mut().for_each(|(p, s)| *s = p.after(*s, d));
@@ -256,9 +288,21 @@ impl Sampler {
         rules: &[Rules],
         fixed: usize,
     ) -> (usize, u32) {
+        let rows = logits.chunks_mut(vocab).map(Source::Full);
+        self.verify_from(drafts, rows, rules, fixed)
+    }
+
+    /// `verify` over rows read whole or cut.
+    pub(super) fn verify_from<'a>(
+        &mut self,
+        drafts: &[u32],
+        rows: impl Iterator<Item = Source<'a>>,
+        rules: &[Rules],
+        fixed: usize,
+    ) -> (usize, u32) {
         let (n, plan) = (drafts.len(), (drafts, rules, fixed));
         let mut ahead: Ahead = (self.think, self.think_phase);
-        let rows = logits.chunks_mut(vocab).take(n + 1).enumerate();
+        let rows = rows.take(n + 1).enumerate();
         if self.residual && self.gumbel.is_none() {
             let rows = rows.map(|(i, row)| self.verify_row(&mut ahead, plan, i, row));
             let rows: Vec<Weights> = rows.collect();

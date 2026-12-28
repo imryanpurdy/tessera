@@ -109,12 +109,16 @@ impl Sampling {
 }
 
 pub use crate::taps::{PhaseState, ThinkLimit, ThinkPhase, Thought, TokenSeq};
+mod cut;
 mod emit;
 pub mod plan;
+mod tops;
+pub use cut::{Ask, AskFrom, Floats, RowRead, RowReads};
 pub use emit::{
     DEFAULT_PROMPT_LP_MIB, PromptLpPlan, commit_tokens, emit_prompt_lps, emit_token,
     prompt_lp_chunk, send_done, top_logprobs,
 };
+pub use tops::{Tops, join_tops, pack_tops};
 
 /// Per-sequence deterministic PRNG and token sampler.
 pub struct Sampler {
@@ -286,10 +290,7 @@ impl Sampler {
         if !max.is_finite() {
             return Weights::one(argmax(logits, allowed));
         }
-        let mut floor = max - 20.0 * temp;
-        if self.cfg.min_p > 0.0 {
-            floor = floor.max(max + temp * self.cfg.min_p.ln());
-        }
+        let floor = self.floor(max, temp);
         let mut cands = Vec::new();
         let mut keep = |id, v| {
             if v >= floor {
@@ -313,13 +314,7 @@ impl Sampler {
             cands.sort_unstable_by_key(|c| c.0);
             cands.dedup_by_key(|c| c.0);
         }
-        let scale = fixed_scale(logits.len());
-        let fix = |v: f32| fixed(weight(v, max, temp), scale);
-        filter_top(&mut cands, self.cfg.top_k, self.cfg.top_p, fix);
-        for c in &mut cands {
-            c.1 = weight(c.1, max, temp);
-        }
-        Weights::ordered(cands, scale)
+        self.weigh(cands, (max, temp), logits.len())
     }
 
     /// Whether this sampler uses greedy argmax decoding.

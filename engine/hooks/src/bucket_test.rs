@@ -71,12 +71,16 @@ fn sharded_branch(seg: tessera_graph::PathSeg) -> tessera_graph::Graph {
 #[test]
 fn own_unshard_opt_in() {
     use tessera_graph::{Op, PathSeg, Placement, Row, Stage};
-    use tessera_graph_passes::{own_rows_attn, own_rows_attn_with};
+    use tessera_graph_passes::{Unshard, own_rows_attn, own_rows_attn_with};
     let mut knobs = tessera_lower::Knobs::default();
-    assert_eq!(super::own_unshard_elems(&knobs), 0);
+    assert_eq!(super::own_whole(&knobs, "sm_120"), Unshard::default());
     knobs.parse("shard:own_unshard_elems=1048576").unwrap();
-    let cap = super::own_unshard_elems(&knobs);
+    let cap = super::own_whole(&knobs, "sm_120").elems;
     assert_eq!(cap, 1_048_576);
+    let small = |elems| Unshard {
+        elems,
+        ..Unshard::default()
+    };
     let ag = Op::Row(Row(vec![Stage::AllGather]));
     let body = sharded_branch(PathSeg::Index(2));
     assert_eq!(body.weights[2].ty.placement, Placement::split(0));
@@ -84,16 +88,45 @@ fn own_unshard_opt_in() {
     let off = own_rows_attn(&body).unwrap();
     assert_eq!(off.weights[2].ty.placement, Placement::split(0));
     assert!(off.nodes.iter().any(|n| n.op == ag));
-    let below = own_rows_attn_with(&body, cap - 1, false).unwrap();
+    let below = own_rows_attn_with(&body, small(cap - 1)).unwrap();
     assert_eq!(below.weights[2].ty.placement, Placement::split(0));
-    let ok = own_rows_attn_with(&body, cap, false).unwrap();
+    let ok = own_rows_attn_with(&body, small(cap)).unwrap();
     assert_eq!(ok.weights[2].ty.placement, Placement::Replicated);
     assert!(ok.nodes.iter().all(|n| n.op != ag));
     let mut head = body;
     head.weights[2].path = vec![PathSeg::Field("head".into())];
     assert_eq!(head.weights[2].ty.placement, Placement::split(0));
-    let hd = own_rows_attn_with(&head, usize::MAX, false).unwrap();
+    let hd = own_rows_attn_with(&head, small(usize::MAX)).unwrap();
     assert_eq!(hd.weights[2].ty.placement, Placement::split(0));
+}
+
+#[test]
+fn own_whole_by_chip() {
+    use tessera_graph_passes::{Shared, Unshard};
+    let mut knobs = tessera_lower::Knobs::default();
+    let on = Unshard {
+        elems: 0,
+        shared: Shared::Mlps,
+        narrow: true,
+        turn: true,
+    };
+    assert_eq!(super::own_whole(&knobs, "0xe223"), on);
+    for chip in ["", "sm_120", "gfx1201", "apple9"] {
+        assert_eq!(super::own_whole(&knobs, chip), Unshard::default());
+    }
+    for spot in ["shard:own_narrow=0", "shard:own_turn=0"] {
+        knobs.parse(spot).unwrap();
+    }
+    let levels = [Shared::Off, Shared::Pairs, Shared::Sums, Shared::Mlps];
+    for (k, shared) in levels.into_iter().enumerate() {
+        knobs.parse(&format!("shard:own_shared={k}")).unwrap();
+        let want = Unshard {
+            shared,
+            ..Unshard::default()
+        };
+        assert_eq!(super::own_whole(&knobs, "0xe223"), want);
+        assert_eq!(super::own_whole(&knobs, "sm_120"), want);
+    }
 }
 
 #[test]

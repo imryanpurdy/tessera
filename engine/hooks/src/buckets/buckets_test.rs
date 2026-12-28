@@ -1,4 +1,4 @@
-use super::{context_bucket, row_bucket};
+use super::{context_bucket, row_bucket, share_rows};
 
 #[test]
 fn buckets_round_up() {
@@ -19,5 +19,26 @@ fn buckets_round_up() {
     ];
     for (n, want) in rows.into_iter().zip(want) {
         assert_eq!(row_bucket(n), want, "{n}");
+    }
+}
+
+/// Every own row fits, and short queues go first.
+#[test]
+fn steps_share_rows() {
+    assert_eq!(share_rows(&[80, 0, 3], (0, 0)), [80, 0, 3]);
+    assert_eq!(share_rows(&[80, 0, 3], (0, 16)), [80, 0, 3]);
+    assert_eq!(share_rows(&[33, 0, 3], (64, 0)), [33, 0, 3]);
+    assert_eq!(share_rows(&[16; 4], (64, 0)), [16, 16, 16, 12]);
+    assert_eq!(share_rows(&[80, 0, 3, 5], (16, 0)), [4, 0, 3, 5]);
+    // One answer launches its own row and 15 queued ones.
+    assert_eq!(share_rows(&[80], (64, 16)), [15]);
+    assert_eq!(share_rows(&[33, 0, 3, 15], (64, 16)), [15, 0, 3, 15]);
+    assert_eq!(share_rows(&[80; 5], (64, 16)), [15, 15, 15, 14, 0]);
+    assert_eq!(share_rows(&[80, 2], (64, 1)), [0, 0]);
+    assert_eq!(share_rows(&[80, 2], (8, 16)), [4, 2]);
+    let mut crowd = [0; 64];
+    crowd[5] = 12;
+    for cut in [(64, 0), (64, 16), (8, 0)] {
+        assert_eq!(share_rows(&crowd, cut), [0; 64]);
     }
 }

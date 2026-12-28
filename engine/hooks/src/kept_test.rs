@@ -143,15 +143,15 @@ fn multi_snap_prefix_adopt() {
 
     // Long sampled prompts keep n-64 distinct from n-1.
     let mut long = SnapTrack::default();
-    let tail = long.pick_id(448, 512);
-    let pen = long.pick_id(511, 512);
+    let tail = long.pick_id(448, 512, 64);
+    let pen = long.pick_id(511, 512, 64);
     assert_eq!(tail, 2);
     assert_ne!(pen, tail);
 
     // Landmarks stay separate from rolling chunks and fork without truncating.
-    let c4 = long.pick_id(4096, 16384);
+    let c4 = long.pick_id(4096, 16384, 64);
     long.record(4096, c4);
-    assert!(c4 >= 4 && long.pick_id(6144, 16384) < 2);
+    assert!(c4 >= 4 && long.pick_id(6144, 16384, 64) < 2);
     let mut fk = Kept::paged(2, 64, 16, 4);
     let mut fl = Lanes::new(4, 16, 2, 16);
     let p0 = fk.admit_exact_snap(&doc, 15).unwrap();
@@ -196,6 +196,14 @@ fn mtp_shifted_adopt() {
     // Snapshot four needs token five to match.
     let m = k.admit_mtp(&[1, 2, 3, 4, 9], true, true).unwrap();
     assert_eq!((m.skip, m.restored), (0, None));
+    // Loose, only the rows' own tokens must match.
+    k.set_loose(true);
+    k.finish_exact_snaps(m.slot, vec![1, 2, 3, 4, 5, 6], vec![(4, 0)], 6);
+    let l = k.admit_mtp(&[1, 2, 3, 4, 5, 9], true, true).unwrap();
+    assert_eq!((l.skip, l.restored), (5, None));
+    k.finish_exact_snaps(l.slot, vec![1, 2, 3, 4, 5, 6], vec![(4, 0)], 6);
+    let p = k.admit_mtp(&[1, 2, 3, 4, 9], true, true).unwrap();
+    assert_eq!((p.skip, p.restored), (4, Some(0)));
 }
 
 /// After a truncate, a slot's table names only its pages.
@@ -249,7 +257,7 @@ fn landmarks_after(turns: u32, resend: bool) -> (usize, usize, usize) {
         while fed < len {
             let cut = if fed + 64 < len { len - 64 } else { len };
             fed = (fed + 2048).min(cut);
-            let id = track.pick_id(fed, len);
+            let id = track.pick_id(fed, len, 64);
             assert!(fed < len || (PROMPT_END..FIRST_BUCKET).contains(&id));
             saved.insert((a.slot, id), fed);
             track.record(fed, id);
@@ -347,4 +355,68 @@ fn atomic_batch_grow() {
         .unwrap();
     assert_eq!(kept.pages(a).unwrap().len(), 2);
     assert_eq!(kept.pages(a).unwrap(), lanes[a as usize].as_slice());
+}
+
+#[test]
+fn room_means_no_copy() {
+    let prompt: Vec<u32> = (0..6).collect();
+    let mut kept = Kept::paged(3, 16, 9, 4);
+    let grow = |kept: &mut Kept, slot, rows| {
+        let room = kept.room_for(&[(slot, rows)]);
+        let (pages, copies) = kept.grow(slot, rows).unwrap();
+        assert_eq!(room, copies.is_empty());
+        (pages.is_some(), copies.len())
+    };
+    let (a, _) = kept.admit(&prompt, 0).unwrap();
+    // The first growth names the lane's page.
+    assert_eq!(grow(&mut kept, a, 6), (true, 0));
+    assert_eq!(grow(&mut kept, a, 6), (false, 0));
+    assert_eq!(grow(&mut kept, a, 8), (false, 0));
+    assert_eq!(grow(&mut kept, a, 9), (true, 0));
+    // A kept prompt and two forks share row six's page.
+    kept.finish(a, prompt.clone());
+    let ask: Vec<u32> = prompt.iter().copied().chain([7]).collect();
+    let (b, skip) = kept.admit(&ask, 6).unwrap();
+    let (c, _) = kept.admit(&ask, 6).unwrap();
+    assert_eq!(skip, 6);
+    assert_eq!(grow(&mut kept, b, 6), (true, 0));
+    assert_eq!(grow(&mut kept, c, 6), (true, 0));
+    assert!(!kept.room_for(&[(b, 7)]) && !kept.room_for_rows(&[row(c, 6)]));
+    assert_eq!(grow(&mut kept, b, 7), (true, 1));
+    assert_eq!(grow(&mut kept, b, 8), (false, 0));
+    assert_eq!(grow(&mut kept, c, 7), (true, 1));
+    assert!(!kept.room_for(&[(9, 1)]));
+    kept.finish(b, Vec::new());
+    assert!(!kept.room_for(&[(b, 1)]));
+    assert!(Kept::new(1, 8).room_for(&[(0, 8)]));
+}
+
+/// Slots that fit one by one may not fit together.
+#[test]
+fn room_counts_all_slots() {
+    let mut kept = Kept::paged(2, 16, 3, 4);
+    let [a, b] = [1, 2].map(|t| kept.admit(&[t; 3], 0).unwrap().0);
+    // The peak of `a` lies in the middle.
+    let rows = [row(a, 2), row(a, 4), row(b, 4), row(a, 3)];
+    assert!(kept.room_for(&[(a, 5)]) && kept.room_for(&[(b, 5)]));
+    assert!(!kept.room_for_rows(&rows));
+    assert!(kept.grow_rows_with(&rows, |_, _| ()).is_err());
+    assert!(kept.room_for_rows(&rows[..2]) && !kept.room_for(&[(a, 9)]));
+    kept.finish(b, vec![]);
+    assert!(kept.room_for(&[(a, 9)]));
+}
+
+/// Pages taken after a cut are told again.
+#[test]
+fn regrown_pages_are_told() {
+    let mut kept = Kept::paged(2, 16, 8, 4);
+    let (a, _) = kept.admit(&[1, 2], 0).unwrap();
+    let before = kept.grow(a, 8).unwrap().0.unwrap().to_vec();
+    kept.truncate(a, 4).unwrap();
+    // Another answer takes the page just freed.
+    let (b, _) = kept.admit(&[3], 0).unwrap();
+    assert_eq!(kept.grow(b, 4).unwrap().0.unwrap(), &before[1..]);
+    let told = kept.grow(a, 8).unwrap().0.map(<[u32]>::to_vec);
+    assert_eq!(told.as_deref(), kept.pages(a));
+    assert_ne!(told, Some(before));
 }

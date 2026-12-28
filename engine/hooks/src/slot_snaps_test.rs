@@ -1,5 +1,7 @@
 use crate::kept::Kept;
-use crate::{Lanes, Row};
+use crate::{ColdCuts, Lanes, Request, Row, SnapTrack};
+use crate::{cut_start, prefill_len, prompt_tail_split, split_len};
+use std::collections::HashMap;
 
 fn row(slot: u32, pos: u32) -> Row {
     crate::ple_test::row(slot, 0, pos)
@@ -80,7 +82,7 @@ fn evicted_tails() {
     assert_eq!(plain.admit_exact_snap(&short(3), 17).unwrap().slot, p);
     let (n, mut tr) = (131_072usize, crate::SnapTrack::default());
     for fed in (2048..=n).step_by(2048) {
-        let id = tr.pick_id(fed, n);
+        let id = tr.pick_id(fed, n, 64);
         tr.record(fed, id);
         assert!(tr.snaps.iter().filter(|&&(_, s)| s >= 6).count() <= 4);
     }
@@ -136,6 +138,31 @@ fn exact_tail_adopt() {
     let a1 = paged.admit_exact_snap(&[9, 8, 7, 6], 3).unwrap();
     assert_eq!((a1.slot, a1.skip), (s1, 3));
     assert_eq!(paged.totals().hits, 2);
+}
+
+/// Rows whose prompt nobody noted are cut as cold.
+#[test]
+fn unnoted_prompts_lead_none() {
+    for noted in [false, true] {
+        let mut kept = Kept::new(1, 64).with_slack(4);
+        kept.set_cuts(ColdCuts {
+            chunk: 32,
+            last: 16,
+            ..ColdCuts::default()
+        });
+        let tokens = vec![1, 2, 3, 4];
+        let slot = kept.admit_exact_snap(&tokens, 3).unwrap().slot;
+        let request = Request {
+            tokens: tokens.clone(),
+            ..Request::default()
+        };
+        if noted {
+            kept.asked(slot, &request);
+        }
+        kept.finish_exact_snaps(slot, tokens, vec![], 4);
+        let next = kept.admit_exact_snap(&[1, 2, 3, 4, 5, 6], 5).unwrap();
+        assert_eq!(next.skip, 4 * usize::from(noted));
+    }
 }
 
 #[test]
@@ -241,5 +268,234 @@ fn yoco_exact_floor() {
         k.finish_exact_snaps(ad.slot, q.to_vec(), vec![], q.len());
         k.set_exact_floor(ad.slot, 0);
         assert_eq!(k.admit_exact_snap(&br, br.len() - 1).unwrap().skip, 0);
+    }
+}
+
+/// Ends of pieces that read `n` rows from `skip` on.
+fn cuts(n: usize, skip: usize, chunk: usize) -> Vec<usize> {
+    let tail = prompt_tail_split(n, cut_start(skip, chunk), 16);
+    let (mut at, mut out) = (skip, Vec::new());
+    while at < n {
+        at += split_len(n, at, prefill_len(n, at, chunk, true), tail);
+        out.push(at);
+    }
+    out
+}
+
+/// Kept rows are cut as cold, for every two lengths.
+#[test]
+fn kept_pieces_change_no_cut() {
+    let chunk = 2048;
+    let cold = ColdCuts {
+        chunk,
+        last: 16,
+        ..ColdCuts::default()
+    };
+    // How each count of rows was cut, by any prompt.
+    let mut ways = vec![Vec::new(); 6_200];
+    let mut again = 0;
+    for n in 1..=6_200 {
+        let all = cuts(n, 0, chunk);
+        for (p, way) in ways.iter_mut().enumerate().take(n).skip(1) {
+            let cut = all.contains(&p);
+            assert_eq!(cold.at(p, n), cut, "{p} of {n}");
+            // A paused answer's own tokens change nothing.
+            let paused = ColdCuts { prompt: n, ..cold };
+            assert_eq!(paused.at(p, n + 40), cut, "{p} of {n}");
+            if !cut {
+                continue;
+            }
+            let (before, after) = all.split_at(all.iter().position(|&c| c == p).unwrap() + 1);
+            assert_eq!(after, cuts(n, p, chunk), "{p} of {n}");
+            if way.is_empty() {
+                *way = before.to_vec();
+            }
+            assert_eq!(way, before, "{p} of {n}");
+        }
+        // Forced tokens keep all cuts but the last.
+        let forced = ColdCuts {
+            forced: true,
+            ..cold
+        };
+        for p in (1..n).filter(|&p| forced.at(p, n)) {
+            assert!((1..40).all(|more| cuts(n + more, 0, chunk).contains(&p)));
+        }
+        let whole = (n - 1) / chunk * chunk;
+        again += usize::from(whole > 0 && !cold.at(whole, n));
+    }
+    // Only 15 lengths behind each piece read it again.
+    assert_eq!(again, 45);
+}
+
+/// Marks the end of an answer among the cuts.
+const STEPS: usize = 1 << 20;
+
+/// Chats on one server, and how each state was read.
+struct Chats {
+    kept: Kept,
+    cuts: ColdCuts,
+    drop: usize,
+    /// Cuts behind each host snapshot, by slot and ID.
+    saved: HashMap<(u32, u32), Vec<usize>>,
+    /// Cuts behind each slot's last row.
+    ends: Vec<Vec<usize>>,
+    prompts: Vec<Vec<u32>>,
+    /// Uses of rows read as cold, by turns, by others.
+    seen: [usize; 3],
+}
+
+impl Chats {
+    fn new((chunk, on): (usize, bool), (drop, loose): (usize, bool), slots: usize) -> Self {
+        let context = 12 * 1024;
+        let mut kept = Kept::paged(slots, context, 3 * context / 64, 64);
+        kept.set_loose(loose);
+        let cuts = ColdCuts {
+            chunk: usize::from(on) * chunk,
+            last: 16,
+            ..ColdCuts::default()
+        };
+        Self {
+            kept,
+            cuts,
+            drop,
+            saved: HashMap::new(),
+            ends: vec![Vec::new(); slots],
+            prompts: Vec::new(),
+            seen: [0; 3],
+        }
+    }
+
+    /// Reads `prompt` and `forced`, answers, and gives the text.
+    fn ask(
+        &mut self,
+        (prompt, forced): (&[u32], &[u32]),
+        answer: &[u32],
+        (chunk, pieces): (usize, usize),
+    ) -> Vec<u32> {
+        let (n, text) = (prompt.len(), [prompt, forced].concat());
+        self.kept.set_cuts(ColdCuts {
+            forced: !forced.is_empty(),
+            ..self.cuts
+        });
+        let mode = (true, self.drop);
+        let ad = self.kept.admit_any(prompt, n - 1, mode).unwrap();
+        let request = Request {
+            tokens: prompt.to_vec(),
+            ..Request::default()
+        };
+        self.kept.asked(ad.slot, &request);
+        let mut read = match ad.restored {
+            Some(id) => self.saved[&(ad.source_slot, id)].clone(),
+            None if ad.skip > 0 => self.ends[ad.slot as usize].clone(),
+            None => Vec::new(),
+        };
+        assert_eq!(read.last().map_or(0, |cut| cut % STEPS), ad.skip);
+        let keep = ad.keep();
+        self.saved
+            .retain(|at, _| at.0 != ad.slot || keep.contains(&at.1));
+        let mut track = SnapTrack::adopted(ad.snaps, ad.restored);
+        for end in cuts(text.len(), ad.skip, chunk).into_iter().take(pieces) {
+            read.push(end);
+            let id = track.pick_cut((end, text.len()), 16, false);
+            self.saved.insert((ad.slot, id), read.clone());
+            track.record(end, id);
+        }
+        let cold = cuts(text.len(), 0, chunk).starts_with(&read);
+        let next = |p: &Vec<u32>| p.len() < n && prompt.starts_with(p);
+        let class = match (cold, self.prompts.iter().any(next)) {
+            (true, _) => 0,
+            (false, true) => 1,
+            (false, false) => 2,
+        };
+        self.seen[class] += usize::from(ad.skip > 0);
+        self.prompts.push(prompt.to_vec());
+        // The drafter knows one more token than there are rows.
+        let end = *read.last().unwrap() % STEPS;
+        let whole = end == text.len();
+        let said = if whole { answer } else { &[] };
+        let known = [&text[..], said, &[61]].concat();
+        let rows = end + said.len();
+        self.kept.grow(ad.slot, rows).unwrap();
+        if !said.is_empty() {
+            read.push(STEPS + rows);
+        }
+        self.ends[ad.slot as usize] = read;
+        let key = crate::kept::text_key(&known[..rows + self.drop]);
+        let snaps = track.into_snaps();
+        (self.kept).finish_exact_key(ad.slot, key, snaps, (self.drop, rows));
+        let held = self.kept.snap_ids(ad.slot);
+        self.saved
+            .retain(|at, _| at.0 != ad.slot || held.contains(&at.1));
+        known[..rows].to_vec()
+    }
+}
+
+/// How `asks` random prompts used kept rows.
+fn chats(cuts: (usize, bool), mode: (usize, bool), slots: usize, asks: usize) -> [usize; 3] {
+    let (chunk, mut state) = (cuts.0, 0x9e37_79b9_7f4a_7c15_u64 ^ asks as u64);
+    let mut draw = |n: usize| {
+        state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(11);
+        (state >> 33) as usize % n
+    };
+    let mut chats = Chats::new(cuts, mode, slots);
+    // Each text with its prompt's length.
+    let mut texts: Vec<(Vec<u32>, usize)> = Vec::new();
+    for _ in 0..asks {
+        let near = |at: usize, by: usize| (at + by).saturating_sub(20);
+        let (mut prompt, own) = match texts.len() {
+            0 => (Vec::new(), 0),
+            n => texts[n - 1 - draw(n.min(12))].clone(),
+        };
+        let keep = match draw(8) {
+            0 | 1 => prompt.len(),
+            2 | 3 => own,
+            4 => near(own, draw(24)),
+            5 => near(chunk * (1 + draw(3)), draw(40)),
+            6 => draw(prompt.len() + 1),
+            _ => 0,
+        };
+        prompt.truncate(keep);
+        let more = match draw(6) {
+            0 => 0,
+            1 | 2 => draw(20),
+            3 => near(chunk * (1 + draw(3)), draw(40)).saturating_sub(prompt.len()),
+            4 => 512 - prompt.len().min(512) + draw(20),
+            _ => draw(chunk + 100),
+        };
+        prompt.extend((0..more).map(|_| draw(50) as u32));
+        prompt.resize(prompt.len().clamp(2, 4 * chunk), 7);
+        let mut some = |most: usize| (0..draw(most)).map(|i| i as u32 % 50).collect::<Vec<_>>();
+        let (forced, answer) = (some(40), some(90));
+        let forced = if draw(5) == 0 { &forced[..] } else { &[] };
+        let pieces = if draw(8) == 0 {
+            1 + draw(3)
+        } else {
+            usize::MAX
+        };
+        let said = chats.ask((&prompt, forced), &answer, (chunk, pieces));
+        texts.push((said, prompt.len()));
+        // Host memory gives up states in its own order.
+        if draw(4) == 0
+            && let Some(slot) = chats.kept.drop_idle_snap()
+        {
+            let held = chats.kept.snap_ids(slot);
+            (chats.saved).retain(|at, _| at.0 != slot || held.contains(&at.1));
+        }
+    }
+    chats.seen
+}
+
+/// Next turns alone go on where cold reads stay whole.
+#[test]
+fn kept_states_read_as_cold() {
+    for (chunk, slots, asks) in [(512, 8, 3_000), (2048, 6, 900)] {
+        for mode in [(0, false), (1, true), (1, false)] {
+            let [cold, turns, other] = chats((chunk, true), mode, slots, asks);
+            assert_eq!(other, 0, "{mode:?}: {cold} as cold, {turns} turns");
+            assert!(cold > asks / 10 && turns > asks / 20, "{cold} {turns}");
+            // Control: without the rule others differ too.
+            let [_, _, other] = chats((chunk, false), mode, slots, asks);
+            assert!(other > asks / 100, "{mode:?}: {other}");
+        }
     }
 }

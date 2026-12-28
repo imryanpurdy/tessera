@@ -1,6 +1,14 @@
 //! Finished answers' rows, kept for follow-up prompts to reuse.
 
+mod held;
+mod worth;
+#[cfg(test)]
+mod worth_test;
+
+pub(crate) use worth::Worth;
+
 use crate::Error;
+use held::peaks;
 use tessera_engine_settings::metrics::GaugeSlot;
 use tessera_kv::{
     EVICT_COLD, EVICT_PINNED, Move, Oldest, PageCopy, Pool, Prefixes, RunId, Spot, Stats, Tag,
@@ -19,7 +27,7 @@ fn tail_text(tail: Vec<u128>) -> Option<Vec<u32>> {
 
 pub(crate) const TAG: Tag = Tag(0);
 
-tessera_engine_settings::declare_registry!(KV = "kv");
+tessera_engine_settings::declare_registry!(pub KV = "kv");
 tessera_engine_settings::declare_metric!(SIZE in KV = Gauge "vllm:kv_cache_size_tokens", "Rows in the kept-row pool.");
 tessera_engine_settings::declare_metric!(ACTIVE in KV = Gauge "vllm:kv_active_tokens", "Rows in pages live answers hold.");
 tessera_engine_settings::declare_metric!(WORST in KV = Gauge "tessera:kv_worst_tokens", "Rows live answers may grow to.");
@@ -36,6 +44,9 @@ pub struct Totals {
     pub hits: u64,
     /// Admitted prompts that started with no rows.
     pub misses: u64,
+    /// Prompts that found kept rows given up, and those rows.
+    pub lost: u64,
+    pub reread: u64,
 }
 
 pub(crate) type Grown = (Vec<(u32, usize)>, Vec<(RunId, PageCopy)>);
@@ -179,10 +190,10 @@ impl SnapTrack {
         }
     }
 
-    /// Picks a snapshot ID for `end` within `prompt_len`.
-    pub fn pick_id(&mut self, end: usize, prompt_len: usize) -> u32 {
+    /// Picks a snapshot ID: the tail ends `last` rows early.
+    pub(crate) fn pick_id(&mut self, end: usize, prompt_len: usize, last: usize) -> u32 {
         let is_tail = if prompt_len >= EXACT_SPLIT_MIN_PROMPT {
-            prompt_len.saturating_sub(end) == EXACT_TAIL_SPLIT
+            prompt_len.saturating_sub(end) == last
         } else {
             prompt_len.saturating_sub(end) == 1
         };
@@ -246,6 +257,10 @@ pub struct Kept {
     pub(crate) ring_slack: usize,
     /// Periodic recurrent reset stride for snapshot-free rewind, or `0`.
     rewind_stride: usize,
+    /// Prompts may differ in the token right past exact rows.
+    pub(crate) loose: bool,
+    /// Binds which states the next prompt may use.
+    pub(crate) cuts: crate::ColdCuts,
     /// Paged: the free slots.
     pub(crate) free: Vec<u32>,
     /// Paged: the pages each slot's lane names.
@@ -263,6 +278,7 @@ pub struct Kept {
     pub(crate) pending_deferred: Vec<u32>,
     hits: u64,
     misses: u64,
+    worths: worth::Worths,
     gauges: [GaugeSlot; 5],
 }
 
@@ -292,6 +308,8 @@ impl Kept {
             carry: vec![0; slots],
             ring_slack: usize::MAX,
             rewind_stride: 0,
+            loose: false,
+            cuts: crate::ColdCuts::default(),
             free: Vec::new(),
             laned: None,
             shared: false,
@@ -302,6 +320,7 @@ impl Kept {
             pending_deferred: Vec::new(),
             hits: 0,
             misses: 0,
+            worths: worth::Worths::new(slots),
             gauges: [&*SIZE, &*ACTIVE, &*WORST, &*LIVE, &*RETAINED].map(GaugeSlot::new),
         }
     }
@@ -438,12 +457,13 @@ impl Kept {
         limit: usize,
         (exact, drop): (bool, usize),
     ) -> Option<ExactAdopt> {
-        match exact {
-            true => self.admit_exact_drop(prompt, limit, drop),
-            false => self
-                .admit_drop(prompt, limit, drop)
-                .map(|(slot, skip)| ExactAdopt::plain(slot, skip)),
+        if !exact {
+            let (slot, skip) = self.admit_drop(prompt, limit, drop)?;
+            return Some(ExactAdopt::plain(slot, skip));
         }
+        let adopt = self.admit_exact_drop(prompt, limit, drop)?;
+        self.count_reread(prompt, limit, adopt.skip);
+        Some(adopt)
     }
 
     fn admit_exact_drop(
@@ -464,6 +484,7 @@ impl Kept {
                     break;
                 }
                 let entry = self.take_tail(s as u32).expect("matched exact slot");
+                self.lose(&entry, skip);
                 if let Ok(adopted) = self.pool.adopt(entry.run, skip, worst) {
                     let slot = self.pool.pages(adopted).ok()?[0];
                     self.bind(slot, adopted, skip);
@@ -484,6 +505,7 @@ impl Kept {
         if self.free.is_empty() {
             return None;
         }
+        self.drop_evicted();
         let need = self.need(prompt.len());
         while let Some((idx, skip, restored)) = self.best_exact_paged(prompt, limit, drop) {
             let src = self.free[idx];
@@ -498,16 +520,18 @@ impl Kept {
                 && skip < src_len
                 && self.ring_slack == usize::MAX
                 && restored.is_some_and(|id| id >= PROMPT_END)
-                && let Some(dst_idx) = self.pick_fork_slot(idx, src_len)
+                && let Some(dst_idx) = self.pick_fork_slot(idx, src_len, skip)
             {
                 let dst = self.free[dst_idx];
                 if let Ok(forked) = self.pool.fork(src_run, skip, need) {
                     if let Some(old) = self.exact[dst as usize].take() {
+                        self.lose(&old, 0);
                         let _ = self.pool.release(old.run);
                     }
                     self.free.remove(dst_idx);
                     self.bind(dst, forked, skip);
                     self.carry[dst as usize] = src_floor.min(skip);
+                    self.forked(src, skip);
                     return Some(ExactAdopt::new((dst, src), skip, restored, Vec::new()));
                 }
             }
@@ -518,6 +542,7 @@ impl Kept {
             match self.pool.adopt(run, skip, need) {
                 Ok(adopted) => {
                     let entry = self.take_tail(src).expect("matched exact slot");
+                    self.lose(&entry, skip);
                     self.free.remove(idx);
                     self.bind(src, adopted, skip);
                     self.carry[src as usize] = entry.yoco_floor.min(skip);
@@ -529,11 +554,11 @@ impl Kept {
                 }
             }
         }
-        let idx = self.pick_miss_slot();
-        let slot = self.free[idx];
-        self.evict(slot);
+        // A prompt that must wait costs no kept rows.
         let run = self.pool.reserve(TAG, 0, need).ok()?;
-        self.free.remove(idx);
+        let idx = self.pick_miss_slot();
+        let slot = self.free.remove(idx);
+        self.evict(slot);
         self.bind(slot, run, 0);
         Some(ExactAdopt::plain(slot, 0))
     }
@@ -544,11 +569,12 @@ impl Kept {
         limit: usize,
         drop: usize,
     ) -> Option<(usize, usize, Option<u32>)> {
+        let at = (self.rewind_stride, self.cuts);
         let mut best: Option<(usize, usize, Option<u32>)> = None;
         for (s, entry) in self.exact.iter().enumerate() {
             let Some((len, restored)) = entry
                 .as_ref()
-                .and_then(|e| match_exact(e, prompt, limit, drop, self.rewind_stride))
+                .and_then(|e| match_exact(e, prompt, limit, self.shift(drop), at))
             else {
                 continue;
             };
@@ -565,11 +591,12 @@ impl Kept {
         limit: usize,
         drop: usize,
     ) -> Option<(usize, usize, Option<u32>)> {
+        let at = (self.rewind_stride, self.cuts);
         let mut best: Option<(usize, usize, Option<u32>)> = None;
         for (idx, &slot) in self.free.iter().enumerate() {
             let Some((len, restored)) = self.exact[slot as usize]
                 .as_ref()
-                .and_then(|e| match_exact(e, prompt, limit, drop, self.rewind_stride))
+                .and_then(|e| match_exact(e, prompt, limit, self.shift(drop), at))
             else {
                 continue;
             };
@@ -580,27 +607,10 @@ impl Kept {
         best
     }
 
-    /// Picks a spare free slot for non-destructive prefix forking.
-    fn pick_fork_slot(&self, exclude_idx: usize, src_len: usize) -> Option<usize> {
-        let mut best: Option<(usize, usize)> = None;
-        for (i, &s) in self.free.iter().enumerate() {
-            if i == exclude_idx {
-                continue;
-            }
-            let len = self.exact[s as usize].as_ref().map_or(0, |e| e.tail.len());
-            if len == 0 {
-                return Some(i);
-            }
-            if len < src_len && best.is_none_or(|(_, bl)| len < bl) {
-                best = Some((i, len));
-            }
-        }
-        best.map(|(i, _)| i)
-    }
-
     /// Drops `slot`'s exact tail, keeping its tokens for `take_evicted`.
     pub(crate) fn evict(&mut self, slot: u32) {
         if let Some(old) = self.take_tail(slot) {
+            self.lose(&old, 0);
             let _ = self.pool.release(old.run);
             self.evicted = (self.holds_evicted && old.clean_tail(0))
                 .then(|| tail_text(old.tail).map(|t| (slot, t)))
@@ -616,16 +626,6 @@ impl Kept {
     /// Slot and tokens of the last dropped tail.
     pub fn take_evicted(&mut self) -> Option<(u32, Vec<u32>)> {
         self.evicted.take()
-    }
-
-    /// Prefers an unused slot over a warm exact tail.
-    pub(crate) fn pick_miss_slot(&self) -> usize {
-        for idx in (0..self.free.len()).rev() {
-            if self.exact[self.free[idx] as usize].is_none() {
-                return idx;
-            }
-        }
-        0
     }
 
     fn admit_drop(&mut self, prompt: &[u128], limit: usize, drop: usize) -> Option<(u32, usize)> {
@@ -695,6 +695,7 @@ impl Kept {
         if let Some(laned) = &mut self.laned {
             laned[slot as usize] = 0;
         }
+        self.started(slot);
         self.count(skip);
     }
 
@@ -719,6 +720,8 @@ impl Kept {
             pool: self.pool.stats(),
             hits: self.hits,
             misses: self.misses,
+            lost: self.worths.lost,
+            reread: self.worths.reread,
         }
     }
 
@@ -752,17 +755,7 @@ impl Kept {
         if self.laned.is_none() {
             return Ok((Vec::new(), Vec::new()));
         }
-        let mut peaks: Vec<(u32, usize)> = Vec::new();
-        for r in rows {
-            let need = r.position as usize + 1;
-            if let Some((_, best)) = peaks.last_mut().filter(|(s, _)| *s == r.slot) {
-                *best = (*best).max(need);
-            } else if let Some((_, best)) = peaks.iter_mut().find(|(s, _)| *s == r.slot) {
-                *best = (*best).max(need);
-            } else {
-                peaks.push((r.slot, need));
-            }
-        }
+        let peaks = peaks(rows);
         let mut asks = Vec::with_capacity(peaks.len());
         for &(slot, need) in &peaks {
             let run = self
@@ -975,13 +968,16 @@ impl Kept {
         let yoco_floor = std::mem::take(&mut self.carry[slot as usize]);
         if let Some(run) = self.retain_slot(slot, rows) {
             let kept_at = self.next_stamp();
+            let worth = self.worth(slot, &history, rows);
             self.exact[slot as usize] = Some(ExactSlot {
                 run,
                 tail: history,
                 snaps,
+                asked: self.asked_len(slot),
                 kept_at,
                 floor,
                 yoco_floor,
+                worth,
             });
         }
     }
@@ -994,7 +990,8 @@ impl Kept {
         let run = self.runs[slot as usize].ok_or(Error::RowPlace)?;
         self.pool.truncate(run, rows)?;
         // The next grow rewrites the table past the kept pages.
-        lanes[slot as usize] = self.pool.pages(run)?.len();
+        let laned = &mut lanes[slot as usize];
+        *laned = (*laned).min(self.pool.pages(run)?.len());
         Ok(())
     }
 }

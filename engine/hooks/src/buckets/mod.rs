@@ -5,7 +5,7 @@ mod buckets_test;
 #[cfg(test)]
 mod pad_cut_test;
 
-use crate::EXACT_SPLIT_MIN_PROMPT;
+use crate::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT};
 
 /// Rounds a causal context length up to a power-of-two bucket.
 pub fn context_bucket(needed: usize, cap: usize) -> u64 {
@@ -81,6 +81,74 @@ pub fn prompt_tail_split(n: usize, start_pos: usize, tail_split: usize) -> usize
     } else {
         tail_split
     }
+}
+
+/// Where cuts count from: whole kept chunks count as unread.
+pub fn cut_start(skip: usize, chunk: usize) -> usize {
+    match skip.is_multiple_of(chunk) {
+        true => 0,
+        false => skip,
+    }
+}
+
+/// Where a cold read cuts prompts, if answers need it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColdCuts {
+    /// Rows of a piece, or 0 to use any state.
+    pub chunk: usize,
+    /// Rows a long prompt launches behind its last checkpoint.
+    pub last: usize,
+    /// Whether forced tokens may follow the prompt.
+    pub forced: bool,
+    /// Rows of the prompt, or 0 without an answer.
+    pub prompt: usize,
+}
+
+impl ColdCuts {
+    /// Whether a cold read of `n` rows cuts at `p`.
+    pub fn at(&self, p: usize, n: usize) -> bool {
+        let n = if self.prompt > 0 { self.prompt } else { n };
+        let last = match n >= EXACT_SPLIT_MIN_PROMPT {
+            true => self.last,
+            false => 1,
+        };
+        // Forced tokens move the last cut, not the others.
+        match p.is_multiple_of(self.chunk) {
+            true => p + last <= n,
+            false => p + last == n && !self.forced,
+        }
+    }
+}
+
+/// Most rows of one answer in steps of `step` rows.
+pub fn slot_cut((step, slot): (usize, usize)) -> usize {
+    match (step, slot) {
+        (0, _) => usize::MAX,
+        (_, 0) => step,
+        _ => step.min(slot),
+    }
+}
+
+/// Queued rows beside each answer's own, short queues first.
+pub fn share_rows(queued: &[usize], cut: (usize, usize)) -> Vec<usize> {
+    if cut.0 == 0 {
+        return queued.to_vec();
+    }
+    let most = slot_cut(cut) - 1;
+    let mut left = cut.0.saturating_sub(queued.len());
+    let mut order: Vec<usize> = (0..queued.len()).collect();
+    order.sort_by_key(|&i| queued[i]);
+    let mut out = vec![0; queued.len()];
+    for i in order {
+        out[i] = queued[i].min(most).min(left);
+        left -= out[i];
+    }
+    out
+}
+
+/// Rows a long prompt launches behind its last checkpoint.
+pub fn last_rows(knob: impl Fn(&str, &str) -> Option<usize>) -> usize {
+    knob("spec", "last_rows").unwrap_or(EXACT_TAIL_SPLIT)
 }
 
 /// Cuts chunk `len` at the stateful split before prompt end.

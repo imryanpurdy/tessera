@@ -13,7 +13,7 @@ fn fork_live_prefix() {
     let leader = kept.admit_exact_snap(&[7; 64], 0).unwrap();
     kept.grow(leader.slot, 32).unwrap();
     let mut snaps = SnapTrack::default();
-    let id = snaps.pick_or_force(32, 64, true);
+    let id = snaps.pick_cut((32, 64), 64, true);
     assert!(id >= 6);
     snaps.record(32, id);
     assert_eq!(snaps.best_host_snap(40), Some((32, id)));
@@ -52,7 +52,7 @@ fn plan_coalesce_cases() {
 
     let mut snaps = SnapTrack::default();
     let empty = SnapTrack::default();
-    let id = snaps.pick_or_force(1984, 2200, true);
+    let id = snaps.pick_cut((1984, 2200), 64, true);
     snaps.record(1984, id);
     let no_cuts = CoalesceCuts::new(4, |_, _| None);
 
@@ -108,7 +108,7 @@ fn plan_coalesce_cases() {
     // Warm adoption preserves extra forced landmark cap across extensions.
     let mut s2 = SnapTrack::default();
     for pos in [1024, 1152] {
-        let lid = s2.pick_or_force(pos, 1600, true);
+        let lid = s2.pick_cut((pos, 1600), 64, true);
         s2.record(pos, lid);
     }
     assert_eq!(
@@ -172,7 +172,7 @@ fn pick_waiting_edge_cases() {
     let leader = fit_kept.admit_exact_snap(&base, 0).unwrap();
     fit_kept.grow(leader.slot, 1088).unwrap();
     let mut snaps = SnapTrack::default();
-    let sid = snaps.pick_or_force(1088, base.len(), true);
+    let sid = snaps.pick_cut((1088, base.len()), 64, true);
     snaps.record(1088, sid);
     let ls = [CoalesceLeader::of(
         leader.slot,
@@ -291,4 +291,45 @@ fn visual_cache() {
             k.finish(ad.slot, Vec::new());
         }
     }
+}
+
+/// Only whole pages below a paused piece are shared.
+#[test]
+fn paused_rows_stay_own() {
+    let tokens: Vec<u32> = (0..2200).map(|i| i % 97 + 1).collect();
+    let request = Request {
+        tokens: tokens.clone(),
+        ..Request::default()
+    };
+    let waiting = VecDeque::from([(request, ())]);
+    // The piece's own pages are there before its rows.
+    for (fed, whole) in [(1024, 16), (1100, 17), (1151, 17), (2047, 31)] {
+        let mut kept = Kept::paged(2, 4096, 128, 64);
+        let lead = kept.admit_exact_snap(&tokens, 0).unwrap().slot;
+        kept.grow(lead, tokens.len()).unwrap();
+        let at = (tokens.len(), fed, fed);
+        let leader = [CoalesceLeader::of(lead, &tokens, at, None).fixed()];
+        let cfg = CoalesceCfg::batch(true, false, false);
+        let (picked, _) = pick(&mut kept, &waiting, &leader, cfg, |_, _| true);
+        let ad = picked.unwrap().1;
+        assert_eq!((ad.source_slot, ad.skip), (lead, whole * 64));
+        // A copy would mean writing a shared page.
+        let (_, copies) = kept.grow(ad.slot, tokens.len()).unwrap();
+        assert!(copies.is_empty());
+        let [theirs, own] = [lead, ad.slot].map(|slot| kept.pages(slot).unwrap());
+        assert_eq!(theirs[..whole], own[..whole]);
+        assert!(theirs[whole..].iter().all(|page| !own.contains(page)));
+    }
+}
+
+/// A shorter last launch keeps the tail checkpoint's ID.
+#[test]
+fn tail_id_by_knob() {
+    let last = |rows| crate::last_rows(move |_, _| rows);
+    assert_eq!((last(None), last(Some(16))), (64, 16));
+    let pick = |end, last| SnapTrack::default().pick_cut((end, 512), last, false);
+    assert_eq!((pick(448, 64), pick(496, 16)), (2, 2));
+    assert_ne!(pick(496, 64), 2);
+    // A piece ending 64 rows early has another ID.
+    assert_ne!(pick(448, 16), 2);
 }
