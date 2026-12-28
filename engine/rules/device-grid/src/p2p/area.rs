@@ -1,37 +1,71 @@
 //! Peer memory setup and rank agreement.
 
-use super::fused::Peers;
+use super::agree::{self, Setting};
+use super::fused::{LAST_ACKS, Peers, intel_defines, last_acks_source};
 #[cfg(target_os = "linux")]
 use super::shm;
 use super::{
-    BASE, CommError, Device, DeviceBuffer, Error, Gpu, MAX_RANKS, P2pKnobs, Transport, ack_offset,
-    area_bytes, bytes_of, resident_payload, resident_ranges,
+    BASE, CommError, Device, DeviceBuffer, Error, Gpu, KernelArgs, Launch, MAX_RANKS, P2p,
+    P2pKnobs, Transport, ack_offset, area_bytes, bytes_of, resident_payload, resident_ranges,
 };
+use std::time::{Duration, Instant};
 use tessera_gpukit::device::IpcHandle;
 
 pub(super) fn agree<T>(
     boot: &mut dyn Transport,
     local: Result<T, Error>,
     failure: &str,
+    shared: &[Setting],
 ) -> Result<T, Error> {
-    let verdicts = boot.exchange(&[u8::from(local.is_ok())])?;
+    let verdicts = boot.exchange(&agree::verdict(local.is_ok(), shared))?;
     let value = local?;
-    if verdicts.len() != boot.ranks() as usize || verdicts.iter().any(|v| v.as_slice() != [1]) {
+    if verdicts.len() != boot.ranks() as usize || verdicts.iter().any(|v| v.first() != Some(&1)) {
         return Err(CommError::Fit(failure.into()).into());
     }
+    agree::check(&verdicts, shared)?;
     Ok(value)
 }
+
+/// Tells all peers that this rank has read an exchange.
+pub(super) type LastAcks = Box<dyn Fn(u64) -> Result<(), Error> + Send>;
 
 pub(super) enum Area<D: Device> {
     Ipc {
         _peers: Peers<D>,
         buffer: DeviceBuffer<D>,
+        /// Only where small programs leave acks to the next exchange.
+        last_acks: Option<LastAcks>,
     },
     #[cfg(target_os = "linux")]
     Shm(shm::ShmArea<D>),
 }
 
-impl<D: Device> Area<D> {
+impl<D> Area<D>
+where
+    D: Device + Launch<Kernel = <D as Device>::Kernel>,
+{
+    /// The program that acks an exchange which no other follows.
+    fn last_acks(
+        ctx: &D,
+        rank: u32,
+        resolved: &P2pKnobs,
+        table: [u64; MAX_RANKS],
+    ) -> Result<LastAcks, Error> {
+        let text = intel_defines(resolved) + &last_acks_source();
+        let kernel = ctx.compile_with(&text, LAST_ACKS, &["-cl-std=CL2.0"])?;
+        let ctx = ctx.clone();
+        Ok(Box::new(move |seq| {
+            let mut args = KernelArgs::new();
+            for area in &table[..4] {
+                args.u64(*area);
+            }
+            args.u64(seq).u32(rank);
+            ctx.launch(&kernel, (1, 1, 1), (16, 1, 1), 0, &mut args)?;
+            ctx.finish()?;
+            Ok(())
+        }))
+    }
+
     pub(super) fn open(
         ctx: &D,
         boot: &mut dyn Transport,
@@ -102,6 +136,14 @@ impl<D: Device> Area<D> {
                 }
             }
         }
+        let wanted = resolved.owes_acks() && D::BACKEND == Gpu::Intel && ranks == 4;
+        let last_acks = (wanted && open_err.is_none())
+            .then(|| Self::last_acks(ctx, rank, resolved, *table))
+            .transpose()
+            .unwrap_or_else(|e| {
+                open_err = Some(e);
+                None
+            });
         // Every rank reports open status so auto fallback stays synced.
         let verdicts = boot.exchange(&[u8::from(open_err.is_none())])?;
         if open_err.is_some()
@@ -126,6 +168,65 @@ impl<D: Device> Area<D> {
         Ok(Self::Ipc {
             _peers: peers,
             buffer: area,
+            last_acks,
         })
+    }
+}
+
+/// How long drop waits for peers' final acks.
+const DRAIN: Duration = Duration::from_secs(2);
+
+/// Whether every peer of `me` has read exchange `want`.
+pub(super) fn acked(raw: &[u8], stride: usize, me: u32, want: u64) -> bool {
+    let (words, _) = raw.as_chunks::<8>();
+    let mut acks = words.iter().step_by(stride).zip(0..);
+    acks.all(|(ack, peer)| peer == me || u64::from_ne_bytes(*ack) >= want)
+}
+
+impl<D: Device> Drop for P2p<D> {
+    fn drop(&mut self) {
+        let ended = self.ctx.finish().is_ok();
+        if self.broken {
+            return;
+        }
+        let mut seq_raw = [0u8; 8];
+        if self.seq.read_bytes(&mut seq_raw).is_err() {
+            return;
+        }
+        let seq = u64::from_ne_bytes(seq_raw);
+        if seq <= BASE {
+            return;
+        }
+        let want = seq - 1;
+        // These acks lack a next exchange. All reads have ended.
+        if let Area::Ipc {
+            last_acks: Some(ack),
+            ..
+        } = &self.area
+            && ended
+            && let Err(e) = ack(want)
+        {
+            eprintln!("rank {}: last p2p acks: {e}", self.rank);
+        }
+        let stride = if D::BACKEND == Gpu::Intel { 8 } else { 1 };
+        let offset = ack_offset(self.ranks);
+        let mut raw = vec![0u8; self.ranks as usize * stride * 8];
+        let start = Instant::now();
+        while start.elapsed() < DRAIN {
+            match &self.area {
+                Area::Ipc { buffer, .. } => {
+                    let ptr = buffer.device_ptr() + offset as u64;
+                    if self.ctx.download(ptr, &mut raw).is_err() {
+                        break;
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                Area::Shm(area) => area.read_acks(&mut raw),
+            }
+            if acked(&raw, stride, self.rank, want) {
+                break;
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
     }
 }

@@ -1,6 +1,6 @@
 //! Direct GPU-to-GPU all-reduce over IPC and SM stores.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tessera_device::resident::{Error, Status, backend};
 use tessera_device::{Options, flatten};
 use tessera_engine_comm::{Error as CommError, Transport};
@@ -10,29 +10,39 @@ use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_lower::Knobs;
 use tessera_mem::DType;
 use tessera_p2p_ce::{DEFAULT_MIN_BYTES as CE_MIN_BYTES, P2pCe, P2pSmI8};
-use tessera_run::{AddNorm, HcPostSum, Sum};
+use tessera_run::{AddNorm, GatherOp, HcPostSum, SplitGather, Sum, WideSum};
 
+mod agree;
 mod area;
 #[cfg(all(test, target_os = "linux"))]
 mod area_test;
 mod fused;
 #[cfg(test)]
 mod fused_test;
+mod once;
+#[cfg(test)]
+mod once_test;
 mod schedule;
 #[cfg(target_os = "linux")]
 mod shm;
+mod watch;
+mod wide;
 
 use area::Area;
 pub use fused::sum_plan;
 use fused::{FUSED_MAX_WIDTH, P2pKnobs};
 pub(crate) use fused::{
     HC_POST_BF16_ENTRY, HC_POST_ENTRY, ONE_SHOT_MAX, SUM_NORM_BF16_ENTRY, SUM_NORM_ENTRY,
-    VERIFY_ONE_SHOT_MAX, ack_offset, area_bytes, fast_sched, fast_sync_sched, intel_sched,
-    intel_source, lean_sched, lean_sum_on, p2p_fast_on, p2p_fast_sync_on, resident_payload,
-    resident_ranges, resolve_knobs, source,
+    VERIFY_ONE_SHOT_MAX, ack_offset, area_bytes, fast_sched, fast_sync_sched, intel_defines,
+    intel_sched, intel_source, killed, lean_sched, resident_payload, resident_ranges,
+    resolve_knobs, source,
 };
+use once::{Bulk, Even, Gathers};
 pub use schedule::Schedule;
-pub(crate) use schedule::pick;
+use schedule::{COLLECT_GRID_BYTES, INTEL_SPINS};
+pub(crate) use schedule::{most_groups, pick, resolved_grids, spin_limit};
+use watch::Watch;
+use wide::Wide;
 
 const ENTRY: &str = "tessera_p2p_sum";
 const MOVE_ENTRY: &str = "tessera_p2p_move_fwd";
@@ -80,6 +90,9 @@ pub(crate) const CROSSOVER: usize = 24 << 10;
 /// Byte threshold switching multi-rank sums to reduce-scatter and all-gather.
 const SCATTER_CROSSOVER: usize = 256 << 10;
 
+/// Work groups that copy large payloads.
+pub(crate) const LARGE_GRID: u32 = 16;
+
 const BASE: u64 = 3;
 const RING: usize = 4;
 const CNT_STRIDE: usize = MAX_RANKS + 2;
@@ -110,6 +123,23 @@ tessera_lower::knob_table! {
     intel_p2p_fast = 1, chip "0xe223";
     intel_p2p_fast_sync = 0, knob 0..=1;
     intel_p2p_fast_sync = 1, chip "0xe223";
+    // Unsplit gathers up to this take one launch and round.
+    intel_gather_once_bytes = 0, knob 0..=MAX_BYTES as u64;
+    intel_gather_once_bytes = ONE_SHOT_MAX, chip "0xe223";
+    // Rows up to which a send runs before other launches.
+    intel_split_gather_rows = 0, knob 0..=1024;
+    intel_split_gather_rows = 16, chip "0xe223";
+    // Ranks with unlike settings refuse to start.
+    intel_rank_check = 0, knob 0..=1;
+    intel_rank_check = 1, chip "0xe223";
+    // The host ends waits before the driver resets a card.
+    intel_host_stop = 0, knob 0..=1;
+    intel_host_stop = 1, chip "0xe223";
+    intel_stop_ms = watch::STOP_MS, knob 50..=10_000;
+    intel_stop_ms = 500, chip "0xe223";
+    // Even exchanges in a small program, 2 with 256 registers.
+    intel_bulk = 0, knob 0..=2;
+    intel_bulk = 2, chip "0xe223";
     p2p_ce = 0, knob 0..=1;
     p2p_ce_bytes = CE_MIN_BYTES, knob 0..=MAX_BYTES as u64;
     p2p_ce_i8 = 1, knob 0..=1;
@@ -118,35 +148,6 @@ tessera_lower::knob_table! {
     gather_wire = 2, knob 0..=2;
     wire_fp4 = 0, knob ["off", "e2m1", "rfp4", "lm4", "lm6"];
     wire_i8 = 0, knob 0..=1;
-}
-pub(crate) fn resolved_grids(resolved: &P2pKnobs, units: u32) -> (u32, u32) {
-    let units = units.max(1);
-    let large_grid = resolved.grid.map_or(LARGE_GRID, |g| g as u32).min(units);
-    let collect_grid = resolved
-        .collect_grid
-        .or(resolved.grid)
-        .map_or((units / 2).clamp(LARGE_GRID, COLLECT_GRID_MAX), |g| {
-            g as u32
-        })
-        .min(units);
-    (large_grid, collect_grid)
-}
-
-pub(crate) const LARGE_GRID: u32 = 16;
-const COLLECT_GRID_MAX: u32 = 64;
-const COLLECT_GRID_BYTES: usize = 1 << 20;
-/// Ranks may still load when the first sum starts.
-const TIMEOUT: Duration = Duration::from_secs(120);
-/// Default Intel spin budget per wait.
-pub(crate) const INTEL_SPINS: usize = 5_000_000;
-
-/// Kernel timeout units: Intel counts spins, others count timer ticks.
-pub(crate) fn spin_limit(intel: bool, ticks: f64, spins: u64) -> u64 {
-    if intel {
-        spins
-    } else {
-        (TIMEOUT.as_secs_f64() * ticks) as u64
-    }
 }
 
 /// GPU all-reduce over IPC or mapped host memory.
@@ -186,6 +187,8 @@ pub struct P2p<D: Device> {
     collect_grid: u32,
     cross: [usize; 2],
     one_shot_max: usize,
+    gathers: Gathers<D>,
+    bulk: Option<Bulk<<D as Device>::Kernel>>,
     /// Whether the fused norm / hc-post consumers are enabled.
     fused_norm: bool,
     fused_hc_post: bool,
@@ -206,50 +209,8 @@ pub struct P2p<D: Device> {
     p2p_ce: Option<P2pCe<D>>,
     sm_i8: Option<P2pSmI8<D>>,
     gather_wire: u8,
-}
-
-/// How long drop waits for peers' final acks.
-const DRAIN: Duration = Duration::from_secs(2);
-
-impl<D: Device> Drop for P2p<D> {
-    fn drop(&mut self) {
-        let _ = self.ctx.finish();
-        if self.broken {
-            return;
-        }
-        let mut seq_raw = [0u8; 8];
-        if self.seq.read_bytes(&mut seq_raw).is_err() {
-            return;
-        }
-        let seq = u64::from_ne_bytes(seq_raw);
-        if seq <= BASE {
-            return;
-        }
-        let want = seq - 1;
-        let stride = if D::BACKEND == Gpu::Intel { 8 } else { 1 };
-        let offset = ack_offset(self.ranks);
-        let mut raw = vec![0u8; self.ranks as usize * stride * 8];
-        let start = Instant::now();
-        while start.elapsed() < DRAIN {
-            match &self.area {
-                Area::Ipc { buffer, .. } => {
-                    let ptr = buffer.device_ptr() + offset as u64;
-                    if self.ctx.download(ptr, &mut raw).is_err() {
-                        break;
-                    }
-                }
-                #[cfg(target_os = "linux")]
-                Area::Shm(area) => area.read_acks(&mut raw),
-            }
-            let (chunks, _) = raw.as_chunks::<8>();
-            let done = (0..self.ranks as usize)
-                .all(|p| p == self.rank as usize || u64::from_ne_bytes(chunks[p * stride]) >= want);
-            if done {
-                break;
-            }
-            std::thread::sleep(Duration::from_micros(100));
-        }
-    }
+    wide: Option<Wide<<D as Device>::Kernel>>,
+    watch: Option<Watch<D>>,
 }
 
 fn bytes_of<T: Copy>(values: &[T]) -> &[u8] {
@@ -267,12 +228,23 @@ where
             let what = format!("p2p rank {rank} of {ranks} (supports 2..={MAX_RANKS})");
             return Err(Error::Comm(CommError::Fit(what)));
         }
-        let resolved = resolve_knobs(knobs, &ctx.platform().arch);
+        let resolved = resolve_knobs(knobs, &ctx.platform().arch).without(killed);
+        let shared = match D::BACKEND {
+            Gpu::Intel => agree::settings(&resolved, ctx.platform().units as u32),
+            _ => Vec::new(),
+        };
+        let stop = resolved.host_stop.then_some(resolved.stop_ms as u64);
         let mut table = [0u64; MAX_RANKS];
         let area = Area::open(ctx, boot, &resolved, &mut table)?;
-        // All ranks must choose the same transport.
+        // All ranks must choose the same transport and paths.
         let local = Self::build(ctx, rank, ranks, resolved, area, table);
-        area::agree(boot, local, "peer p2p setup failed")
+        let mut p2p = area::agree(boot, local, "peer p2p setup failed", &shared)?;
+        if let Some(ms) = stop.filter(|_| D::BACKEND == Gpu::Intel) {
+            let local = p2p.watch_waits(boot, Duration::from_millis(ms));
+            // Without its own watch a rank could stall the others.
+            area::agree(boot, local, "peer host stop setup failed", &[])?;
+        }
+        Ok(p2p)
     }
 
     fn build(
@@ -286,11 +258,13 @@ where
         let shm = !matches!(area, Area::Ipc { .. });
         let limit = ctx.platform().limits.group_threads as u32;
         let threads = (limit.min(resolved.threads) & !31).max(32);
-        let (large_grid, collect_grid) = resolved_grids(&resolved, ctx.platform().units as u32);
+        let cores = ctx.platform().units as u32;
+        let (large_grid, collect_grid) = resolved_grids(&resolved, cores);
         let cross = resolved.cross;
         let (text, fp4_text, flags): (String, Option<String>, &[&str]) = if D::BACKEND == Gpu::Intel
         {
-            (intel_source(), None, &["-cl-std=CL2.0"])
+            let text = intel_defines(&resolved) + &intel_source();
+            (text, None, &["-cl-std=CL2.0"])
         } else {
             let options = Options::plain(backend::<D>()?);
             let mut flat = flatten("p2p.kernel", &source(), &|_| None, &options)?.text;
@@ -340,6 +314,16 @@ where
         let rs_bf16_kernel = compile(RS_BF16_ENTRY)?;
         let rs_fp16_kernel = compile(RS_FP16_ENTRY)?;
         let rs_fp8_kernel = compile_wide(RS_FP8_ENTRY)?;
+        let four_lsc = D::BACKEND == Gpu::Intel && !shm && ranks == 4;
+        let gathers = Gathers::open(&resolved, four_lsc, |entry| {
+            let text = intel_defines(&resolved) + &fused::once_source(false);
+            ctx.compile_with(&text, entry, flags)
+        })?;
+        let size = (cores, threads, large_grid);
+        let open = || Bulk::open(rank, &resolved, size, |t, e| ctx.compile_with(t, e, flags));
+        let bulk = four_lsc.then(open).transpose()?.flatten();
+        let open = || Wide::open(rank, &resolved, cores, |t, e| ctx.compile_with(t, e, flags));
+        let wide = four_lsc.then(open).flatten();
         // Fused consumers are Intel-only and best effort.
 
         // A compile failure leaves the unfused path in place.
@@ -368,7 +352,8 @@ where
             RING * CNT_STRIDE * size_of::<u32>() + RING * 2 * MAX_RANKS * size_of::<u64>();
         let counters = DeviceBuffer::alloc(ctx, counters_bytes)?;
         counters.zero()?;
-        let fault = DeviceBuffer::alloc(ctx, size_of::<u32>())?;
+        // The fault word, then the watch page's address.
+        let fault = DeviceBuffer::alloc(ctx, 2 * size_of::<u64>())?;
         fault.zero()?;
         let seq = DeviceBuffer::alloc(ctx, size_of::<u64>() + crate::TIMING_BYTES)?;
         seq.zero()?;
@@ -424,6 +409,8 @@ where
             collect_grid,
             cross,
             one_shot_max: resolved.one_shot_max,
+            gathers,
+            bulk,
             fused_norm: resolved.sum_add_norm,
             fused_hc_post: resolved.hc_post_sum,
             fused_max_width: resolved.fused_max_width,
@@ -435,12 +422,14 @@ where
             last: [0; 2],
             seen_paths: 0,
             broken: false,
-            lean_sum: !shm && resolved.lean_sum && lean_sum_on(),
-            p2p_fast: !shm && resolved.p2p_fast && p2p_fast_on(),
-            p2p_fast_sync: !shm && resolved.p2p_fast_sync && p2p_fast_sync_on(),
+            lean_sum: !shm && resolved.lean_sum,
+            p2p_fast: !shm && resolved.p2p_fast,
+            p2p_fast_sync: !shm && resolved.p2p_fast_sync,
             p2p_ce,
             sm_i8,
             gather_wire: resolved.gather_wire,
+            wide,
+            watch: None,
         })
     }
 
@@ -486,6 +475,7 @@ where
         if self.broken {
             return Err(Error::Plan("an earlier p2p sum failed".into()));
         }
+        self.gathers.ensure_idle()?;
         let (mut sched, mut grid) =
             pick(bytes, scatter_bytes, self.ranks, self.schedule, self.cross);
         if D::BACKEND == Gpu::Intel {
@@ -503,6 +493,14 @@ where
         sched = fast_sched(sched, grid, self.ranks, self.p2p_fast);
         sched = fast_sync_sched(sched, grid, self.ranks, self.p2p_fast_sync);
         Ok((sched, grid))
+    }
+
+    /// Groups of an exchange that copies `bytes`.
+    fn groups_for(&self, bytes: usize) -> u32 {
+        match bytes >= COLLECT_GRID_BYTES {
+            true => self.collect_grid,
+            false => self.large_grid,
+        }
     }
 
     fn finish_launch(
@@ -582,12 +580,12 @@ where
             && u64::from(len) * u64::from(self.ranks) == u64::from(total);
         let elem_bytes = if bf16 { 2 } else { 4 };
         let bytes = if even { len as usize } else { total as usize } * elem_bytes;
-        let grid_hint = if bytes >= COLLECT_GRID_BYTES {
-            self.collect_grid
-        } else {
-            self.large_grid
-        };
-        let (sched, grid, mut args) = self.prepare(bytes, bytes, from, to, Some(grid_hint))?;
+        let small = even && bf16 && wire == DType::Bf16;
+        if small && once::even(self, Even::sum(from, to, bytes))? {
+            return Ok(());
+        }
+        let groups = Some(self.groups_for(bytes));
+        let (sched, grid, mut args) = self.prepare(bytes, bytes, from, to, groups)?;
         let sched = if bf16 { sched | SCHED_IO_BF16 } else { sched };
         args.u32(start).u32(len).u32(total);
         let kernel = match wire {
@@ -612,12 +610,14 @@ where
             return Ok(());
         }
         let (start, part, limit) = slice;
-        let grid_hint = if bytes >= COLLECT_GRID_BYTES {
-            self.collect_grid
-        } else {
-            self.large_grid
-        };
-        let (sched, grid, mut args) = self.prepare(bytes, bytes, from, to, Some(grid_hint))?;
+        let word = if bf16 { 2 } else { 4 };
+        let ends = u64::from(part) | (u64::from(start) << 32);
+        let rows = Even::rows(from, to, part as usize * word, ends);
+        if limit == part && once::raw(wire, bf16) && once::even(self, rows)? {
+            return Ok(());
+        }
+        let groups = Some(self.groups_for(bytes));
+        let (sched, grid, mut args) = self.prepare(bytes, bytes, from, to, groups)?;
         let sched = if bf16 { sched | SCHED_IO_BF16 } else { sched };
         args.u32(start).u32(part).u32(limit);
         let kernel = match wire {
@@ -634,6 +634,7 @@ where
         from: u64,
         to: u64,
         shape: (usize, usize, usize, usize),
+        max_part: usize,
         wire: DType,
         bf16: bool,
     ) -> Result<bool, tessera_run::Error> {
@@ -650,6 +651,19 @@ where
         if !fits {
             return Ok(false);
         }
+        let op = SplitGather {
+            from,
+            to,
+            part,
+            total,
+            rows,
+            my_off,
+            bf16,
+        };
+        let whole = once::whole(self, op, max_part, wire);
+        if whole.map_err(|e| tessera_run::Error::Sums(Box::new(e)))? {
+            return Ok(true);
+        }
         let (Ok(part), Ok(total), Ok(rows), Ok(my_off)) = (
             u32::try_from(part),
             u32::try_from(total),
@@ -661,6 +675,14 @@ where
         fused::launch_gather(self, from, to, (part, total, rows, my_off), wire, bf16)
             .map_err(|e| tessera_run::Error::Sums(Box::new(e)))?;
         Ok(true)
+    }
+
+    /// Queues the send or the wait of a split gather.
+    fn gather_phase(&mut self, op: GatherOp<'_>, wait: bool) -> Result<bool, tessera_run::Error> {
+        let Some((op, _)) = once::part_of(op, (self.rank, self.ranks)) else {
+            return Ok(false);
+        };
+        once::phase(self, op, wait).map_err(|e| tessera_run::Error::Sums(Box::new(e)))
     }
 
     fn check_alive(&self) -> Result<(), tessera_run::Error> {
@@ -697,10 +719,12 @@ where
     }
 
     fn status(&mut self) -> Result<(), Error> {
+        self.gathers.forget();
         self.ctx.finish()?;
         let mut raw = [0u8; 4];
         self.fault.read_bytes(&mut raw)?;
         let code = u32::from_ne_bytes(raw);
+        let ended = self.watch.as_ref().is_some_and(|w| w.ended(code != 0));
         if code != 0 {
             self.broken = true;
             return Err(Error::Fault {
@@ -708,6 +732,12 @@ where
                 pool: 0,
                 ordinal: self.read_seq().unwrap_or(BASE),
             });
+        }
+        if ended {
+            self.broken = true;
+            // This rank got through, another did not.
+            let what = "another rank dropped this step".into();
+            return Err(Error::Comm(CommError::Fit(what)));
         }
         Ok(())
     }
@@ -765,6 +795,10 @@ where
         fused::launch_hc_post(self, args).map_err(|e| tessera_run::Error::Sums(Box::new(e)))
     }
 
+    fn sum_wide(&mut self, args: WideSum) -> Result<bool, tessera_run::Error> {
+        wide::launch(self, &args).map_err(|e| tessera_run::Error::Sums(Box::new(e)))
+    }
+
     fn gather(
         &mut self,
         from: u64,
@@ -777,10 +811,11 @@ where
             return Ok(false);
         }
         let my_off = self.rank as usize * (part / rows);
-        self.gather_typed(from, to, (part, total, rows, my_off), DType::F32, false)
+        let shape = (part, total, rows, my_off);
+        self.gather_typed(from, to, shape, part, DType::F32, false)
     }
 
-    fn gather_parts(&mut self, op: tessera_run::GatherOp<'_>) -> Result<bool, tessera_run::Error> {
+    fn gather_parts(&mut self, op: GatherOp<'_>) -> Result<bool, tessera_run::Error> {
         let rank = self.rank as usize;
         if op.widths.len() != self.ranks as usize || op.widths[rank] * op.rows != op.part {
             return Ok(false);
@@ -798,6 +833,11 @@ where
             op.from,
             op.to,
             (op.part, op.total, op.rows, my_off),
+            // An empty share keeps every rank off the one round.
+            match op.widths.contains(&0) {
+                true => 0,
+                false => op.widths.iter().max().map_or(0, |w| w * op.rows),
+            },
             wire,
             op.bf16,
         )
@@ -815,7 +855,8 @@ where
             return Ok(false);
         }
         let my_off = self.rank as usize * (part / rows);
-        self.gather_typed(from, to, (part, total, rows, my_off), DType::Bf16, true)
+        let shape = (part, total, rows, my_off);
+        self.gather_typed(from, to, shape, part, DType::Bf16, true)
     }
 
     fn reduce_scatter(&mut self, op: tessera_run::SliceOp) -> Result<bool, tessera_run::Error> {
@@ -862,6 +903,34 @@ where
         self.launch_gather_rows(from, to, (start_u, part_u, limit_u), bytes, wire, op.bf16)
             .map_err(|e| tessera_run::Error::Sums(Box::new(e)))?;
         Ok(true)
+    }
+
+    fn all_to_all(&mut self, op: SplitGather) -> Result<bool, tessera_run::Error> {
+        self.check_alive()?;
+        once::own_rows(self, op).map_err(|e| tessera_run::Error::Sums(Box::new(e)))
+    }
+
+    fn supports_split_gather(&self, op: GatherOp<'_>) -> bool {
+        once::part_of(op, (self.rank, self.ranks))
+            .is_some_and(|(op, max_part)| once::supports(self, &op, max_part))
+    }
+
+    fn gather_send(&mut self, op: GatherOp<'_>) -> Result<bool, tessera_run::Error> {
+        self.gather_phase(op, false)
+    }
+
+    fn gather_wait(&mut self, op: GatherOp<'_>) -> Result<bool, tessera_run::Error> {
+        self.gather_phase(op, true)
+    }
+
+    fn reclaim_scratch(&mut self) -> Result<(), tessera_run::Error> {
+        self.gathers.forget();
+        Ok(())
+    }
+
+    fn pause(&mut self) -> Result<(), tessera_run::Error> {
+        self.gathers.forget();
+        Ok(())
     }
 
     fn capturable(&self) -> bool {

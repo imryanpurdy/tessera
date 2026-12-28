@@ -1,5 +1,6 @@
 //! Intel fused all-reduce consumers and the residency they lean on.
 
+use super::watch::STOP_DEFINE;
 use super::{
     AddNorm, COLLECT_GRID_BYTES, DType, Device, Error, HcPostSum, KernelArgs, Launch, MAX_BYTES,
     P2p, SCHED_IO_BF16, SLOT_BYTES, Schedule, pick, resolved_grids, wire_bytes,
@@ -10,13 +11,9 @@ use tessera_lower::Knobs;
 const KERNEL: &str = include_str!("p2p.kernel");
 const RFP4: &str = include_str!("rfp4.kernel");
 const OPS: &str = include_str!("ops.kernel");
-const OPS_U4: &str = include_str!("ops_u4.kernel");
 const SCATTER: &str = include_str!("scatter.kernel");
 const COLLECT: &str = include_str!("collect.kernel");
 const GATHER: &str = include_str!("gather.kernel");
-const INTEL: &str = include_str!("intel.kernel");
-const ONESHOT: &str = include_str!("oneshot.kernel");
-const NORM: &str = include_str!("norm.kernel");
 
 /// Full P2P kernel source combining sum and collective kernels.
 pub(crate) fn source() -> String {
@@ -44,9 +41,40 @@ pub(crate) fn format_source(
     out
 }
 
+/// Defines an Intel build with these knobs starts with.
+pub(crate) fn intel_defines(knobs: &P2pKnobs) -> String {
+    let stop = if knobs.host_stop { STOP_DEFINE } else { "" };
+    stop.to_owned()
+}
+
 /// Full Intel OpenCL P2P kernel source.
 pub(crate) fn intel_source() -> String {
-    format!("{INTEL}\n{OPS_U4}\n{OPS}\n{ONESHOT}\n{SCATTER}\n{COLLECT}\n{GATHER}\n{NORM}")
+    tessera_intel_grid::source(OPS, [SCATTER, COLLECT, GATHER])
+}
+
+/// One module for one-round gathers and even exchanges.
+pub(crate) fn once_source(next_acks: bool) -> String {
+    tessera_intel_grid::once_source(OPS, next_acks)
+}
+
+/// Frees the parts of an exchange that no other follows.
+pub(crate) const LAST_ACKS: &str = "tessera_p2p_last_acks";
+
+/// The small module with the program for the last acks.
+pub(crate) fn last_acks_source() -> String {
+    "#define P2P_LAST_ACKS 1\n".to_owned() + &once_source(true)
+}
+
+tessera_lower::knob_table! {
+    kernel "p2p_sum" as FlagTune;
+    // Flags also free the slots of the exchange before.
+    intel_next_acks = 0, knob 0..=1;
+    intel_next_acks = 1, chip "0xe223";
+    // Most rows of the joined sums that do.
+    intel_next_acks_rows = 64, knob 1..=64;
+    // Joined sums cross in halves from here on, unless 0.
+    intel_halves_rows = 0, knob 0..=64;
+    intel_halves_rows = 28, chip "0xe223";
 }
 
 pub(crate) const SUM_NORM_ENTRY: &str = "tessera_p2p_sum_norm";
@@ -95,12 +123,8 @@ where
     let (part, total, rows, my_off) = shape;
     let part_bytes = wire_bytes(part as usize, wire);
     let total_bytes = wire_bytes(total as usize, wire);
-    let grid_hint = if total_bytes >= COLLECT_GRID_BYTES {
-        p.collect_grid
-    } else {
-        p.large_grid
-    };
-    let (sched, grid, mut args) = p.prepare(part_bytes, part_bytes, from, to, Some(grid_hint))?;
+    let groups = Some(p.groups_for(total_bytes));
+    let (sched, grid, mut args) = p.prepare(part_bytes, part_bytes, from, to, groups)?;
     let sched = if bf16 { sched | SCHED_IO_BF16 } else { sched };
     args.u32(part).u32(total).u32(rows).u32(my_off);
     let kernel = match wire {
@@ -127,6 +151,26 @@ pub(crate) struct P2pKnobs {
     pub lean_sum: bool,
     pub p2p_fast: bool,
     pub p2p_fast_sync: bool,
+    /// Largest share an unsplit one-round gather sends, 0 for none.
+    pub gather_once_max: usize,
+    /// Most rows a split gather carries, up to `one_shot_max`.
+    pub split_gather_rows: usize,
+    pub rank_check: bool,
+    /// The host ends waits past `stop_ms`.
+    pub host_stop: bool,
+    pub stop_ms: usize,
+    /// One-shot sums run the wide-residual step after them.
+    pub fuse_wide: bool,
+    /// Bytes up to which the plan joins sums, or 0.
+    pub joined_max: usize,
+    /// Bytes up to which own rows cross alone, or 0.
+    pub own_max: usize,
+    /// Whether even exchanges take a small program, and which.
+    pub bulk: usize,
+    /// Most rows of joined sums whose flags free older slots.
+    pub next_acks: usize,
+    /// Fewest rows of joined sums in halves, or 0.
+    pub halves: usize,
     pub ce: (bool, usize, bool, bool, Option<usize>),
     pub gather_wire: u8,
     pub wire_fp4: u8,
@@ -138,6 +182,7 @@ pub(crate) fn resolve_knobs(knobs: &Knobs, arch: &str) -> P2pKnobs {
     let scoped = crate::chip_knobs(knobs, arch);
     let local = super::Tune::of(&scoped);
     let group = super::Tune::of(knobs);
+    let flags = FlagTune::of(&scoped);
     P2pKnobs {
         threads: local.threads() as u32,
         grid: local.grid(),
@@ -154,6 +199,29 @@ pub(crate) fn resolve_knobs(knobs: &Knobs, arch: &str) -> P2pKnobs {
         lean_sum: local.intel_lean_sum() != 0,
         p2p_fast: local.intel_p2p_fast() != 0,
         p2p_fast_sync: local.intel_p2p_fast_sync() != 0,
+        gather_once_max: local.intel_gather_once_bytes(),
+        split_gather_rows: local.intel_split_gather_rows(),
+        rank_check: local.intel_rank_check() != 0,
+        host_stop: local.intel_host_stop() != 0,
+        stop_ms: local.intel_stop_ms(),
+        fuse_wide: !knobs
+            .sum_joins(tessera_lower::module::Target {
+                rows: 1,
+                chip: arch,
+            })
+            .is_empty(),
+        joined_max: tessera_lower::joined_sum_cap(knobs, arch),
+        own_max: tessera_lower::own_rows_cap(knobs, arch),
+        bulk: local.intel_bulk(),
+        // The copy engine keeps the acks it knows.
+        next_acks: match (group.p2p_ce(), flags.intel_next_acks()) {
+            (0, 1) => flags.intel_next_acks_rows(),
+            _ => 0,
+        },
+        halves: match group.p2p_ce() {
+            0 => flags.intel_halves_rows(),
+            _ => 0,
+        },
         ce: (
             group.p2p_ce() != 0,
             group.p2p_ce_bytes(),
@@ -169,8 +237,8 @@ pub(crate) fn resolve_knobs(knobs: &Knobs, arch: &str) -> P2pKnobs {
 
 /// Payload bytes where Intel Auto picks a one-shot push sum.
 pub(crate) const ONE_SHOT_MAX: usize = 16 << 10;
-/// 16 rows of 6144 f32 columns.
-pub(crate) const VERIFY_ONE_SHOT_MAX: usize = 16 * 6144 * 4;
+/// 64 rows of a joined sum, 3840 bf16 columns.
+pub(crate) const VERIFY_ONE_SHOT_MAX: usize = 64 * 3840 * 2;
 
 /// Bit flag in `sched` selecting the lean one-shot diet.
 pub(crate) const SCHED_LEAN_SUM: u32 = 32;
@@ -190,6 +258,30 @@ pub(crate) const DISABLE_P2P_FAST_ENV: &str = "TESSERA_DISABLE_P2P_FAST";
 /// Env kill switch for fast one-shot sync.
 pub(crate) const DISABLE_P2P_FAST_SYNC_ENV: &str = "TESSERA_DISABLE_P2P_FAST_SYNC";
 
+/// Env kill switch for every one-round gather, split or not.
+pub(crate) const DISABLE_GATHER_ONCE_ENV: &str = "TESSERA_DISABLE_P2P_GATHER_ONESHOT";
+
+/// Env kill switch for split gathers alone.
+pub(crate) const DISABLE_SPLIT_ENV: &str = "TESSERA_DISABLE_P2P_SPLIT";
+
+/// Env kill switch for the check of the ranks' settings.
+pub(crate) const DISABLE_RANK_CHECK_ENV: &str = "TESSERA_DISABLE_P2P_RANK_CHECK";
+
+/// Env kill switch for waits the host ends.
+pub(crate) const DISABLE_HOST_STOP_ENV: &str = "TESSERA_DISABLE_P2P_HOST_STOP";
+
+/// Env kill switch for sums that run the wide step.
+pub(crate) const DISABLE_FUSE_WIDE_ENV: &str = "TESSERA_DISABLE_P2P_FUSE_WIDE";
+
+/// Env kill switch for the small program of even exchanges.
+pub(crate) const DISABLE_BULK_ENV: &str = "TESSERA_DISABLE_P2P_BULK";
+
+/// Env kill switch for acks with the next flags.
+pub(crate) const DISABLE_NEXT_ACKS_ENV: &str = "TESSERA_DISABLE_P2P_NEXT_ACKS";
+
+/// Env kill switch for joined sums in halves.
+pub(crate) const DISABLE_HALVES_ENV: &str = "TESSERA_DISABLE_P2P_HALVES";
+
 /// Whether the kill switch leaves the lean one-shot diet on.
 pub(crate) fn lean_sum_from(raw: Option<&str>) -> bool {
     !matches!(
@@ -198,31 +290,47 @@ pub(crate) fn lean_sum_from(raw: Option<&str>) -> bool {
     )
 }
 
-/// Reads the lean one-shot kill switch at P2P context startup.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "runtime kill switch for the lean one-shot A/B"
-)]
-pub(crate) fn lean_sum_on() -> bool {
-    lean_sum_from(std::env::var(DISABLE_LEAN_SUM_ENV).ok().as_deref())
+/// Whether the environment sets the kill switch `name`.
+#[allow(clippy::disallowed_methods, reason = "runtime kill switches for A/B")]
+pub(crate) fn killed(name: &str) -> bool {
+    !lean_sum_from(std::env::var(name).ok().as_deref())
 }
 
-/// Reads the fast one-shot kill switch at P2P context startup.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "runtime kill switch for fast one-shot A/B"
-)]
-pub(crate) fn p2p_fast_on() -> bool {
-    lean_sum_from(std::env::var(DISABLE_P2P_FAST_ENV).ok().as_deref())
-}
+impl P2pKnobs {
+    /// Whether any launch leaves acks to the next exchange.
+    pub(crate) fn owes_acks(&self) -> bool {
+        self.next_acks > 0 || self.halves > 0
+    }
 
-/// Reads the fast-sync kill switch at P2P context startup.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "runtime kill switch for fast-sync A/B"
-)]
-pub(crate) fn p2p_fast_sync_on() -> bool {
-    lean_sum_from(std::env::var(DISABLE_P2P_FAST_SYNC_ENV).ok().as_deref())
+    /// Leaves out each path whose kill switch `off` names.
+    pub(crate) fn without(mut self, off: impl Fn(&str) -> bool) -> Self {
+        for (name, path) in [
+            (DISABLE_LEAN_SUM_ENV, &mut self.lean_sum),
+            (DISABLE_P2P_FAST_ENV, &mut self.p2p_fast),
+            (DISABLE_P2P_FAST_SYNC_ENV, &mut self.p2p_fast_sync),
+            (DISABLE_RANK_CHECK_ENV, &mut self.rank_check),
+            (DISABLE_HOST_STOP_ENV, &mut self.host_stop),
+            (DISABLE_FUSE_WIDE_ENV, &mut self.fuse_wide),
+        ] {
+            *path &= !off(name);
+        }
+        if off(DISABLE_NEXT_ACKS_ENV) {
+            self.next_acks = 0;
+        }
+        if off(DISABLE_HALVES_ENV) {
+            self.halves = 0;
+        }
+        if off(DISABLE_GATHER_ONCE_ENV) {
+            (self.gather_once_max, self.split_gather_rows) = (0, 0);
+        }
+        if off(DISABLE_SPLIT_ENV) {
+            self.split_gather_rows = 0;
+        }
+        if off(DISABLE_BULK_ENV) {
+            self.bulk = 0;
+        }
+        self
+    }
 }
 
 /// Adds the lean bit to a single-CTA one-shot `sched` word.
@@ -583,7 +691,7 @@ fn wire_name(wire: DType) -> &'static str {
 }
 
 /// Marks report code `code`, true when new to this rank.
-fn seen_once(seen: &mut u64, code: u64) -> bool {
+pub(super) fn seen_once(seen: &mut u64, code: u64) -> bool {
     debug_assert!(code < 64, "report code {code} overflows seen_paths");
     let bit = 1u64 << code;
     if *seen & bit != 0 {

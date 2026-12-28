@@ -16,6 +16,7 @@ intel = ["tessera-gpukit/intel"]
 tessera-device = { workspace = true }
 tessera-engine-comm = { workspace = true }
 tessera-gpukit = { workspace = true }
+tessera-intel-grid = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-p2p-ce = { workspace = true }

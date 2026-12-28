@@ -241,9 +241,44 @@ fn p2p_grid_and_packer() {
     assert_eq!(((bits + 0xFFFF) >> 16) as u16, 0x3FAB);
 }
 
+/// A fresh folder for one compiler run.
+#[expect(clippy::disallowed_methods, reason = "a compiler's scratch folder")]
+pub(crate) fn scratch() -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALL: AtomicUsize = AtomicUsize::new(0);
+    let (pid, call) = (std::process::id(), CALL.fetch_add(1, Ordering::Relaxed));
+    let d = std::env::temp_dir().join(format!("p2p_lsc_{pid}_{call}"));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// Assembly of `names`, when `ocloc` is installed.
+pub(crate) fn xe2_asm(text: &str, names: &[&str]) -> Option<Vec<String>> {
+    use std::{fs, process::Command};
+    let run = |s: &str| Command::new("ocloc").args(s.split_whitespace()).output();
+    run("--version").ok()?;
+    let d = scratch();
+    fs::write(d.join("k.cl"), text).unwrap();
+    let d = d.display().to_string();
+    let cl = format!("compile -file {d}/k.cl -device 0xe223 -output {d}/k -options -cl-std=CL2.0");
+    let b = run(&cl).unwrap();
+    let dm = format!("disasm -file {d}/k_bmg.bin -device 0xe223 -dump {d} -q");
+    let dis = b.status.success() && run(&dm).unwrap().status.success();
+    let rd = |f| fs::read_to_string(format!("{d}/{f}")).unwrap_or_default();
+    let (ze, asm) = (
+        rd(".ze_info".into()),
+        names.iter().map(|n| rd(format!(".text.{n}.asm"))).collect(),
+    );
+    let _ = fs::remove_dir_all(&d);
+    let log = String::from_utf8_lossy(&b.stdout).into_owned() + &String::from_utf8_lossy(&b.stderr);
+    assert!(dis && !log.contains("warning:"), "ocloc:\n{log}");
+    assert!(!ze.contains("spill_mem_size:") && !ze.contains("scratch_mem_size:"));
+    Some(asm)
+}
+
 #[test]
 fn intel_one_shot_dispatch() {
-    use std::{fs, process::Command};
     let intel = intel_source();
     for s in [
         "else if (sched == 4u && blocks == 1u",
@@ -261,6 +296,11 @@ fn intel_one_shot_dispatch() {
         assert!(intel.contains(s), "missing {s}");
     }
     assert_eq!(intel.matches("spin_peers(areas, mine").count(), 4);
+    // Each wait heeds only its own mark.
+    assert_eq!(intel.matches("*stop = mark;").count(), 2);
+    assert!(intel.contains("if (*stop == mark) return false;"));
+    // Acks lag one exchange, so both slots stay in use.
+    assert_eq!(intel.matches("seq - (ulong)2").count(), 9);
     let f = &intel[intel.find("static inline bool fused_push(").unwrap()..][..1400];
     assert!(f.contains(
         "if (lean) {\n        return spin_peers(areas, mine, seq, me, nr, seq, false, lean,"
@@ -272,29 +312,11 @@ fn intel_one_shot_dispatch() {
     let c = crate::p2p::ONE_SHOT_MAX;
     assert_eq!(crate::p2p::intel_sched(true, 0, 1, 4, 5120, c), (4, 1));
     assert_eq!(crate::p2p::intel_sched(true, 0, 1, 4, 8192, c), (4, 1));
-    // Verify Xe2 LSC coherence ISA when `ocloc` is installed.
-    let run = |s: &str| Command::new("ocloc").args(s.split_whitespace()).output();
-    if run("--version").is_err() {
+    let sums = ["tessera_p2p_sum_bf16", "tessera_p2p_sum_norm_bf16"];
+    let Some(asm) = xe2_asm(&intel, &sums) else {
         return;
-    }
-    let d = format!("/tmp/p2p_lsc_{}", std::process::id());
-    let _ = fs::remove_dir_all(&d);
-    fs::create_dir_all(&d).unwrap();
-    fs::write(format!("{d}/k.cl"), &intel).unwrap();
-    let cl = format!("compile -file {d}/k.cl -device 0xe223 -output {d}/k -options -cl-std=CL2.0");
-    let b = run(&cl).unwrap();
-    let dm = format!("disasm -file {d}/k_bmg.bin -device 0xe223 -dump {d} -q");
-    let dis = b.status.success() && run(&dm).unwrap().status.success();
-    let rd = |f| fs::read_to_string(format!("{d}/{f}")).unwrap_or_default();
-    let (ze, a0, a1) = (
-        rd(".ze_info"),
-        rd(".text.tessera_p2p_sum_bf16.asm"),
-        rd(".text.tessera_p2p_sum_norm_bf16.asm"),
-    );
-    let _ = fs::remove_dir_all(&d);
-    let log = String::from_utf8_lossy(&b.stdout).into_owned() + &String::from_utf8_lossy(&b.stderr);
-    assert!(dis && !log.contains("warning:"), "ocloc:\n{log}");
-    assert!(!ze.contains("spill_mem_size:") && !ze.contains("scratch_mem_size:"));
+    };
+    let (a0, a1) = (&asm[0], &asm[1]);
     let ops = "fence.ugm.evict.sysrel fence.ugm.invalidate.gpus load.ugm.d32x2.a64.uc.uc store.ugm.d32x2.a64.uc.uc";
     for op in ops.split(' ') {
         assert!(a0.contains(op) && a1.contains(op), "missing {op}");
@@ -310,8 +332,8 @@ fn intel_one_shot_dispatch() {
         })
     };
     assert!(
-        has_fast_spin(&a0)
-            && has_fast_spin(&a1)
+        has_fast_spin(a0)
+            && has_fast_spin(a1)
             && a0.matches("store.ugm.d32x2.a64.uc.uc").count() >= 17
     );
 }

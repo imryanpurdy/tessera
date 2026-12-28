@@ -148,7 +148,7 @@ pub(super) fn open<T>(
         None => (None, join(paths.first().map_or(&[], Vec::as_slice), total)),
     };
     let local = map.map_err(Error::from).and_then(register);
-    super::area::agree(boot, local, "peer p2p shm registration failed")
+    super::area::agree(boot, local, "peer p2p shm registration failed", &[])
 }
 
 #[cfg(test)]

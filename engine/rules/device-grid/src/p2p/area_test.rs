@@ -34,9 +34,23 @@ fn rank_consensus() {
                 } else {
                     Ok(area)
                 };
-                assert!(agree(&mut boot, local, "peer setup").is_err());
+                assert!(agree(&mut boot, local, "peer setup", &[]).is_err());
                 assert!(held.upgrade().is_none());
             });
         }
     });
+}
+
+/// Rank 1 of three waits for both others' acks.
+#[test]
+fn acks_of_all_peers() {
+    use super::area::acked;
+
+    let raw = |acks: [u64; 3]| -> Vec<u8> {
+        let one = |ack: u64| [ack, 0, 0, 0, 0, 0, 0, 0].map(u64::to_ne_bytes);
+        acks.into_iter().flat_map(one).flatten().collect()
+    };
+    assert!(acked(&raw([9, 0, 9]), 8, 1, 9));
+    assert!(!acked(&raw([9, 9, 8]), 8, 1, 9) && !acked(&raw([8, 9, 9]), 8, 1, 9));
+    assert!(acked(&raw([8, 0, 9]), 8, 1, 8));
 }

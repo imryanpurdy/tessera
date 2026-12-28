@@ -1,14 +1,19 @@
 //! Tests for the fused Intel consumers and residency.
 
 use super::fused::{
-    DISABLE_LEAN_SUM_ENV, DISABLE_P2P_FAST_ENV, DISABLE_P2P_FAST_SYNC_ENV, FUSED_ADD_NORM,
-    FUSED_HC_POST, HC_POST_BF16_ENTRY, HC_POST_ENTRY, ONE_SHOT_MAX, SCHED_FAST_OS, SCHED_FAST_SYNC,
-    SCHED_LEAN_SUM, SUM_NORM_BF16_ENTRY, SUM_NORM_ENTRY, VERIFY_ONE_SHOT_MAX, ack_offset,
-    area_bytes, fast_sched, fast_sync_sched, fused_by_wire, hc_post_fusable, intel_sched,
-    intel_source, lean_sched, lean_sum_from, norm_flags, report_fused, report_path,
+    DISABLE_HOST_STOP_ENV, DISABLE_LEAN_SUM_ENV, DISABLE_NEXT_ACKS_ENV, DISABLE_P2P_FAST_ENV,
+    DISABLE_P2P_FAST_SYNC_ENV, FUSED_ADD_NORM, FUSED_HC_POST, HC_POST_BF16_ENTRY, HC_POST_ENTRY,
+    LAST_ACKS, ONE_SHOT_MAX, SCHED_FAST_OS, SCHED_FAST_SYNC, SCHED_LEAN_SUM, SUM_NORM_BF16_ENTRY,
+    SUM_NORM_ENTRY, VERIFY_ONE_SHOT_MAX, ack_offset, area_bytes, fast_sched, fast_sync_sched,
+    fused_by_wire, hc_post_fusable, intel_defines, intel_sched, intel_source, last_acks_source,
+    lean_sched, lean_sum_from, norm_flags, once_source, report_fused, report_path,
     resident_payload, resident_ranges, source, sum_plan, touched_ranges,
 };
+use super::once::{ONCE, SPLIT};
+use super::wide::ENTRIES as WIDE;
+use super::{BF16_ENTRY, GATHER_ROWS_BF16_ENTRY, RS_BF16_ENTRY, most_groups};
 use super::{LARGE_GRID, MAX_BYTES, Schedule, pick, resolve_knobs, resolved_grids};
+use crate::p2p_test::xe2_asm;
 use tessera_gpukit::backend::Backend as Gpu;
 use tessera_lower::Knobs;
 use tessera_mem::DType;
@@ -239,4 +244,106 @@ fn ce_drains_every_hit() {
         assert_eq!(result.unwrap(), hit);
         assert_eq!(drains, expected);
     }
+}
+
+/// The defines of a chip whose host ends long waits.
+fn stop_defines() -> String {
+    let on = resolve_knobs(&Knobs::default(), "0xe223");
+    let defines = intel_defines(&on);
+    let off = on.without(|name| name == DISABLE_HOST_STOP_ENV);
+    assert!(!defines.is_empty() && intel_defines(&off).is_empty());
+    defines
+}
+
+/// Host stops keep every fence, barrier and wide access.
+fn keep_fences(text: &str, names: &[&str], changed: &[usize]) {
+    // A compile takes seconds, so both run together.
+    let asm = std::thread::scope(|scope| {
+        let start = |d: String| scope.spawn(move || xe2_asm(&(d + text), names));
+        [String::new(), stop_defines()]
+            .map(start)
+            .map(|job| job.join().unwrap())
+    });
+    let [Some(old), Some(new)] = asm else {
+        return;
+    };
+    for (old, new) in changed.iter().map(|&k| (&old[k], &new[k])) {
+        let count = |op: &str| [old, new].map(|asm| asm.matches(op).count());
+        let [before, after] = count("call");
+        assert!(old != new && after <= before);
+        for op in [
+            "fence.",
+            "send.gtwy",
+            "load.ugm.d32x4.a64.uc.uc",
+            "store.ugm.d32x4.a64.uc.uc",
+        ] {
+            let [before, after] = count(op);
+            assert_eq!(after, before, "{op}");
+        }
+    }
+}
+
+/// Half of a card's threads must hold every group.
+#[test]
+fn groups_need_room() {
+    assert_eq!([32, 1024].map(|lanes| most_groups(32, lanes)), [512, 16]);
+    let most = [0, 20, 32].map(|cores| most_groups(cores, 256));
+    assert_eq!(most, [0, 40, 64]);
+}
+
+#[test]
+fn sums_keep_fences() {
+    let names = [
+        BF16_ENTRY,
+        GATHER_ROWS_BF16_ENTRY,
+        RS_BF16_ENTRY,
+        SUM_NORM_BF16_ENTRY,
+    ];
+    keep_fences(&intel_source(), &names, &[0, 1, 3]);
+}
+
+#[test]
+fn gathers_keep_fences() {
+    let names = [ONCE[0], ONCE[1], SPLIT[1][1]];
+    keep_fences(&once_source(false), &names, &[0, 1, 2]);
+}
+
+/// Parts, one release, then flags that free older parts.
+#[test]
+fn next_acks_fences() {
+    let at = |spec: &str| {
+        let mut knobs = Knobs::default();
+        knobs.parse(&format!("p2p_sum:{spec}")).unwrap();
+        resolve_knobs(&knobs, "0xe223")
+    };
+    let served = resolve_knobs(&Knobs::default(), "0xe223");
+    assert_eq!((served.next_acks, served.halves), (64, 28));
+    assert_eq!(at("intel_next_acks=0").next_acks, 0);
+    assert_eq!(at("intel_next_acks_rows=8").next_acks, 8);
+    // The copy engine knows only acks that end a launch.
+    assert!(!at("p2p_ce=1").owes_acks());
+    let text = intel_defines(&served) + &once_source(true) + tessera_intel_grid::WIDE;
+    let killed = served.without(|name| name == DISABLE_NEXT_ACKS_ENV);
+    assert_eq!(killed.next_acks, 0);
+    let Some(asm) = xe2_asm(&text, &WIDE) else {
+        return;
+    };
+    let ops = ["store.ugm.d32x4.a64.uc.uc", "store.ugm.d32x2.a64.uc.uc"];
+    for asm in &asm {
+        let (before, behind) = asm.split_once("fence.ugm.evict.sysrel").unwrap();
+        let count = |side: &str| ops.map(|op| side.matches(op).count());
+        // Sums read four words ahead. Then come flags and marks.
+        assert_eq!([count(before), count(behind)], [[15, 0], [0, 2]]);
+        // One frees the peers' parts, one turns the pass.
+        assert_eq!(behind.matches("atomic_store.ugm.d64").count(), 2);
+        assert_eq!(behind.matches("fence.ugm").count(), 2);
+        assert!(!behind.contains("fence.ugm.invalidate.gpu"));
+        // Every fence that lets parts out precedes every flag.
+        let (_, flags) = behind.rsplit_once("fence.ugm.evict.sysrel").unwrap();
+        assert_eq!(count(flags), [0, 2]);
+    }
+    // The last acks are one store a peer.
+    let last = xe2_asm(&last_acks_source(), &[LAST_ACKS]).unwrap();
+    assert_eq!(last[0].matches("store.ugm.").count(), 3);
+    assert_eq!(last[0].matches("atomic_store.ugm.d64").count(), 3);
 }
