@@ -1,0 +1,838 @@
+// Intel Xe2 SIMD16 multi-Householder recurrence for long row runs.
+
+#define HHR_DK 128u
+#define HHR_BF(bit) ((HHR_IO >> (bit)) & 1u)
+#define HHR_VECS (HHR_HH + 1u)
+#define HHR_BLOCKS (HHR_WIDTH / 4u)
+
+// Applies RMS scale and optional BF16 rounding, as decode does.
+static inline float4 hhr_norm4(float4 v, float inv, uint rnd, float sc) {
+    v = idl_bf_round4(v * inv, rnd & 1u);
+    if (sc != 1.0f || (rnd & 2u)) {
+        v = idl_bf_round4(v * sc, rnd >> 1u);
+    }
+    return v;
+}
+
+static inline float8 hhr_norm(float4 a, float4 b, float eps, float sc, uint rnd) {
+    float sq = fma(a.s0, a.s0, fma(a.s1, a.s1,
+        fma(a.s2, a.s2, fma(a.s3, a.s3,
+        fma(b.s0, b.s0, fma(b.s1, b.s1,
+        fma(b.s2, b.s2, b.s3 * b.s3)))))));
+    float inv = rsqrt(idl_sg_sum(sq) / (float)HHR_DK + eps);
+    return (float8)(hhr_norm4(a, inv, rnd, sc), hhr_norm4(b, inv, rnd, sc));
+}
+
+static inline float hhr_pair(float8 a, float8 b) {
+    return idl_sg_sum(fma(a.s0, b.s0, fma(a.s1, b.s1,
+        fma(a.s2, b.s2, fma(a.s3, b.s3,
+        fma(a.s4, b.s4, fma(a.s5, b.s5,
+        fma(a.s6, b.s6, a.s7 * b.s7))))))));
+}
+
+// Sixteen rows at the cursor: slot hits and positions.
+typedef struct {
+    uint base;
+    uint hits;
+    uint pos;
+} hhr_window;
+
+static inline void hhr_look(
+    private hhr_window *w, global const uint *slots, global const uint *positions,
+    uint rows, uint s) {
+    uint lane = get_sub_group_local_id();
+    uint at = min(w->base + lane, rows - 1u);
+    uint hit = slots[at] == s && w->base + lane < rows;
+    w->pos = positions[at];
+    w->hits = (uint)idl_sg_sum(hit ? (float)(1u << lane) : 0.0f);
+}
+
+// Next row of slot `s`, or `rows` after the last.
+static inline uint hhr_next(
+    private hhr_window *w, global const uint *slots, global const uint *positions,
+    uint rows, uint s) {
+    #pragma unroll 1
+    while (w->hits == 0u) {
+        w->base += 16u;
+        if (w->base >= rows) {
+            w->base = rows;
+            return rows;
+        }
+        hhr_look(w, slots, positions, rows, s);
+    }
+    uint low = w->hits & (0u - w->hits);
+    w->hits ^= low;
+    return w->base + (as_uint((float)low) >> 23u) - 127u;
+}
+
+// Adds a slot's rows to its state by four.
+
+// The addition's rounding error joins the next one.
+
+// Slots below `HHR_CARRY` rows keep the decode kernel's bits.
+
+// Lanes 0 to 3 are queries, 4 to 15 steps.
+
+#define HHF_NONE 0xffffffffu
+#define HHF_CLEAR 0x80000000u
+#define HHF_MANY 0x40000000u
+#define HHF_STEPS (4u * HHR_HH)
+#define HHF_TEAM (HHR_SEQS < 32u ? HHR_SEQS : 32u)
+// Words of a slot's head.
+#define HHF_SLOT 8u
+#define HHF_HEAD (HHR_SEQS * HHF_SLOT)
+#define HHF_COUNT 0x3fffffffu
+// A chunk's floats: vectors twice, each head's solution and values.
+#define HHF_VECS (32u * HHR_DK)
+#define HHF_COLS ((HHR_WIDTH + 16u) * 16u)
+#define HHF_CHUNK (HHR_KV * HHF_VECS + HHR_HEADS * HHF_COLS)
+// Chunks from the running one to the fetched one.
+#define HHF_FAR 3u
+// The same for one or two long slots, faster there.
+#define HHF_FARTHER 6u
+// Slots with more chunks than this are long.
+#define HHF_LONG 64u
+// The first chunk's free word counts the walks begun.
+#define HHF_BEGUN (HHR_KV * HHF_VECS + 255u)
+// No walk is counted for slots this short, in chunks.
+#define HHF_BRIEF 8u
+
+// Chunks that `rows` rows need at most.
+static inline uint hhf_most(uint rows) {
+    return rows / 4u + 2u * HHR_SEQS;
+}
+
+#if HHR_SCAN
+typedef struct {
+    hhr_window look;
+    uint r, pos, begun;
+} hhf_cursor;
+
+// The slot's next row: none, new, repeated, or sixteen new.
+static inline uint hhf_step(
+    private hhf_cursor *c, global const uint *slots, global const uint *positions,
+    uint rows, uint s) {
+    uint lane = get_sub_group_local_id();
+    #pragma unroll 1
+    while (c->look.hits == 0u) {
+        c->look.base += 16u;
+        if (c->look.base >= rows) {
+            return 0u;
+        }
+        // Both loads start before either is used.
+        uint at = min(c->look.base + lane, rows - 1u);
+        uint slot = slots[at];
+        c->look.pos = positions[at];
+        uint hit = (slot == s) & (c->look.base + lane < rows);
+        c->look.hits = (uint)idl_sg_sum(hit ? (float)(1u << lane) : 0.0f);
+    }
+    c->r = hhr_next(&c->look, slots, positions, rows, s);
+    uint was = c->pos, had = c->begun;
+    c->begun = 1u;
+    // The whole window is the slot's.
+    if (had && c->look.hits == 0xfffeu) {
+        uint pos = c->look.pos;
+        uint before = sub_group_shuffle(pos, (lane - 1u) & 15u);
+        uint plain = (pos != 0u) & (pos != (lane ? before : was));
+        if (idl_sg_sum(plain ? 1.0f : 0.0f) == 16.0f) {
+            c->look.hits = 0u;
+            c->r += 15u;
+            c->pos = sub_group_shuffle(pos, 15u);
+            return 3u;
+        }
+    }
+    c->pos = sub_group_shuffle(c->look.pos, c->r & 15u);
+    return had && c->pos == was ? 2u : 1u;
+}
+
+static inline void hhf_start(private hhf_cursor *c) {
+    c->look.base = 0u - 16u;
+    c->look.hits = c->look.pos = 0u;
+    c->r = c->pos = c->begun = 0u;
+}
+
+// A slot's chunks. Then 1: many rows, 2: by four.
+static inline uint2 hhf_count(
+    global const uint *slots, global const uint *positions, uint rows, uint s) {
+    hhf_cursor c;
+    hhf_start(&c);
+    uint n = 0u, first = 0u, breaks = 0u, kind;
+    #pragma unroll 1
+    while ((kind = hhf_step(&c, slots, positions, rows, s)) != 0u) {
+        if (kind == 1u) {
+            if (c.pos == 0u && n > 0u) {
+                first = breaks == 0u ? n : first;
+                breaks++;
+            }
+            n++;
+        }
+        n += kind == 3u ? 16u : 0u;
+    }
+    // Slots that restart more than once go row by row.
+    uint many = n >= HHR_CARRY && breaks <= 1u;
+    uint head = many && breaks ? first : n;
+    return (uint2)((head + 3u) / 4u + (n - head + 3u) / 4u, many * 2u + (n >= HHR_CARRY));
+}
+
+// Writes a slot's chunks: rows, then their first repeats.
+static inline void hhf_list(
+    global const uint *slots, global const uint *positions, global uint *chunks,
+    global uint *links, uint rows, uint s, uint id, uint many) {
+    uint lane = get_sub_group_local_id();
+    hhf_cursor c;
+    hhf_start(&c);
+    uint record = HHF_NONE, place = 4u, tail = HHF_NONE, open = 0u, kind;
+    uint flag = many ? HHF_MANY : 0u;
+    #pragma unroll 1
+    while ((kind = hhf_step(&c, slots, positions, rows, s)) != 0u) {
+        if (kind == 1u) {
+            uint clear = c.pos == 0u;
+            if (place == 4u || (many && clear)) {
+                if (open) {
+                    intel_sub_group_block_write(chunks + id * 16u, record);
+                    id++;
+                }
+                open = 1u;
+                place = 0u;
+                record = HHF_NONE;
+            }
+            uint word = c.r | (clear ? HHF_CLEAR : 0u) | flag;
+            record = lane == place ? word : record;
+            place++;
+            tail = HHF_NONE;
+        } else if (kind == 3u) {
+            // The open chunk fills up, the last one stays open.
+            uint word = (c.r - 15u + lane - place) | flag;
+            record = lane >= place && lane < 4u ? word : record;
+            #pragma unroll
+            for (uint j = 0u; j < 4u; j++) {
+                intel_sub_group_block_write(chunks + id * 16u, record);
+                id++;
+                word = (c.r - 11u + j * 4u + lane - place) | flag;
+                record = lane < (j < 3u ? 4u : place) ? word : HHF_NONE;
+            }
+            tail = HHF_NONE;
+        } else {
+            if (tail == HHF_NONE) {
+                record = lane == place + 3u ? c.r : record;
+            } else if (lane == 0u) {
+                links[tail] = c.r;
+            }
+            if (lane == 0u) {
+                links[c.r] = HHF_NONE;
+            }
+            tail = c.r;
+        }
+    }
+    if (open) {
+        intel_sub_group_block_write(chunks + id * 16u, record);
+    }
+}
+
+// The longest slots come first, idle ones last.
+static inline void hhf_order(const local uint *counts, global uint *table, uint s) {
+    uint place = 0u, longs = 0u, busy = 0u, own = counts[s] & HHF_COUNT;
+    for (uint t = 0u; t < HHR_SEQS; t++) {
+        uint other = counts[t] & HHF_COUNT;
+        place += other > own || (other == own && t < s);
+        longs += other > HHF_LONG;
+        busy += other > 0u;
+    }
+    if (get_sub_group_local_id() == 0u) {
+        table[place * HHF_SLOT + 4u] = s;
+        table[s * HHF_SLOT + 5u] = longs;
+        table[s * HHF_SLOT + 6u] = busy;
+        table[s * HHF_SLOT + 7u] = 0u;
+    }
+}
+
+// Lists every slot's rows by four, once for all layers.
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(HHF_TEAM * 16u, 1, 1)))
+kernel void intel_delta_hh_fours(
+    global const uint *slots, global const uint *positions, global uint *table, uint rows) {
+    local uint counts[HHR_SEQS];
+    uint sg = get_sub_group_id(), lane = get_sub_group_local_id();
+    uint many = 0u;
+    for (uint s = sg; s < HHR_SEQS; s += HHF_TEAM) {
+        uint2 found = hhf_count(slots, positions, rows, s);
+        if (lane == 0u) {
+            counts[s] = found.x | (found.y << 30u);
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    uint total = 0u;
+    for (uint s = 0u; s < HHR_SEQS; s++) {
+        total += counts[s] & HHF_COUNT;
+    }
+    global uint *chunks = table + HHF_HEAD;
+    global uint *links = chunks + (ulong)hhf_most(rows) * 16ul;
+    for (uint s = sg; s < HHR_SEQS; s += HHF_TEAM) {
+        uint first = 0u, own = counts[s];
+        for (uint t = 0u; t < s; t++) {
+            first += counts[t] & HHF_COUNT;
+        }
+        many = own >> 31u;
+        if (lane == 0u) {
+            table[s * HHF_SLOT] = first;
+            table[s * HHF_SLOT + 1u] = own & HHF_COUNT;
+            table[s * HHF_SLOT + 2u] = (own >> 30u) & 1u;
+            table[s * HHF_SLOT + 3u] = total;
+        }
+        hhf_order(counts, table, s);
+        hhf_list(slots, positions, chunks, links, rows, s, first, many);
+    }
+}
+
+#else
+// Eight elements of a vector, from `lane * 8` on.
+static inline float8 hhf_get(const local float *at) {
+    size_t quad = get_sub_group_local_id() * 2u;
+    return (float8)(vload4(quad, at), vload4(quad + 1u, at));
+}
+
+static inline void hhf_set(local float *at, float8 v) {
+    size_t quad = get_sub_group_local_id() * 2u;
+    vstore4(v.lo, quad, at);
+    vstore4(v.hi, quad + 1u, at);
+}
+
+// One row's keys and query, normed as decode does.
+static inline void hhf_vectors(
+    global const void *q, global const void *k, uint row, uint kh, private float8 *w) {
+    uint lane = get_sub_group_local_id();
+    ulong at = (ulong)(row & ~(HHF_CLEAR | HHF_MANY)) * HHR_KV + kh;
+    #pragma unroll
+    for (uint m = 0u; m < HHR_VECS; m++) {
+        w[m] = (float8)(0.0f);
+        if (row != HHF_NONE) {
+            uint key = m < HHR_HH, bf = key ? HHR_BF(1u) : HHR_BF(0u);
+            global const void *from = key ? k : q;
+            ulong quad = (key ? at * HHR_HH + m : at) * (HHR_DK / 4u) + lane * 2u;
+            float4 a = idl_ld4(from, quad, bf), b = idl_ld4(from, quad + 1ul, bf);
+            w[m] = (float8)(a, b);
+            if (key ? HHR_K_NORM : HHR_Q_NORM) {
+                w[m] = hhr_norm(a, b, key ? HHR_K_EPS : HHR_Q_EPS,
+                    key ? HHR_K_SCALE : HHR_Q_SCALE, key ? HHR_K_RND : HHR_Q_RND);
+            }
+        }
+    }
+}
+
+// Lane of vector `m` of row `place`: queries come first.
+static inline uint hhf_lane(uint place, uint m) {
+    return m < HHR_HH ? 4u + place * HHR_HH + m : place;
+}
+
+// Writes a quarter of the elements, a vector a lane.
+static inline void hhf_turn(const local float *vecs, global float *turned, uint sg) {
+    uint lane = get_sub_group_local_id();
+    #pragma unroll
+    for (uint i = sg * 4u; i < sg * 4u + 4u; i++) {
+        size_t quad = lane * (HHR_DK / 4u) + i * 2u;
+        float8 v = (float8)(vload4(quad, vecs), vload4(quad + 1u, vecs));
+        intel_sub_group_block_write8((global uint *)(turned + i * 128u), as_uint8(v));
+    }
+}
+
+// Products of a row's vectors with all keys before them.
+static inline void hhf_gram(
+    const local float *vecs, local float *gram, const private float8 *w, uint place) {
+    uint lane = get_sub_group_local_id();
+    float row[HHR_VECS];
+    #pragma unroll
+    for (uint m = 0u; m < HHR_VECS; m++) {
+        row[m] = 0.0f;
+    }
+    #pragma unroll 1
+    for (uint i = 0u; i < (place + 1u) * HHR_HH; i++) {
+        float8 key = hhf_get(vecs + (4u + i) * HHR_DK);
+        #pragma unroll
+        for (uint m = 0u; m < HHR_VECS; m++) {
+            float sum = hhr_pair(w[m], key);
+            row[m] = lane == 4u + i ? sum : row[m];
+        }
+    }
+    #pragma unroll
+    for (uint m = 0u; m < HHR_VECS; m++) {
+        gram[hhf_lane(place, m) * 16u + lane] = row[m];
+    }
+}
+
+// Each row's decays and gates, or none.
+static inline void hhf_rates(
+    global const void *decay, global const void *rate, const private uint *rows, uint h,
+    private float *g, private float *b) {
+    #pragma unroll
+    for (uint p = 0u; p < 4u; p++) {
+        uint has = rows[p] != HHF_NONE;
+        ulong at = (ulong)(rows[p] & ~(HHF_CLEAR | HHF_MANY)) * HHR_HEADS + h;
+        g[p] = has ? idl_ld1(decay, at, HHR_BF(3u)) : 0.0f;
+        #pragma unroll
+        for (uint m = 0u; m < HHR_HH; m++) {
+            b[p * HHR_HH + m] = has ? idl_ld1(rate, at * HHR_HH + m, HHR_BF(4u)) : 0.0f;
+        }
+    }
+}
+
+// Decays and gates for the row by row path.
+static inline void hhf_plain(global float *solved, const private float *g, const private float *b) {
+    uint lane = get_sub_group_local_id();
+    float mine = 0.0f;
+    #pragma unroll
+    for (uint p = 0u; p < 4u; p++) {
+        mine = lane == p ? idl_fade(g[p]) : mine;
+    }
+    #pragma unroll
+    for (uint j = 0u; j < HHF_STEPS; j++) {
+        mine = lane == 4u + j ? b[j] : mine;
+    }
+    intel_sub_group_block_write((global uint *)solved, as_uint(mine));
+}
+
+// `exp(g) - less`, rounded evenly: the card's `exp` leans upward.
+static inline float hhf_exp(float g, float less) {
+    g = g < -88.0f ? -88.0f : g;
+    int twos = (int)(g * 1.44269504f + (g < 0.0f ? -0.5f : 0.5f));
+    float k = (float)twos, scale = as_float((uint)(twos + 127) << 23);
+    float left = fma(k, -1.42860677e-6f, fma(k, -0.693145752f, g));
+    return fma(scale, idl_loss(left), scale - less);
+}
+
+// `idl_fade`, rounded evenly.
+static inline float hhf_fade(float g) {
+    uint slow = idl_slow(g);
+    float fade = hhf_exp(g, slow ? 1.0f : 0.0f);
+    return slow ? as_float(as_uint(fade) | 0x80000000u) : fade;
+}
+
+// Answers and changes of four rows, from what is missing.
+static inline void hhf_solve(
+    const local float *gram, global float *solved, const private float *g, const private float *b) {
+    uint lane = get_sub_group_local_id();
+    float fades = 0.0f, fade = 0.0f, all = 0.0f;
+    #pragma unroll
+    for (uint p = 0u; p < 4u; p++) {
+        all += g[p];
+        fade = lane == p || (lane >= 4u && (lane - 4u) / HHR_HH == p) ? all : fade;
+        // Row `r` to `p`: lane `p * 4 + r`.
+        #pragma unroll
+        for (uint r = 0u; r < p; r++) {
+            float since = 0.0f;
+            #pragma unroll
+            for (uint t = r + 1u; t <= p; t++) {
+                since += g[t];
+            }
+            fades = lane == p * 4u + r ? since : fades;
+        }
+    }
+    intel_sub_group_block_write((global uint *)solved, as_uint(hhf_fade(fade)));
+    fades = hhf_exp(fades, 0.0f);
+    float x[HHF_STEPS], y[16];
+    #pragma unroll
+    for (uint j = 0u; j < HHF_STEPS; j++) {
+        uint p = j / HHR_HH;
+        float with = gram[(4u + j) * 16u + lane];
+        x[j] = lane == 4u + j ? b[j] : 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < j; i++) {
+            uint r = i / HHR_HH;
+            float a = sub_group_broadcast(with, 4u + i) * b[j];
+            a = r < p ? a * sub_group_broadcast(fades, p * 4u + r) : a;
+            x[j] = fma(-a, x[i], x[j]);
+        }
+    }
+    #pragma unroll
+    for (uint p = 0u; p < 4u; p++) {
+        float with = gram[p * 16u + lane];
+        y[p] = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < (p + 1u) * HHR_HH; i++) {
+            uint r = i / HHR_HH;
+            float a = sub_group_broadcast(with, 4u + i);
+            a = r < p ? a * sub_group_broadcast(fades, p * 4u + r) : a;
+            y[p] = fma(a, x[i], y[p]);
+        }
+    }
+    // A step's own share lies apart, to be added last.
+    float own = -1.0f;
+    #pragma unroll
+    for (uint i = 0u; i < 12u; i++) {
+        uint r = i / HHR_HH;
+        float full = i < HHF_STEPS ? x[i] : 0.0f;
+        full = r < 3u && i < HHF_STEPS ? full * sub_group_broadcast(fades, 12u + r) : full;
+        own = lane == 4u + i ? full : own;
+        y[4u + i] = lane == 4u + i ? 0.0f : full;
+    }
+    intel_sub_group_block_write((global uint *)(solved + 208u), as_uint(own));
+    if (lane >= 4u && lane < 4u + HHF_STEPS) {
+        size_t quad = (lane - 3u) * 4u;
+        #pragma unroll
+        for (uint i = 0u; i < 4u; i++) {
+            vstore4((float4)(y[i * 4u], y[i * 4u + 1u], y[i * 4u + 2u], y[i * 4u + 3u]),
+                quad + i, solved);
+        }
+    }
+}
+
+// A quarter of the columns' values, a step a lane.
+static inline void hhf_values(
+    global const void *v, global float *values, uint row, uint h, uint sg) {
+    uint lane = get_sub_group_local_id();
+    uint j = lane - 4u, mine = lane >= 4u && j < HHF_STEPS && row != HHF_NONE;
+    ulong at = ((ulong)(row & ~(HHF_CLEAR | HHF_MANY)) * HHR_HEADS + h) * HHR_HH + j % HHR_HH;
+    #pragma unroll 1
+    for (uint c = sg; c < HHR_BLOCKS; c += 4u) {
+        float4 x = mine ? idl_ld4(v, at * HHR_BLOCKS + c, HHR_BF(2u)) : (float4)(0.0f);
+        global uint *to = (global uint *)(values + c * 64u);
+        intel_sub_group_block_write(to, as_uint(x.s0));
+        intel_sub_group_block_write(to + 16u, as_uint(x.s1));
+        intel_sub_group_block_write(to + 32u, as_uint(x.s2));
+        intel_sub_group_block_write(to + 48u, as_uint(x.s3));
+    }
+}
+
+// Gathers four rows of one key head, and solves them.
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(64, 1, 1)))
+kernel void intel_delta_hh_fours_gather(
+    global const void *q,
+    global const void *k,
+    global const void *v,
+    global const void *decay,
+    global const void *rate,
+    global const uint *table,
+    global float *inputs) {
+    local float vecs[16u * HHR_DK];
+    local float gram[256];
+    uint sg = get_sub_group_id(), lane = get_sub_group_local_id();
+    uint kh = get_group_id(0), id = get_group_id(1);
+    if (id >= table[3]) {
+        return;
+    }
+    if (id == 0u && kh == 0u && sg == 0u && lane == 0u) {
+        ((global uint *)inputs)[HHF_BEGUN] = 0u;
+    }
+    uint record = intel_sub_group_block_read(table + HHF_HEAD + id * 16u);
+    uint rows[4];
+    #pragma unroll
+    for (uint p = 0u; p < 4u; p++) {
+        rows[p] = sub_group_broadcast(record, p);
+    }
+    uint many = rows[0] & HHF_MANY;
+    global float *chunk = inputs + (ulong)id * HHF_CHUNK;
+    global float *plain = chunk + kh * HHF_VECS;
+    float8 w[HHR_VECS];
+    hhf_vectors(q, k, sub_group_shuffle(record, sg), kh, w);
+    #pragma unroll
+    for (uint m = 0u; m < HHR_VECS; m++) {
+        uint at = hhf_lane(sg, m) * HHR_DK;
+        if (m < HHR_HH || !many) {
+            intel_sub_group_block_write8((global uint *)(plain + at), as_uint8(w[m]));
+        }
+        hhf_set(vecs + at, w[m]);
+    }
+    if (HHR_HH == 2u && sg == 0u) {
+        #pragma unroll
+        for (uint i = 12u * HHR_DK; i < 16u * HHR_DK; i += 128u) {
+            hhf_set(vecs + i, (float8)(0.0f));
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (many) {
+        hhf_turn(vecs, plain + 16u * HHR_DK, sg);
+        hhf_gram(vecs, gram, w, sg);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    // Every lane asks, so a branch cannot hide the lanes asked.
+    uint step = sub_group_shuffle(record, ((lane - 4u) / HHR_HH) & 3u);
+    step = lane >= 4u && lane < 4u + HHF_STEPS ? step : HHF_NONE;
+    #pragma unroll 1
+    for (uint i = 0u; i < HHR_HEADS / HHR_KV; i++) {
+        uint h = kh * (HHR_HEADS / HHR_KV) + i;
+        global float *solved = chunk + HHR_KV * HHF_VECS + h * HHF_COLS;
+        hhf_values(v, solved + 256u, step, h, sg);
+        if (sg == (i & 3u)) {
+            float g[4], b[HHF_STEPS];
+            hhf_rates(decay, rate, rows, h, g, b);
+            if (many) {
+                hhf_solve(gram, solved, g, b);
+            } else {
+                hhf_plain(solved, g, b);
+            }
+        }
+    }
+}
+
+static inline void hhf_eight(global const float *at, private float *x) {
+    float8 v = as_float8(intel_sub_group_block_read8((global const uint *)at));
+    x[0] = v.s0;
+    x[1] = v.s1;
+    x[2] = v.s2;
+    x[3] = v.s3;
+    x[4] = v.s4;
+    x[5] = v.s5;
+    x[6] = v.s6;
+    x[7] = v.s7;
+}
+
+// The column times the chunk's vectors, one a lane.
+static inline float hhf_seen(const private float *S, global const float *turned) {
+    float p[16];
+    // Two sums an element each: shorter chains, less error.
+    #pragma unroll
+    for (uint i = 0u; i < 16u; i++) {
+        float x[8];
+        hhf_eight(turned + i * 128u, x);
+        #pragma unroll
+        for (uint u = 0u; u < 8u; u++) {
+            uint n = (i >> 3u) * 8u + u;
+            float s = sub_group_broadcast(S[u], i);
+            p[n] = (i & 7u) == 0u ? x[u] * s : fma(x[u], s, p[n]);
+        }
+    }
+    #pragma unroll
+    for (uint left = 8u; left > 0u; left >>= 1u) {
+        #pragma unroll
+        for (uint n = 0u; n < left; n++) {
+            p[n] += p[n + left];
+        }
+    }
+    return p[0];
+}
+
+// Four rows at once: answers in lanes 0 to 3.
+static inline float hhf_four(
+    private float *S, private float *C, global const float *plain,
+    const private float *top, float value) {
+    float seen = hhf_seen(S, plain + 16u * HHR_DK);
+    float missing = value - idl_faded(seen, top[0]), part[3], d[24];
+    // Three sums in turn: shorter waits, and less error.
+    #pragma unroll
+    for (uint j = 0u; j < HHF_STEPS; j++) {
+        float one = sub_group_broadcast(missing, 4u + j);
+        part[j % 3u] = j < 3u ? top[1u + j] * one : fma(top[1u + j], one, part[j % 3u]);
+    }
+    float x = fma(top[13], missing, (part[0] + part[1]) + part[2]);
+    float fade = sub_group_broadcast(top[0], 3u);
+    #pragma unroll
+    for (uint u = 0u; u < 8u; u++) {
+        d[u] = idl_faded(C[u], fade);
+    }
+    // A fast fade comes first and its error joins in.
+    if (!(as_uint(fade) >> 31u)) {
+        #pragma unroll
+        for (uint u = 0u; u < 8u; u++) {
+            float had = S[u];
+            S[u] = had * fade;
+            d[u] += fma(had, fade, -S[u]);
+        }
+        fade = 0.0f;
+    }
+    #pragma unroll
+    for (uint j = 0u; j < HHF_STEPS; j++) {
+        float key[8], change = sub_group_broadcast(x, 4u + j);
+        hhf_eight(plain + (4u + j) * HHR_DK, key);
+        #pragma unroll
+        for (uint u = 0u; u < 8u; u++) {
+            uint n = j % 3u * 8u + u;
+            d[n] = j == 1u || j == 2u ? change * key[u] : fma(change, key[u], d[n]);
+        }
+    }
+    #pragma unroll
+    for (uint u = 0u; u < 8u; u++) {
+        float change = fma(S[u], fade, (d[u] + d[8u + u]) + d[16u + u]);
+        float sum = S[u] + change;
+        C[u] = change - (sum - S[u]);
+        S[u] = sum;
+    }
+    return x;
+}
+
+// The column times one vector, summed in decode's order.
+static inline float hhf_dot(const private float *S, const private float *x) {
+    float p = S[7] * x[7];
+    #pragma unroll
+    for (uint n = 1u; n < 8u; n++) {
+        p = fma(S[7u - n], x[7u - n], p);
+    }
+    return idl_sg_sum(p);
+}
+
+// Decode's own steps. With `keeps` their errors go on.
+static inline float hhf_each(
+    private float *S, private float *C, global const float *plain, const private uint *rows,
+    float top, float value, uint keeps) {
+    float x = 0.0f, key[8];
+    #pragma unroll 1
+    for (uint p = 0u; p < 4u && rows[p] != HHF_NONE; p++) {
+        float fade = sub_group_broadcast(top, p);
+        uint clear = rows[p] & HHF_CLEAR;
+        #pragma unroll
+        for (uint u = 0u; u < 8u; u++) {
+            float had = clear ? 0.0f : S[u], old = clear || !keeps ? 0.0f : C[u];
+            float base = as_uint(fade) >> 31u ? had : 0.0f;
+            S[u] = idl_faded(had, fade);
+            C[u] = idl_faded(old, fade) + fma(had, fade, base - S[u]);
+            float sum = S[u] + C[u];
+            C[u] -= sum - S[u];
+            S[u] = keeps ? sum : S[u];
+        }
+        #pragma unroll
+        for (uint m = 0u; m < HHR_HH; m++) {
+            uint at = 4u + p * HHR_HH + m;
+            hhf_eight(plain + at * HHR_DK, key);
+            float change = sub_group_broadcast(value, at) - hhf_dot(S, key);
+            change *= sub_group_broadcast(top, at);
+            #pragma unroll
+            for (uint u = 0u; u < 8u; u++) {
+                float had = S[u];
+                S[u] = fma(change, key[u], had);
+                C[u] += fma(change, key[u], had - S[u]);
+            }
+        }
+        hhf_eight(plain + p * HHR_DK, key);
+        float seen = hhf_dot(S, key);
+        x = get_sub_group_local_id() == p ? seen : x;
+    }
+    return x;
+}
+
+// The group's threads share a later chunk's fetches.
+static inline void hhf_ahead(
+    global const float *plain, global const float *solved, global const float *values, uint sg) {
+    #pragma unroll
+    for (uint n = sg * 2u; n < sg * 2u + 2u; n++) {
+        // Nothing here reads the first plain queries.
+        global const float *at = n < 2u ? solved + n * 128u : plain + n * HHR_DK;
+        intel_sub_group_block_prefetch_ui8((global const uint *)at);
+    }
+    intel_sub_group_block_prefetch_ui((global const uint *)values);
+}
+
+// One column of one slot and head, over its chunks.
+static inline void hhf_walk(
+    global const float *inputs, global const uint *table, global const float *state,
+    global void *out, global float *keep, uint size, uint s, uint h, uint column) {
+    uint lane = get_sub_group_local_id();
+    global const uint *head = table + s * HHF_SLOT;
+    uint first = head[0], count = head[1], keeps = head[2];
+    if (column >= HHR_WIDTH || count == 0u) {
+        return;
+    }
+    global const uint *chunks = table + HHF_HEAD;
+    global const uint *links = chunks + (ulong)hhf_most(size) * 16ul;
+    ulong cell = (((ulong)s * HHR_HEADS + h) * HHR_DK + lane * 8u) * HHR_WIDTH + column;
+    // The chunk's vectors, then this head's solution and values.
+    uint vecs = h / (HHR_HEADS / HHR_KV) * HHF_VECS;
+    uint to_solved = HHR_KV * HHF_VECS + h * HHF_COLS - vecs;
+    uint to_values = to_solved + 256u + column * 16u;
+    global const float *plain = inputs + (ulong)first * HHF_CHUNK + vecs;
+    uint begin = sub_group_broadcast(intel_sub_group_block_read(chunks + first * 16u), 0u);
+    float S[8], C[8];
+    #pragma unroll
+    for (uint u = 0u; u < 8u; u++) {
+        S[u] = C[u] = 0.0f;
+    }
+    if (!(begin & HHF_CLEAR)) {
+        #pragma unroll
+        for (uint u = 0u; u < 8u; u++) {
+            S[u] = state[cell + u * HHR_WIDTH];
+        }
+    }
+    uint far = head[5] - 1u < 2u ? HHF_FARTHER : HHF_FAR;
+    #pragma unroll 1
+    for (uint id = 0u; id < count; id++, plain += HHF_CHUNK) {
+        global const float *solved = plain + to_solved, *values = plain + to_values;
+        uint later = min(count - 1u - id, far) * HHF_CHUNK;
+        hhf_ahead(plain + later, solved + later, values + later, column % 16u);
+        uint record = intel_sub_group_block_read(chunks + (first + id) * 16u);
+        uint rows[4];
+        #pragma unroll
+        for (uint p = 0u; p < 4u; p++) {
+            rows[p] = sub_group_broadcast(record, p);
+        }
+        float value = as_float(intel_sub_group_block_read((global const uint *)values)), x;
+        if (rows[0] & HHF_MANY) {
+            float top[16];
+            hhf_eight(solved, top);
+            hhf_eight(solved + 128u, top + 8);
+            if ((rows[0] & HHF_CLEAR) && id != 0u) {
+                #pragma unroll
+                for (uint u = 0u; u < 8u; u++) {
+                    S[u] = C[u] = 0.0f;
+                }
+            }
+            x = hhf_four(S, C, plain, top, value);
+        } else {
+            float top = as_float(intel_sub_group_block_read((global const uint *)solved));
+            x = hhf_each(S, C, plain, rows, top, value, keeps);
+        }
+        uint next = sub_group_shuffle(record, (lane + 4u) & 15u);
+        uint mine = lane < 4u && record != HHF_NONE;
+        // A repeated position gives the same answer again.
+        #pragma unroll 1
+        for (uint r = mine ? record & ~(HHF_CLEAR | HHF_MANY) : HHF_NONE; r != HHF_NONE;) {
+            ulong at = ((ulong)r * HHR_HEADS + h) * HHR_WIDTH + column;
+            idl_st1(out, at, x * HHR_SCALE, HHR_BF(5u));
+            r = next;
+            next = r == HHF_NONE ? r : links[r];
+        }
+    }
+    // `C` ends with the launch: only rows and cuts count.
+    #pragma unroll
+    for (uint u = 0u; u < 8u; u++) {
+        keep[cell + u * HHR_WIDTH] = S[u];
+    }
+}
+
+// Groups fill cores and take walks until none is left.
+
+// Groups do not wait for each other.
+__attribute__((annotate("num-thread-per-eu 4")))
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(512, 1, 1)))
+kernel void intel_delta_hh_fours_run(
+    global float *inputs,
+    global const uint *table,
+    global const float *state,
+    global void *out,
+    global float *keep,
+    uint size) {
+    local uint begun[2];
+    uint sg = get_sub_group_id(), team = sg / 16u;
+    const uint across = (HHR_WIDTH + 15u) / 16u, each = HHR_HEADS * across;
+    uint longs = table[5] * each, all = table[6] * each, cores = get_num_groups(0);
+    // Two walks on a core take 5/3 of the time.
+    uint ones = (longs + cores - 1u) / cores, twos = (longs + 2u * cores - 1u) / (2u * cores);
+    longs = 5u * twos < 3u * ones ? 0u : longs;
+    // Short walks are dealt out: none waits for its number.
+    uint next = get_group_id(0), dealt = table[table[4] * HHF_SLOT + 1u] <= HHF_BRIEF;
+    #pragma unroll 1
+    for (uint turn = 0u; all > 0u; turn++, next += cores) {
+        if (!dealt) {
+            if (sg == 0u && get_sub_group_local_id() == 0u) {
+                begun[turn & 1u] = atomic_inc((volatile global uint *)inputs + HHF_BEGUN);
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            next = begun[turn & 1u];
+        }
+        uint walk = next < longs ? next : 2u * next - longs;
+        if (walk >= all) {
+            // Every group ends on a number, the last one clears.
+            uint last = (all + longs + 1u) / 2u + cores - 1u;
+            if (!dealt && next == last && sg == 0u && get_sub_group_local_id() == 0u) {
+                atomic_xchg((volatile global uint *)inputs + HHF_BEGUN, 0u);
+            }
+            break;
+        }
+        // A long walk has a core, short ones share it.
+        walk += next < longs ? 0u : team;
+        if (walk < all && (next >= longs || team == 0u)) {
+            uint s = table[walk / each * HHF_SLOT + 4u];
+            hhf_walk(inputs, table, state, out, keep, size, s, walk / across % HHR_HEADS,
+                walk % across * 16u + sg % 16u);
+        }
+    }
+}
+#endif
