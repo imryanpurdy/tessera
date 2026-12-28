@@ -315,6 +315,8 @@ pub struct Policy {
     pub headroom: usize,
     /// Multi-block cached-KV chaining config `[blocks, conf_pct, refill]`.
     pub chain_cfg: [usize; 3],
+    /// Confidence percent threshold for wide draft block selection.
+    pub wide_conf: usize,
     /// Most rows a lone stream's check, then a round, feeds.
     pub check_rows: [usize; 2],
     /// How prompt pieces pause while answers wait.
@@ -347,7 +349,8 @@ impl Policy {
         let [blocks, conf, refill] = self.chain_cfg;
         let packed = (blocks.clamp(1, 3) as u32)
             | ((conf.min(100) as u32) << 8)
-            | ((u32::from(refill != 0)) << 16);
+            | ((u32::from(refill != 0)) << 16)
+            | ((self.wide_conf.min(100) as u32) << 24);
         let by = self.slicing;
         w.u32(packed).u32(by.count as u32).u32(by.ms as u32);
         self.check_rows.iter().for_each(|&n| _ = w.u64(n as u64));
@@ -374,7 +377,8 @@ impl Policy {
         let blocks = (packed & 0xff) as usize;
         let conf = ((packed >> 8) & 0xff) as usize;
         let refill = ((packed >> 16) & 0xff) as usize;
-        if chunk == 0 || !(1..=3).contains(&blocks) || conf > 100 || refill > 1 {
+        let wide_conf = ((packed >> 24) & 0xff) as usize;
+        if chunk == 0 || !(1..=3).contains(&blocks) || conf > 100 || refill > 1 || wide_conf > 100 {
             return None;
         }
         let mut rows = || usize::try_from(r.u64()?).ok();
@@ -393,6 +397,7 @@ impl Policy {
             draft_off,
             headroom,
             chain_cfg: [blocks, conf, refill],
+            wide_conf,
             check_rows,
             slicing,
             round: RoundCfg::decode(r)?,

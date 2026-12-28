@@ -4,7 +4,7 @@ use super::admit::Headroom;
 use super::mode::Lone;
 use super::{BatchCore, BatchMtp, Mtp};
 use crate::batch_dual::round::{Round, SlotDraft};
-use crate::suffix::SuffixCfg;
+use crate::suffix::{DEFAULT_WIDE_CONF, SuffixCfg};
 use tessera_engine_hooks::{EXACT_TAIL_SPLIT, Hooks, Request, Slicing};
 use tessera_speculate_core::dflash_beam::{
     DEFAULT_CHAIN_CONF as BEAM_CHAIN_CONF, DEFAULT_FORK_GAP as BEAM_FORK_GAP,
@@ -99,6 +99,8 @@ tessera_lower::knob_table! {
     draft_chain = 1, knob 1..=3;
     chain_conf = 50, knob 0..=100;
     chain_refill = 0, knob 0..=1;
+    wide_block = 0, knob 0..=15;
+    wide_conf = DEFAULT_WIDE_CONF, knob 0..=100;
     max_k = 0, knob 0..=15;
     // Microseconds of a one-row check (0 = the policy's costs).
     check_us = 0, knob 0..=1_000_000;
@@ -308,6 +310,7 @@ pub(crate) fn policy_of<'a, D: SlotDraft<'a>>(r: &mut Round<'a, D>) -> Policy {
         .load()
         .map_or((0, false), |l| (l.probe(), l.fresh()));
     let chain_cfg = r.draft.chain().map_or([1, 50, 0], |c| *c);
+    let wide_conf = r.draft.wide_conf().map_or(DEFAULT_WIDE_CONF, |w| *w);
     let core = &r.core;
     Policy {
         chunk: core.prefill_chunk,
@@ -323,6 +326,7 @@ pub(crate) fn policy_of<'a, D: SlotDraft<'a>>(r: &mut Round<'a, D>) -> Policy {
         draft_off: core.draft_off,
         headroom: core.headroom,
         chain_cfg,
+        wide_conf,
         check_rows: core.check_rows,
         slicing: core.slicing,
         round: core.round,
@@ -341,6 +345,9 @@ pub(crate) fn policy_set<'a, D: SlotDraft<'a>>(policy: Policy, r: &mut Round<'a,
     }
     if let Some(chain) = r.draft.chain() {
         *chain = policy.chain_cfg;
+    }
+    if let Some(wide_conf) = r.draft.wide_conf() {
+        *wide_conf = policy.wide_conf;
     }
     let core = &mut r.core;
     core.prefill_chunk = policy.chunk;

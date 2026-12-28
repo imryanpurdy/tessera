@@ -415,8 +415,8 @@ fn batch_dflash_knobs() {
     // Every `spec:*` knob is live or boot-only.
     let boot: std::collections::BTreeSet<&str> = "batch_depth dflash_overlap ttt_lr ttt_every \
         beam_passes beam_width beam_chain_conf beam_fork_gap tree_budget tree_width tree_depth \
-        tree_temp tree_gumbel_tau tree_gumbel_mix tree_min_prob tree_cost_prune dual_dwell \
-        dual_margin exact_sampled last_rows draft_users store_plain \
+        tree_temp tree_gumbel_tau tree_gumbel_mix tree_min_prob tree_cost_prune wide_block \
+        dual_dwell dual_margin exact_sampled last_rows draft_users store_plain \
         late_rows join_rows prompt_order plain_tails"
         .split_whitespace()
         .collect();

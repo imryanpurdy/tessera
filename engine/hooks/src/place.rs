@@ -43,6 +43,11 @@ tessera_lower::knob_table! {
     draft_rows = 0, knob 0..=usize::MAX as u64;
 }
 
+/// Minimum element count for sharded `AllGather`.
+pub fn min_gather_elems(knobs: &Knobs) -> usize {
+    ShardKnobs::of(knobs).min_gather_elems()
+}
+
 /// Matmuls that row-owned graphs run whole on `chip`.
 pub fn own_whole(knobs: &Knobs, chip: &str) -> Unshard {
     let knobs = ShardKnobs::at(knobs, Target { rows: 0, chip });

@@ -136,6 +136,7 @@ const LIVE_SPEC: &[&str] = &[
     "draft_chain",
     "chain_conf",
     "chain_refill",
+    "wide_conf",
     "max_k",
     "check_us",
     "row_us",
