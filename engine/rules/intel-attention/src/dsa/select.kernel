@@ -1,0 +1,319 @@
+// Intel Xe2 exact top picks, in position order.
+
+#define DSA_PARTS 64u
+#define DSA_PART_BINS 32u
+
+// The first histogram has 32 counters an octave, both signs.
+#define DSA_BASE 0xB7800000u
+#define DSA_STEP 18u
+#define DSA_ZEROS 1023u
+
+// Rows with fewer keys per pick skip the sample.
+#define DSA_LONG 6u
+
+// A key's counter, zeros aside. Rises with the key.
+static inline uint dsa_bin(uint key) {
+    uint up = (key > DSA_ZERO) ? 1u : 0u;
+    uint past = sub_sat((up != 0u) ? key : ~key, DSA_BASE) >> DSA_STEP;
+    return (up != 0u) ? DSA_ZEROS + 1u + min(past, 1023u) : DSA_ZEROS - 1u - min(past, 1022u);
+}
+
+// The lowest key of a counter.
+static inline uint dsa_edge(uint bin) {
+    if (bin > DSA_ZEROS) {
+        uint past = bin - DSA_ZEROS - 1u;
+        return (past == 0u) ? DSA_ZERO + 1u : DSA_BASE + (past << DSA_STEP);
+    }
+    if (bin == DSA_ZEROS) {
+        return DSA_ZERO;
+    }
+    return (bin == 0u) ? 1u : ~DSA_BASE - ((DSA_ZEROS - bin) << DSA_STEP) + 1u;
+}
+
+// The next block loads while this one is counted.
+#define DSA_BLOCKS(KEYS, FROM, TO, BY, KEY, BODY, FINISH)                              \
+    if ((FROM) < (TO)) {                                                               \
+        uint8 held = intel_sub_group_block_read8((KEYS) + (FROM) * DSA_BLOCK);         \
+        for (uint b = (FROM); b < (TO); b += (BY)) {                                   \
+            uint8 v = held;                                                            \
+            held = intel_sub_group_block_read8((KEYS) + min(b + (BY), (TO) - 1u) * DSA_BLOCK); \
+            _Pragma("unroll") for (uint j = 0u; j < 8u; j++) {                         \
+                uint KEY = ((private const uint *)&v)[j];                              \
+                BODY                                                                   \
+            }                                                                          \
+        }                                                                              \
+    }                                                                                  \
+    FINISH
+
+static inline void dsa_clear(local uint *hist) {
+    for (uint p = get_sub_group_id(); p < DSA_PARTS; p += get_num_sub_groups()) {
+        intel_sub_group_block_write2(hist + p * DSA_PART_BINS, (uint2)(0u));
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+}
+
+// Counts keys in `[low, low + span]` by their bin.
+static inline void dsa_count(
+    global const uint *keys,
+    uint blocks,
+    uint low,
+    uint span,
+    uint shift,
+    local uint *hist) {
+    uint sg = get_sub_group_id();
+    uint groups = get_num_sub_groups();
+    dsa_clear(hist);
+    DSA_BLOCKS(
+        keys, sg, blocks, groups, key,
+        uint bin = key - low;
+        if (bin <= span) {
+            atomic_inc((local volatile uint *)&hist[bin >> shift]);
+        }, )
+    barrier(CLK_LOCAL_MEM_FENCE);
+}
+
+// Counts keys in `[low, high]` over every size and sign.
+static inline void dsa_count_wide(
+    global const uint *keys,
+    uint blocks,
+    uint low,
+    uint high,
+    local uint *hist) {
+    uint sg = get_sub_group_id();
+    uint groups = get_num_sub_groups();
+    dsa_clear(hist);
+    // Many keys may score zero, so all lanes count them.
+    uint zeros = 0u;
+    DSA_BLOCKS(
+        keys, sg, blocks, groups, key,
+        if (key - low <= high - low) {
+            if (key == DSA_ZERO) {
+                zeros++;
+            } else {
+                atomic_inc((local volatile uint *)&hist[dsa_bin(key)]);
+            }
+        }, )
+    zeros = sub_group_reduce_add(zeros);
+    if (get_sub_group_local_id() == 0u && zeros != 0u) {
+        atomic_add((local volatile uint *)&hist[DSA_ZEROS], zeros);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+}
+
+// The `rank`-th entry from the top, its rank and count.
+static inline uint dsa_find_in(private const uint *v, uint parts, uint *rank, uint *held) {
+    uint found = DSA_NONE;
+    #pragma unroll
+    for (uint i = 0u; i < parts; i++) {
+        uint n = v[parts - 1u - i];
+        uint all = sub_group_reduce_add(n);
+        if (found == DSA_NONE) {
+            if (*rank > all) {
+                *rank -= all;
+            } else {
+                uint above = all - sub_group_scan_exclusive_add(n) - n;
+                uint hit = (above < *rank && *rank <= above + n) ? 1u : 0u;
+                *rank -= sub_group_reduce_max((hit != 0u) ? above : 0u);
+                *held = sub_group_reduce_max((hit != 0u) ? n : 0u);
+                found = (parts - 1u - i) * DSA_LANES
+                    + sub_group_reduce_max((hit != 0u) ? get_sub_group_local_id() : 0u);
+            }
+        }
+    }
+    return found;
+}
+
+// Bin of the `rank`-th largest key, its rank and count.
+static inline uint dsa_find(local const uint *hist, local uint *part, uint *rank, uint *held) {
+    for (uint p = get_sub_group_id(); p < DSA_PARTS; p += get_num_sub_groups()) {
+        uint2 v = intel_sub_group_block_read2(hist + p * DSA_PART_BINS);
+        uint sum = sub_group_reduce_add(v.s0 + v.s1);
+        if (get_sub_group_local_id() == 0u) {
+            part[p] = sum;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    uint4 sums = intel_sub_group_block_read4(part);
+    uint base = dsa_find_in((private const uint *)&sums, 4u, rank, held);
+    if (base == DSA_NONE) {
+        return DSA_NONE;
+    }
+    uint2 bins = intel_sub_group_block_read2(hist + base * DSA_PART_BINS);
+    // The next pass clears these bins.
+    barrier(CLK_LOCAL_MEM_FENCE);
+    return base * DSA_PART_BINS + dsa_find_in((private const uint *)&bins, 2u, rank, held);
+}
+
+// A key that enough others likely reach, from sampled lines.
+static inline uint dsa_bound(
+    global const uint *keys,
+    uint blocks,
+    uint keep,
+    uint probe,
+    local uint *hist,
+    local uint *part) {
+    uint lines = min(probe / DSA_LANES, blocks);
+    if (lines == 0u || blocks * DSA_BLOCK < DSA_LONG * keep) {
+        return DSA_ZERO;
+    }
+    dsa_clear(hist);
+    uint stretch = blocks * (DSA_BLOCK / DSA_LANES) / lines;
+    for (uint i = get_sub_group_id(); i < lines; i += get_num_sub_groups()) {
+        // One line per stretch, anywhere: text may repeat.
+        uint line = i * stretch + mul_hi(i * 0x9E3779B1u, stretch);
+        uint key = intel_sub_group_block_read(keys + line * DSA_LANES);
+        atomic_inc((local volatile uint *)&hist[dsa_bin(key)]);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    uint due = (keep * lines + blocks * 8u - 1u) / (blocks * 8u);
+    // Neighbours score alike, so the sample needs room.
+    uint rank = due + due / 2u + 48u;
+    uint held = 0u;
+    uint bin = dsa_find(hist, part, &rank, &held);
+    return (bin == DSA_NONE) ? 1u : dsa_edge(bin);
+}
+
+// The lowest picked key, and its equal picks.
+static inline uint dsa_cut(
+    global const uint *keys,
+    uint blocks,
+    uint keep,
+    uint probe,
+    local uint *hist,
+    local uint *part,
+    uint *equal) {
+    uint rank = keep;
+    uint held = 0u;
+    uint low = dsa_bound(keys, blocks, keep, probe, hist, part);
+    dsa_count_wide(keys, blocks, low, DSA_NONE, hist);
+    uint bin = dsa_find(hist, part, &rank, &held);
+    if (bin == DSA_NONE && low > 1u) {
+        // Too few keys, so the rest comes from below.
+        dsa_count_wide(keys, blocks, 1u, low - 1u, hist);
+        bin = dsa_find(hist, part, &rank, &held);
+    }
+    if (bin == DSA_NONE) {
+        // Fewer keys than picks: take them all.
+        *equal = 0u;
+        return 0u;
+    }
+    low = dsa_edge(bin);
+    uint span = ((bin == 2047u) ? DSA_NONE : dsa_edge(bin + 1u) - 1u) - low;
+    for (;;) {
+        // A bin taken whole needs no finer one.
+        if (rank == held) {
+            *equal = 0u;
+            return low - 1u;
+        }
+        if (span == 0u) {
+            *equal = rank;
+            return low;
+        }
+        uint shift = (span < 2048u) ? 0u : 21u - clz(span);
+        dsa_count(keys, blocks, low, span, shift, hist);
+        uint past = dsa_find(hist, part, &rank, &held) << shift;
+        low += past;
+        span = min(span - past, (1u << shift) - 1u);
+    }
+}
+
+// Keys above the cut low, equal ones from bit 12.
+static inline uint dsa_mark(uint key, uint cut) {
+    return ((key > cut) ? 1u : 0u) | ((key == cut) ? 4096u : 0u);
+}
+
+// Picks one row's best keys, lowest position first.
+static inline void dsa_select(
+    global const uint *positions,
+    global const uint *table,
+    global uint *picks,
+    dsa_shape s,
+    local uint *hist,
+    local uint *part) {
+    uint r = (uint)get_group_id(0);
+    if (r >= s.count) {
+        return;
+    }
+    uint tid = (uint)get_local_id(0);
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    uint row = s.first + r;
+    global const uint *keys = table + (ulong)r * s.stride;
+    global uint *out = picks + (ulong)(s.first + r) * s.keep;
+    uint blocks = (dsa_seen(positions[row], s) + DSA_BLOCK - 1u) / DSA_BLOCK;
+    uint equal = 0u;
+    uint cut = dsa_cut(keys, blocks, s.keep, s.probe, hist, part, &equal);
+
+    // Each subgroup owns a run of blocks.
+    uint groups = get_num_sub_groups();
+    uint each = (blocks + groups - 1u) / groups;
+    uint b0 = min(sg * each, blocks);
+    uint b1 = min(b0 + each, blocks);
+    uint marks = 0u;
+    DSA_BLOCKS(keys, b0, b1, 1u, key, marks += dsa_mark(key, cut);, )
+    marks = sub_group_reduce_add(marks);
+    if (lane == 0u) {
+        hist[sg] = marks;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    uint all = 0u;
+    uint base = 0u;
+    for (uint g = 0u; g < groups; g += DSA_LANES) {
+        uint n = intel_sub_group_block_read((local const uint *)hist + g);
+        all += sub_group_reduce_add(n);
+        base += sub_group_reduce_add((g + lane < sg) ? n : 0u);
+    }
+    DSA_BLOCKS(
+        keys, b0, b1, 1u, key,
+        uint mark = dsa_mark(key, cut);
+        uint before = base + sub_group_scan_exclusive_add(mark);
+        uint same = before >> 12u;
+        if (mark == 1u || (mark != 0u && same < equal)) {
+            out[(before & 4095u) + min(same, equal)] = b * DSA_BLOCK + j * DSA_LANES + lane;
+        }
+        base += sub_group_reduce_add(mark);, )
+    uint found = (all & 4095u) + min(all >> 12u, equal);
+    for (uint i = tid; i < s.keep && found < s.keep; i += (uint)get_local_size(0)) {
+        if (i >= found) {
+            out[i] = s.whole;
+        }
+    }
+}
+
+// Mode 0 scores a slice of rows, mode 1 picks.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void dsa_pick(
+    global const uchar *queries,
+    global const uchar *keys,
+    global const uchar *weights,
+    global const uint *slots,
+    global const uint *positions,
+    global const uint *pages,
+    global const uchar *host,
+    global uint *picks,
+    global uint *table,
+    uint live,
+    uint width,
+    uint first,
+    uint count,
+    uint share,
+    uint tile,
+    uint stride,
+    uint keep,
+    uint whole,
+    uint masked,
+    uint span,
+    uint shift,
+    uint probe,
+    uint mode) {
+    // Staged queries, or a histogram.
+    local uint words[DSA_HELD * DSA_ROW_WORDS];
+    local uint sides[16u * 8u];
+    dsa_shape s = {live,   width,  first, count, share, tile,
+                   stride, keep,   whole, masked,    span,  shift, probe};
+    if (mode == 0u) {
+        dsa_score(queries, keys, weights, slots, positions, pages, host, table, s, words, sides);
+    } else {
+        dsa_select(positions, table, picks, s, words, sides);
+    }
+}

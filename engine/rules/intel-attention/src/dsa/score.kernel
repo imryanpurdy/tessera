@@ -1,0 +1,288 @@
+// Intel Xe2 indexer scores, one key per lane.
+
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
+
+// Bytes per element of keys, queries and weights.
+#ifndef DSA_KEY
+#define DSA_KEY 1
+#endif
+#ifndef DSA_QUERY
+#define DSA_QUERY 2
+#endif
+#ifndef DSA_WEIGHT
+#define DSA_WEIGHT 2
+#endif
+
+#define DSA_HEADS 4u
+#define DSA_DIM 128u
+#define DSA_LANES 16u
+#define DSA_BLOCK 128u
+#define DSA_PITCH (128 * DSA_KEY)
+// Words of a staged row, and rows of a group.
+#define DSA_ROW_WORDS (128u * DSA_QUERY)
+#define DSA_HELD (32u / DSA_QUERY)
+#define DSA_NONE 0xFFFFFFFFu
+#define DSA_ZERO 0x80000000u
+
+typedef struct {
+    // Keys held at launch, and planned.
+    uint live;
+    uint width;
+    // This slice's rows, and where its picks land.
+    uint first;
+    uint count;
+    // Rows of one group, keys of one subgroup.
+    uint share;
+    uint tile;
+    // Table entries per row, a multiple of 128.
+    uint stride;
+    uint keep;
+    // Holds a missing pick.
+    uint whole;
+    uint masked;
+    // Pages per slot, or rows when `shift` is 0.
+    uint span;
+    uint shift;
+    // Keys sampled for a lower bound, 0 for none.
+    uint probe;
+} dsa_shape;
+
+// Keys a row at `pos` sees.
+static inline uint dsa_seen(uint pos, dsa_shape s) {
+    return (s.masked != 0u && pos < s.live) ? pos + 1u : s.live;
+}
+
+// Order-preserving key of a score, zero marks NaN and -inf.
+static inline uint dsa_order(float v) {
+    // Adding zero turns -0 into +0.
+    uint bits = as_uint(v + 0.0f);
+    uint ord = bits ^ ((uint)((int)bits >> 31) | DSA_ZERO);
+    return (v > -INFINITY) ? ord : 0u;
+}
+
+// An FP8 byte as float bits, subnormals included.
+static inline uint dsa_widen(char c) {
+    uint bits = ((uint)(int)c << 20u) & 0x87F00000u;
+    return as_uint(as_float(bits) * 0x1p120f);
+}
+
+// Loads 16 keys as BF16 pairs, one key per lane.
+static inline void dsa_load_keys(global const uchar *at, uint rows, private uint *pairs) {
+    #pragma unroll
+    for (uint i = 0u; i < 4u * DSA_KEY; i++) {
+        uint raw[8];
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
+            (global void *)at, DSA_PITCH, (int)rows, DSA_PITCH, (int2)((int)(i * 8u), 0), raw);
+        #pragma unroll
+        for (uint j = 0u; j < 8u; j++) {
+            uint d = i * 8u + j;
+#if DSA_KEY == 1
+            char4 c = as_char4(raw[j]);
+            pairs[2u * d] = (dsa_widen(c.s0) >> 16u) | dsa_widen(c.s1);
+            pairs[2u * d + 1u] = (dsa_widen(c.s2) >> 16u) | dsa_widen(c.s3);
+#else
+            pairs[d] = raw[j];
+#endif
+        }
+    }
+}
+
+static inline float dsa_weight(global const uchar *weights, uint row, uint head) {
+    ulong at = (ulong)row * DSA_HEADS + head;
+#if DSA_WEIGHT == 2
+    return as_float((uint)((global const ushort *)weights)[at] << 16u);
+#else
+    return ((global const float *)weights)[at];
+#endif
+}
+
+#if DSA_QUERY == 2
+// One query head, 16 dims per component.
+static inline short8 dsa_load_head(global const uchar *queries, uint row, uint head) {
+    ulong at = ((ulong)row * DSA_HEADS + head) * DSA_DIM;
+    return as_short8(intel_sub_group_block_read_us8((global const ushort *)queries + at));
+}
+
+#define DSA_STAGE(K, A, B)                                                        \
+    intel_sub_group_block_write_us8(                                              \
+        at + K * 128u,                                                            \
+        as_ushort8((short8)(h0.s##A, h1.s##A, h2.s##A, h3.s##A,                   \
+                            h0.s##B, h1.s##B, h2.s##B, h3.s##B)));
+
+// Stages one row's queries in DPAS order.
+static inline void dsa_stage_queries(global const uchar *queries, uint row, local uint *staged) {
+    short8 h0 = dsa_load_head(queries, row, 0u);
+    short8 h1 = dsa_load_head(queries, row, 1u);
+    short8 h2 = dsa_load_head(queries, row, 2u);
+    short8 h3 = dsa_load_head(queries, row, 3u);
+    local ushort *at = (local ushort *)staged;
+    DSA_STAGE(0u, 0, 1)
+    DSA_STAGE(1u, 2, 3)
+    DSA_STAGE(2u, 4, 5)
+    DSA_STAGE(3u, 6, 7)
+}
+
+#define DSA_STEPS(K, A, B)                                                          \
+    q = as_short8(intel_sub_group_block_read_us8((local const ushort *)row + K * 128u)); \
+    acc = intel_sub_group_bf16_bf16_matrix_mad_k16(q.s0123, as_int8(vload8(A, pairs)), acc); \
+    acc = intel_sub_group_bf16_bf16_matrix_mad_k16(q.s4567, as_int8(vload8(B, pairs)), acc);
+
+// One staged row's head dots with 16 keys.
+static inline float4 dsa_dots(local const uint *row, private const uint *pairs) {
+    float4 acc = (float4)(0.0f);
+    short8 q;
+    DSA_STEPS(0u, 0, 1)
+    DSA_STEPS(1u, 2, 3)
+    DSA_STEPS(2u, 4, 5)
+    DSA_STEPS(3u, 6, 7)
+    return acc;
+}
+#else
+// Stages one row's F32 queries with every bit.
+static inline void dsa_stage_queries(global const uchar *queries, uint row, local uint *staged) {
+    global const uint *from = (global const uint *)queries + (ulong)row * DSA_ROW_WORDS;
+    #pragma unroll
+    for (uint h = 0u; h < DSA_HEADS; h++) {
+        intel_sub_group_block_write8(
+            staged + h * DSA_DIM, intel_sub_group_block_read8(from + h * DSA_DIM));
+    }
+}
+
+// A staged row's head dots with 16 keys.
+static inline float4 dsa_dots(local const uint *row, private const uint *pairs) {
+    float4 acc = (float4)(0.0f);
+    #pragma unroll
+    for (uint b = 0u; b < DSA_DIM / DSA_LANES; b++) {
+        uint16 q[DSA_HEADS];
+        #pragma unroll
+        for (uint h = 0u; h < DSA_HEADS; h++) {
+            q[h] = vload16(h * (DSA_DIM / DSA_LANES) + b, row);
+        }
+        #pragma unroll
+        for (uint i = 0u; i < DSA_LANES; i++) {
+            uint pair = pairs[b * 8u + i / 2u];
+            float key = as_float((i % 2u != 0u) ? (pair & 0xFFFF0000u) : (pair << 16u));
+            acc.s0 = fma(as_float(((private const uint *)&q[0])[i]), key, acc.s0);
+            acc.s1 = fma(as_float(((private const uint *)&q[1])[i]), key, acc.s1);
+            acc.s2 = fma(as_float(((private const uint *)&q[2])[i]), key, acc.s2);
+            acc.s3 = fma(as_float(((private const uint *)&q[3])[i]), key, acc.s3);
+        }
+    }
+    return acc;
+}
+#endif
+
+// Stages one row's queries and scalars.
+static inline void dsa_stage_row(
+    global const uchar *queries,
+    global const uchar *weights,
+    global const uint *slots,
+    global const uint *positions,
+    uint r,
+    local uint *staged,
+    local uint *sides,
+    dsa_shape s) {
+    uint row = s.first + r;
+    dsa_stage_queries(queries, row, staged + (r % s.share) * DSA_ROW_WORDS);
+    if (get_sub_group_local_id() == 0u) {
+        uint8 side = (uint8)(0u);
+        side.s0 = dsa_seen(positions[row], s);
+        side.s1 = slots[row];
+        side.s2 = as_uint(dsa_weight(weights, row, 0u));
+        side.s3 = as_uint(dsa_weight(weights, row, 1u));
+        side.s4 = as_uint(dsa_weight(weights, row, 2u));
+        side.s5 = as_uint(dsa_weight(weights, row, 3u));
+        vstore8(side, r % s.share, sides);
+    }
+}
+
+// Scores one staged row against 16 keys, heads in order.
+static inline float dsa_score_row(
+    local const uint *row,
+    uint8 side,
+    private const uint *pairs) {
+    float4 acc = dsa_dots(row, pairs);
+    float sum = fmax(acc.s0, 0.0f) * as_float(side.s2);
+    sum = fma(fmax(acc.s1, 0.0f), as_float(side.s3), sum);
+    sum = fma(fmax(acc.s2, 0.0f), as_float(side.s4), sum);
+    return fma(fmax(acc.s3, 0.0f), as_float(side.s5), sum);
+}
+
+// The first of 16 stored keys from position `k`.
+static inline global const uchar *dsa_key_at(
+    global const uchar *keys,
+    global const uint *pages,
+    global const uchar *host,
+    uint slot,
+    uint k,
+    dsa_shape s) {
+    ulong row = (ulong)slot * s.span + k;
+    if (s.shift != 0u) {
+        uint entry = pages[(ulong)slot * s.span + (k >> s.shift)];
+        row = ((ulong)(entry & 0x3FFFFFFFu) << s.shift) | (k & ((1u << s.shift) - 1u));
+        // The top bits name the page's pool.
+        keys = (entry >> 30u) != 0u ? host : keys;
+    }
+    return keys + row * DSA_PITCH;
+}
+
+// Writes one tile's order keys.
+static inline void dsa_score(
+    global const uchar *queries,
+    global const uchar *keys,
+    global const uchar *weights,
+    global const uint *slots,
+    global const uint *positions,
+    global const uint *pages,
+    global const uchar *host,
+    global uint *table,
+    dsa_shape s,
+    local uint *staged,
+    local uint *sides) {
+    uint lane = get_sub_group_local_id();
+    uint sg = get_sub_group_id();
+    uint reach = s.tile * get_num_sub_groups();
+    uint across = (s.width + reach - 1u) / reach;
+    uint group = (uint)get_group_id(0);
+    uint from = (group % across) * reach;
+    uint r0 = (group / across) * s.share;
+    if (r0 >= s.count || from >= s.live) {
+        return;
+    }
+    uint rows = min(s.share, s.count - r0);
+    for (uint r = sg; r < rows; r += get_num_sub_groups()) {
+        dsa_stage_row(queries, weights, slots, positions, r0 + r, staged, sides, s);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    from += sg * s.tile;
+    uint to = min(from + s.tile, s.live);
+    uint pairs[64];
+    for (uint k = from; k < to; k += DSA_LANES) {
+        uint held = DSA_NONE;
+        uint stored = (s.shift != 0u) ? DSA_LANES : min(DSA_LANES, s.span - k);
+        for (uint r = 0u; r < rows; r++) {
+            uint8 side = vload8(r, sides);
+            uint seen = side.s0;
+            if (k >= seen) {
+                continue;
+            }
+            // Rows of one slot share the loaded keys.
+            if (side.s1 != held) {
+                held = side.s1;
+                dsa_load_keys(dsa_key_at(keys, pages, host, held, k, s), stored, pairs);
+            }
+            uint key = dsa_order(dsa_score_row(staged + r * DSA_ROW_WORDS, side, pairs));
+            global uint *at = table + (ulong)(r0 + r) * s.stride + k;
+            if (k + DSA_LANES < seen) {
+                intel_sub_group_block_write(at, key);
+                continue;
+            }
+            // A row's last keys clear the rest of their block.
+            intel_sub_group_block_write(at, (k + lane < seen) ? key : 0u);
+            for (uint z = DSA_LANES; ((k + z) % DSA_BLOCK) != 0u; z += DSA_LANES) {
+                intel_sub_group_block_write(at + z, 0u);
+            }
+        }
+    }
+}
