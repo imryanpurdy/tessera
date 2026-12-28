@@ -1,0 +1,510 @@
+// Multi-chunk matmuls for 17 to 64 rows.
+
+static inline int8 load_chunk_x(A_PTR x, ulong x_stride, uint m, uint row_base, uint k_off) {
+    uint lane = get_sub_group_local_id();
+    return load_pairs(x + (ulong)min(row_base + lane, m - 1u) * x_stride + k_off);
+}
+
+static inline float read_chunk_tot(local const float *tot, uint mb, uint r) {
+    return as_float(intel_sub_group_block_read((local const uint *)(tot + (mb * TILE + r) * 16u)));
+}
+
+#if defined(SHORT_DECODE) && !defined(EMULATED)
+#define CHUNK_SHORT_BLOCK(I, MOVES) \
+    do { \
+        A_VEC a0, a1; \
+        DECODE_TILE(TILE_NAMES(64) MOVES, body, tail[0]); \
+        UNROLL for (uint mb = 0u; mb < M_CHUNKS; mb++) { \
+            int8 b = load_chunk_x(x, x_stride, m, mb * 16u, h_off + (I) * 16u); \
+            acc[mb][0] = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b, acc[mb][0]); \
+        } \
+        UNROLL for (uint mb = 0u; mb < M_CHUNKS; mb++) { \
+            int8 b = load_chunk_x(x, x_stride, m, mb * 16u, h_off + (I) * 16u + 16u); \
+            acc[mb][0] = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b, acc[mb][0]); \
+        } \
+    } while (0)
+
+static inline void chunk_mxfp8(
+    uint kind,
+    A_PTR x,
+    ulong x_stride,
+    uint m,
+    uint h_off,
+    global const uchar *const *wr,
+    global const uchar *const *lane_rows,
+    ulong off,
+    uint odd,
+    ACC_VEC (*acc)[BLOCKS]) {
+    ulong at = off - SKEW(kind, 0u, odd);
+    uchar4 body[TILE];
+    UNROLL for (uint r = 0u; r < TILE; r++) {
+        body[r] = W_UC4(wr[r] + at);
+    }
+    uint tail[GATHERS] = {W_UINT((global const uint *)(lane_rows[0] + at + 64u))};
+    if (SKEW(kind, 0u, odd) == 0u) {
+        CHUNK_SHORT_BLOCK(0u, TILE_CODES("(0,1)") TILE_HALVES("(0,0)"));
+        CHUNK_SHORT_BLOCK(2u, TILE_JOINED("(0,2)") TILE_HALVES("(0,33)"));
+    } else {
+        CHUNK_SHORT_BLOCK(0u, TILE_CODES("(0,3)") TILE_HALVES("(0,2)"));
+        CHUNK_SHORT_BLOCK(2u, TILE_JOINED("(0,4)") TILE_HALVES("(0,35)"));
+    }
+}
+#else
+#define CHUNK_MXFP8_SCALE(ODD) \
+    UNROLL for (uint r = 0u; r < TILE; r++) { \
+        const uchar *raw = (const uchar *)&body[r]; \
+        scale[r] = as_float(ROW_BYTE(raw, SKEW(kind, r, ODD) + blk * 33u) << 23); \
+    }
+
+#define CHUNK_MXFP8_DECODE(ODD) \
+    UNROLL for (uint t = 0u; t < BLOCKS; t++) { \
+        UNROLL for (uint q = 0u; q < REP; q++) { \
+            uint r = t * REP + q; \
+            const uchar *raw = (const uchar *)&body[r]; \
+            uchar next = i == 3u ? TAIL_BYTES(r) : raw[(i + 1u) & 3u]; \
+            uint shift = SKEW(kind, r, ODD) + 1u + blk; \
+            uchar code = intel_sub_group_shuffle_down(raw[i], next, shift); \
+            ((short *)&a[t])[q] = e4m3_bits(code, scale[r]); \
+        } \
+    }
+
+static inline void chunk_mxfp8(
+    uint kind,
+    A_PTR x,
+    ulong x_stride,
+    uint m,
+    uint h_off,
+    global const uchar *const *wr,
+    global const uchar *const *lane_rows,
+    ulong off,
+    uint odd,
+    ACC_VEC (*acc)[BLOCKS]) {
+    uint lane = get_sub_group_local_id();
+    uchar4 body[TILE];
+    UNROLL for (uint r = 0u; r < TILE; r++) {
+        body[r] = W_UC4(wr[r] + off - SKEW(kind, r, odd));
+    }
+    uint tail[GATHERS];
+    UNROLL for (uint j = 0u; j < GATHERS; j++) {
+        tail[j] = W_UINT((global const uint *)(lane_rows[j] + off - SKEW(kind, lane, odd) + 64u));
+    }
+    UNROLL for (uint blk = 0u; blk < 2u; blk++) {
+        float scale[TILE];
+        if (odd != 0u) {
+            CHUNK_MXFP8_SCALE(1u);
+        } else {
+            CHUNK_MXFP8_SCALE(0u);
+        }
+        UNROLL for (uint sub = 0u; sub < 2u; sub++) {
+            uint i = blk * 2u + sub;
+            A_VEC a[BLOCKS];
+            if (odd != 0u) {
+                CHUNK_MXFP8_DECODE(1u);
+            } else {
+                CHUNK_MXFP8_DECODE(0u);
+            }
+            UNROLL for (uint mb = 0u; mb < M_CHUNKS; mb++) {
+                int8 b = load_chunk_x(x, x_stride, m, mb * 16u, h_off + i * 16u);
+                UNROLL for (uint t = 0u; t < BLOCKS; t++) {
+                    acc[mb][t] = intel_sub_group_bf16_bf16_matrix_mad_k16(a[t], b, acc[mb][t]);
+                }
+            }
+        }
+    }
+}
+#endif
+
+static inline void chunk_bf16(
+    A_PTR x,
+    ulong x_stride,
+    uint m,
+    uint h_off,
+    global const uchar *const *wr,
+    ulong off,
+    ACC_VEC (*acc)[BLOCKS]) {
+    ushort4 body[TILE];
+    UNROLL for (uint r = 0u; r < TILE; r++) {
+        body[r] = W_US4((global const ushort *)(wr[r] + off));
+    }
+    UNROLL for (uint i = 0u; i < 4u; i++) {
+        A_VEC a[BLOCKS];
+        UNROLL for (uint t = 0u; t < BLOCKS; t++) {
+            UNROLL for (uint q = 0u; q < REP; q++) {
+                ((ushort *)&a[t])[q] = ((const ushort *)&body[t * REP + q])[i];
+            }
+        }
+        UNROLL for (uint mb = 0u; mb < M_CHUNKS; mb++) {
+            int8 b = load_chunk_x(x, x_stride, m, mb * 16u, h_off + i * 16u);
+            UNROLL for (uint t = 0u; t < BLOCKS; t++) {
+                acc[mb][t] = intel_sub_group_bf16_bf16_matrix_mad_k16(a[t], b, acc[mb][t]);
+            }
+        }
+    }
+}
+
+static inline void chunk_int4(
+    A_PTR x,
+    ulong x_stride,
+    uint m,
+    uint h_off,
+    global const uchar *const *wr,
+    global const uchar *const *lane_rows,
+    ulong off,
+    ACC_VEC (*acc)[BLOCKS]) {
+    uint lane = get_sub_group_local_id();
+    uchar2 body[TILE];
+    UNROLL for (uint r = 0u; r < TILE; r++) {
+        body[r] = W_UC2(wr[r] + off);
+    }
+    uint tail[GATHERS];
+    UNROLL for (uint j = 0u; j < GATHERS; j++) {
+        tail[j] = W_UINT((global const uint *)(lane_rows[j] + off + 32u));
+    }
+    UNROLL for (uint j = 0u; j < 2u; j++) {
+        A_VEC a0[BLOCKS], a1[BLOCKS];
+        float scale[TILE];
+        UNROLL for (uint t = 0u; t < BLOCKS; t++) {
+            UNROLL for (uint q = 0u; q < REP; q++) {
+                uint r = t * REP + q;
+                const uchar *raw = (const uchar *)&body[r];
+                uchar next = j == 0u ? raw[1] : TAIL_BYTES(r);
+                uint pair = (uint)intel_sub_group_shuffle_down(raw[j], next, 2u + j * 2u);
+                ((short *)&a0[t])[q] = nibble_bits(pair & 15u);
+                ((short *)&a1[t])[q] = nibble_bits(pair >> 4);
+                uint bits = ROW_BYTE(raw, j * 18u) | (ROW_BYTE(raw, j * 18u + 1u) << 8);
+                scale[r] = convert_float(as_half((ushort)bits));
+            }
+        }
+        UNROLL for (uint mb = 0u; mb < M_CHUNKS; mb++) {
+            int8 lo = load_chunk_x(x, x_stride, m, mb * 16u, h_off + j * 32u);
+            int8 hi = load_chunk_x(x, x_stride, m, mb * 16u, h_off + j * 32u + 16u);
+            uint8 even = (uint8)0u, uneven = (uint8)0u;
+            UNROLL for (uint p = 0u; p < 8u; p++) {
+                const int *from = p < 4u ? (const int *)&lo : (const int *)&hi;
+                uint u = (uint)from[(p & 3u) * 2u], v = (uint)from[(p & 3u) * 2u + 1u];
+                ((uint *)&even)[p] = (u & 0xFFFFu) | (v << 16);
+                ((uint *)&uneven)[p] = (u >> 16) | (v & 0xFFFF0000u);
+            }
+            UNROLL for (uint t = 0u; t < BLOCKS; t++) {
+                ACC_VEC sum = 0.0f;
+                sum = intel_sub_group_bf16_bf16_matrix_mad_k16(a0[t], as_int8(even), sum);
+                sum = intel_sub_group_bf16_bf16_matrix_mad_k16(a1[t], as_int8(uneven), sum);
+                UNROLL for (uint q = 0u; q < REP; q++) {
+                    ((float *)&acc[mb][t])[q] = fma(
+                        ((const float *)&sum)[q],
+                        scale[t * REP + q],
+                        ((const float *)&acc[mb][t])[q]);
+                }
+            }
+        }
+    }
+}
+
+// Runs strip `s` into `acc[0..M_CHUNKS]` in exact step order.
+static inline void run_chunk_strip(
+    uint kind,
+    product q,
+    uint m,
+    uint s,
+    uint lead,
+    global const uchar *const *wr,
+    global const uchar *const *lane_rows,
+    ACC_VEC (*acc)[BLOCKS]) {
+    ulong x_stride = (ulong)q.steps * STEP_K;
+    uint from = s * q.each;
+    uint to = from + q.each;
+    for (uint h = from; h < to; h++) {
+        ulong off = (ulong)h * STEP_BYTES(kind);
+        uint h_off = h * STEP_K;
+        if (kind == BF16) {
+            chunk_bf16(q.x, x_stride, m, h_off, wr, off, acc);
+        } else if (kind == INT4) {
+            chunk_int4(q.x, x_stride, m, h_off, wr, lane_rows, off, acc);
+        } else {
+            if (((h + lead) & 1u) != 0u) {
+                chunk_mxfp8(kind, q.x, x_stride, m, h_off, wr, lane_rows, off, 1u, acc);
+            } else {
+                chunk_mxfp8(kind, q.x, x_stride, m, h_off, wr, lane_rows, off, 0u, acc);
+            }
+        }
+    }
+}
+
+// Pass-by-pass strip sums into `tot`, matching 1..16 order.
+static inline void run_chunked(
+    uint kind,
+    product q,
+    place at,
+    uint m,
+    uint team,
+    uint sg,
+    uint base_sg,
+    bool busy,
+    local float *scratch,
+    local float *tot) {
+    uint lane = get_sub_group_local_id();
+    ulong stride = (ulong)q.steps * STEP_BYTES(kind);
+    global const uchar *wr[TILE];
+    global const uchar *lane_rows[GATHERS];
+    if (busy) {
+        UNROLL for (uint r = 0u; r < TILE; r++) {
+            wr[r] = q.w + (ulong)tile_row(at.first + r * at.gap, q.n) * stride;
+        }
+        UNROLL for (uint j = 0u; j < GATHERS; j++) {
+            uint r = (j * 16u + lane) % TILE;
+            lane_rows[j] = q.w + (ulong)tile_row(at.first + r * at.gap, q.n) * stride;
+        }
+    }
+    uint lead = at.first & q.steps & (at.gap - 1u);
+    uint passes = q.share;
+    for (uint pass = 0u; pass < passes; pass++) {
+        uint s = pass * team + at.seat;
+        ACC_VEC acc[M_CHUNKS][BLOCKS];
+        UNROLL for (uint mb = 0u; mb < M_CHUNKS; mb++) {
+            clear_sums(acc[mb]);
+        }
+        if (busy && s < q.split) {
+            run_chunk_strip(kind, q, m, s, lead, wr, lane_rows, acc);
+        }
+        uint rem = q.split - pass * team;
+        uint take = rem < team ? rem : team;
+        UNROLL for (uint mb = 0u; mb < M_CHUNKS; mb++) {
+            if (busy && s < q.split) {
+                UNROLL for (uint r = 0u; r < TILE; r++) {
+                    intel_sub_group_block_write(
+                        (local uint *)(scratch + (sg * TILE + r) * 16u),
+                        as_uint(((const float *)&acc[mb][r / REP])[r % REP]));
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            for (uint r = at.seat; busy && r < TILE; r += team) {
+                local float *dst = tot + (mb * TILE + r) * 16u;
+                float v = pass == 0u
+                    ? 0.0f
+                    : as_float(intel_sub_group_block_read((local const uint *)dst));
+                for (uint t = 0u; t < take; t++) {
+                    v += as_float(intel_sub_group_block_read(
+                        (local const uint *)(scratch + ((base_sg + t) * TILE + r) * 16u)));
+                }
+                intel_sub_group_block_write((local uint *)dst, as_uint(v));
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+    }
+}
+
+#ifdef CHUNK_ONE
+
+#define ONE_PARAM(P) , global const uchar *w##P, O_PTR out##P, uint n##P, uint at##P
+#define ONE_PICK(P) \
+    if (tile >= at##P) { \
+        p.w = w##P; p.n = n##P; out = out##P; first = at##P; id = P; \
+    }
+
+static inline product chunk_cut(A_PTR x, global const uchar *w, uint n, uint4 cut) {
+    product p = {x, w, n, cut.x, cut.y, cut.z, cut.w};
+    return p;
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void XROWS_ENTRY(
+    uint m, uint4 crew, A_PTR x, uint4 cut,
+    A_PTR x_more, global const uchar *w_more, uint4 cut_more,
+    uint stored, uint cap_bits, uint round,
+    global const uchar *w0, O_PTR out0, uint n0
+    ONE_PARAM(1) ONE_PARAM(2) ONE_PARAM(3) ONE_PARAM(4) ONE_PARAM(5)) {
+    uint lane = get_sub_group_local_id(), sg = get_sub_group_id();
+    uint own = (sg * crew.y) >> 16;
+    uint n_group = group_index();
+    uint tile = n_group * crew.z + own;
+    bool busy = tile < crew.w;
+    product p = chunk_cut(x, w0, n0, cut);
+    O_PTR out = out0;
+    uint first = 0u, id = 0u;
+    ONE_PICK(1) ONE_PICK(2) ONE_PICK(3) ONE_PICK(4) ONE_PICK(5)
+    tile -= first;
+    uint gap = 1u + ((cut.x | cut_more.x) & 1u);
+    uint start = gap == 1u ? tile * TILE : (tile >> 1) * (2u * TILE) + (tile & 1u);
+    place at = {start, gap, sg - own * crew.x};
+    local float all[(CHUNK_GROUP + 2u * HELD * M_CHUNKS) * TILE * 16];
+    local float *tot_main = all + (CHUNK_GROUP + own * M_CHUNKS) * TILE * 16u;
+    local float *tot_more = all + (CHUNK_GROUP + (HELD + own) * M_CHUNKS) * TILE * 16u;
+    bool added = cut_more.y != 0u;
+    for (uint turn = 1u + (uint)added; turn != 0u; turn--) {
+        bool more = turn == 2u;
+        product q = more ? chunk_cut(x_more, w_more, p.n, cut_more) : p;
+        bool half_bits = ((stored >> (more ? 6u : id)) & 1u) != 0u;
+        run_chunked(half_bits ? BF16 : MXFP8, q, at, m, crew.x, sg, own * crew.x, busy, all, more ? tot_more : tot_main);
+    }
+    float scale = ((stored >> id) & 1u) != 0u ? OUT_SCALE(BF16) : OUT_SCALE(MXFP8);
+    float scale_more = ((stored >> 6u) & 1u) != 0u ? OUT_SCALE(BF16) : OUT_SCALE(MXFP8);
+    for (uint r = at.seat; busy && r < TILE; r += crew.x) {
+        uint col = at.first + r * gap;
+        if (col >= p.n) {
+            continue;
+        }
+        UNROLL for (uint mb = 0u; mb < M_CHUNKS; mb++) {
+            float v = read_chunk_tot(tot_main, mb, r) * scale;
+            if (added) {
+                float other = read_chunk_tot(tot_more, mb, r) * scale_more;
+                v = apply_epi(v, EPI_ADD, mid_round(other, round));
+            }
+            if (cap_bits != 0u) {
+                v = clamp_relu2(mid_round(v, round), as_float(cap_bits));
+            }
+            uint row = mb * 16u + lane;
+            if (row < m) {
+                O_ST1(out, (ulong)row * p.n + col, v);
+            }
+        }
+    }
+}
+
+#elif defined(CHUNK_SINGLE)
+
+#ifdef CLAMP
+#define CLAMP_ARG , uint cap_bits
+#else
+#define CLAMP_ARG
+#endif
+
+__attribute__((reqd_work_group_size(TEAM * 16, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void XROWS_ENTRY(
+    A_PTR x, global const uchar *w, OC_PTR other, global const uchar *bias_p,
+    O_PTR out, uint m, uint n, uint k, uint mode CLAMP_ARG) {
+    uint lane = get_sub_group_local_id(), sg = get_sub_group_id();
+    uint n_group = group_index();
+    place at = {n_group * TILE, 1u, sg};
+    product p = {x, w, n, k / STEP_K, SPLIT, k / STEP_K / SPLIT, SHARE(SPLIT)};
+    local float part[(TEAM + M_CHUNKS) * TILE * 16];
+    local float *tot = part + TEAM * TILE * 16u;
+    run_chunked(KIND_A, p, at, m, TEAM, sg, 0u, true, part, tot);
+    for (uint r = sg; r < TILE; r += TEAM) {
+        uint col = at.first + r;
+        if (col >= n) {
+            continue;
+        }
+        UNROLL for (uint mb = 0u; mb < M_CHUNKS; mb++) {
+            float v = read_chunk_tot(tot, mb, r) * OUT_SCALE(KIND_A);
+#ifdef CLAMP
+            v = clamp_relu2(mid_round(v, MID_BF16), as_float(cap_bits));
+#endif
+            uint row = mb * 16u + lane;
+            if (row < m) {
+                store_epi_1(v, other, bias_p, out, row, col, n, mode);
+            }
+        }
+    }
+}
+
+#elif defined(CHUNK_PARTS)
+
+#define PART_PARAM(P) , A_PTR x##P, global const uchar *w##P, O_PTR out##P, uint n##P, uint at##P
+#define PART_PICK(P) \
+    if (group >= at##P) { \
+        p.x = x##P; p.w = w##P; p.n = n##P; out = out##P; \
+        at.first = (group - at##P) * TILE; second = (SECOND_KIND >> P) & 1u; \
+    }
+#if PARTS > 2
+#define PARTS_OPT_2 PART_PARAM(2)
+#define PICK_OPT_2 PART_PICK(2)
+#else
+#define PARTS_OPT_2
+#define PICK_OPT_2
+#endif
+#if PARTS > 3
+#define PARTS_OPT_3 PART_PARAM(3)
+#define PICK_OPT_3 PART_PICK(3)
+#else
+#define PARTS_OPT_3
+#define PICK_OPT_3
+#endif
+#if PARTS > 4
+#define PARTS_OPT_4 PART_PARAM(4)
+#define PICK_OPT_4 PART_PICK(4)
+#else
+#define PARTS_OPT_4
+#define PICK_OPT_4
+#endif
+#if PARTS > 5
+#define PARTS_OPT_5 PART_PARAM(5)
+#define PICK_OPT_5 PART_PICK(5)
+#else
+#define PARTS_OPT_5
+#define PICK_OPT_5
+#endif
+
+__attribute__((reqd_work_group_size(TEAM * 16, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void XROWS_ENTRY(
+    uint m, uint k, A_PTR x0, global const uchar *w0, O_PTR out0, uint n0
+    PART_PARAM(1) PARTS_OPT_2 PARTS_OPT_3 PARTS_OPT_4 PARTS_OPT_5) {
+    uint lane = get_sub_group_local_id(), sg = get_sub_group_id();
+    uint group = group_index();
+    place at = {group * TILE, 1u, sg};
+    product p = {x0, w0, n0, k / STEP_K, SPLIT, k / STEP_K / SPLIT, SHARE(SPLIT)};
+    O_PTR out = out0;
+    uint second = SECOND_KIND & 1u;
+    PART_PICK(1) PICK_OPT_2 PICK_OPT_3 PICK_OPT_4 PICK_OPT_5
+    local float part[(TEAM + M_CHUNKS) * TILE * 16];
+    local float *tot = part + TEAM * TILE * 16u;
+    float scale = OUT_SCALE(KIND_A);
+    if (SECOND_KIND != 0u && second != 0u) {
+        run_chunked(KIND_B, p, at, m, TEAM, sg, 0u, true, part, tot);
+        scale = OUT_SCALE(KIND_B);
+    } else {
+        run_chunked(KIND_A, p, at, m, TEAM, sg, 0u, true, part, tot);
+    }
+    for (uint r = sg; r < TILE; r += TEAM) {
+        uint col = at.first + r;
+        if (col >= p.n) {
+            continue;
+        }
+        UNROLL for (uint mb = 0u; mb < M_CHUNKS; mb++) {
+            float v = read_chunk_tot(tot, mb, r) * scale;
+            uint row = mb * 16u + lane;
+            if (row < m) {
+                O_ST1(out, (ulong)row * p.n + col, v);
+            }
+        }
+    }
+}
+
+#elif defined(CHUNK_SUM)
+
+#define MORE (STRIPS - SPLIT)
+
+__attribute__((reqd_work_group_size(TEAM * 16, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void XROWS_ENTRY(
+    A_PTR x0, global const uchar *w0, uint k0,
+    A_PTR x1, global const uchar *w1, uint k1,
+    O_PTR out, uint m, uint n) {
+    uint lane = get_sub_group_local_id(), sg = get_sub_group_id();
+    uint n_group = group_index();
+    place at = {n_group * TILE, 1u, sg};
+    product a = {x0, w0, n, k0 / STEP_K, SPLIT, k0 / STEP_K / SPLIT, SHARE(SPLIT)};
+    product b = {x1, w1, n, k1 / STEP_K, MORE, k1 / STEP_K / MORE, SHARE(MORE)};
+    local float part[(TEAM + 2u * M_CHUNKS) * TILE * 16];
+    local float *tot_main = part + TEAM * TILE * 16u;
+    local float *tot_more = part + (TEAM + M_CHUNKS) * TILE * 16u;
+    run_chunked(KIND_B, b, at, m, TEAM, sg, 0u, true, part, tot_more);
+    run_chunked(KIND_A, a, at, m, TEAM, sg, 0u, true, part, tot_main);
+    for (uint r = sg; r < TILE; r += TEAM) {
+        uint col = at.first + r;
+        if (col >= n) {
+            continue;
+        }
+        UNROLL for (uint mb = 0u; mb < M_CHUNKS; mb++) {
+            float v = read_chunk_tot(tot_main, mb, r) * OUT_SCALE(KIND_A);
+            float other = read_chunk_tot(tot_more, mb, r) * OUT_SCALE(KIND_B);
+            uint row = mb * 16u + lane;
+            if (row < m) {
+                O_ST1(out, (ulong)row * n + col, apply_epi(v, EPI_ADD, mid_round(other, MID_BF16)));
+            }
+        }
+    }
+}
+
+#endif

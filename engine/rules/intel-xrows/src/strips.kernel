@@ -1,0 +1,112 @@
+// Rows of `x` times a stored matrix.
+typedef struct {
+    A_PTR x;
+    global const uchar *w;
+    uint n;
+    uint steps;
+    // Strips of K, a function of K alone.
+    uint split;
+    // Steps of a strip, strips of a thread.
+    uint each;
+    uint share;
+} product;
+
+// A tile's rows and this thread's seat at it.
+typedef struct {
+    uint first;
+    // 2 leaves out every other row.
+    uint gap;
+    uint seat;
+} place;
+
+// First strip of a thread. Bits never depend on it.
+static inline uint first_strip(uint seat, product p) {
+    return min(seat * p.share, p.split);
+}
+
+// This group's place, whatever the grid's width.
+static inline uint group_index(void) {
+    return (uint)(get_group_id(1) * get_num_groups(0) + get_group_id(0));
+}
+
+static inline void clear_sums(ACC_VEC *acc) {
+    UNROLL for (uint t = 0u; t < BLOCKS; t++) {
+        acc[t] = 0.0f;
+    }
+}
+
+static inline void save_strip(local float *part, uint strip, const ACC_VEC *acc) {
+    UNROLL for (uint r = 0u; r < TILE; r++) {
+        intel_sub_group_block_write(
+            (local uint *)(part + (r * STRIPS + strip) * 16u),
+            as_uint(((const float *)&acc[r / REP])[r % REP]));
+    }
+}
+
+// Leaves this thread's strips in `part`, columns `base` on.
+static inline void run_strips(
+    uint kind, product p, place at, uint m, uint base, local float *part) {
+    uint lane = get_sub_group_local_id();
+    ulong stride = (ulong)p.steps * STEP_BYTES(kind);
+    // Lanes past `m` repeat its last row and store nothing.
+    A_PTR xr = p.x + (ulong)min(lane, m - 1u) * (p.steps * STEP_K);
+    global const uchar *wr[TILE];
+    UNROLL for (uint r = 0u; r < TILE; r++) {
+        wr[r] = p.w + (ulong)tile_row(at.first + r * at.gap, p.n) * stride;
+    }
+    // Spare lanes wrap to a row of equal parity.
+    global const uchar *lane_rows[GATHERS];
+    UNROLL for (uint j = 0u; j < GATHERS; j++) {
+        uint r = (j * 16u + lane) % TILE;
+        lane_rows[j] = p.w + (ulong)tile_row(at.first + r * at.gap, p.n) * stride;
+    }
+    // Rows two apart start at one offset in their words.
+    uint lead = at.first & p.steps & (at.gap - 1u);
+    uint strip = first_strip(at.seat, p);
+    uint from = strip * p.each;
+    uint to = first_strip(at.seat + 1u, p) * p.each;
+    uint end = from + p.each;
+    ACC_VEC acc[BLOCKS];
+    clear_sums(acc);
+    for (uint h = from; h < to; h++) {
+        ulong off = (ulong)h * STEP_BYTES(kind);
+        A_PTR xh = xr + h * STEP_K;
+        if (kind == BF16) {
+            bf16_step(xh, wr, off, acc);
+        } else if (kind == INT4) {
+            int4_step(xh, wr, lane_rows, off, acc);
+        } else if (((h + lead) & 1u) != 0u) {
+            mxfp8_step(kind, xh, wr, lane_rows, off, 1u, acc);
+        } else {
+            mxfp8_step(kind, xh, wr, lane_rows, off, 0u, acc);
+        }
+        if (h + 1u == end) {
+            save_strip(part, base + strip, acc);
+            clear_sums(acc);
+            strip++;
+            end += p.each;
+        }
+    }
+}
+
+// One output row's strips, always added in this order.
+static inline float sum_strips(local const float *part, uint r, uint base, uint split) {
+    float sum = 0.0f;
+    UNROLL for (uint s = 0u; s < split; s++) {
+        sum += as_float(intel_sub_group_block_read(
+            (local const uint *)(part + (r * STRIPS + base + s) * 16u)));
+    }
+    return sum;
+}
+
+// A value as two separate launches would store it.
+static inline float mid_round(float v, uint bf16) {
+    return bf16 != 0u ? as_float((uint)intel_convert_bfloat16_as_ushort(v) << 16) : v;
+}
+
+// Same steps as the standalone clamped squared ReLU.
+static inline float clamp_relu2(float v, float cap) {
+    float s = cap * tanh(v * (1.0f / cap));
+    float r = fmax(s, 0.0f);
+    return r * r;
+}

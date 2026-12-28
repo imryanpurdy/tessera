@@ -1,0 +1,196 @@
+// Weight rows feed DPAS repeats, `x` rows feed its lanes.
+
+// Expects common.kernel prepended and every K divisible by 64.
+
+#pragma OPENCL FP_CONTRACT OFF
+
+#if TILE >= 8
+#define REP 8
+#define A_VEC short8
+#define ACC_VEC float8
+#else
+#define REP 4
+#define A_VEC short4
+#define ACC_VEC float4
+#endif
+#define BLOCKS (TILE / REP)
+// One gather reads a word from each of sixteen rows.
+#define GATHERS ((TILE + 15) / 16)
+#define STEP_K 64u
+// Strips for one of `TEAM` threads.
+#define SHARE(SPLIT) (((SPLIT) + TEAM - 1u) / TEAM)
+#define UNROLL __attribute__((opencl_unroll_hint))
+
+// Weight reads.
+#define W_UINT(P) (*(P))
+#define W_UC2(P) intel_sub_group_block_read_uc2(P)
+#define W_UC4(P) intel_sub_group_block_read_uc4(P)
+#define W_US4(P) intel_sub_group_block_read_us4(P)
+
+// Weight storages, passed as literals so that branches fold.
+#define MXFP8 0u
+// Rows of odd step counts start mid word.
+#define MXFP8_ODD 1u
+#define INT4 2u
+#define BF16 3u
+#define STEP_BYTES(KIND) ((KIND) == BF16 ? 128u : (KIND) == INT4 ? 36u : 66u)
+#define OUT_SCALE(KIND) ((KIND) <= MXFP8_ODD ? 256.0f : 1.0f)
+// Bytes from the word before a row's step to it.
+#define SKEW(KIND, R, ODD) \
+    ((KIND) > MXFP8_ODD ? 0u : (((ODD) + (R) * ((KIND) & 1u)) & 1u) << 1)
+
+// Rows past `n` reread one of equal parity.
+static inline uint tile_row(uint row, uint n) {
+    return row < n ? row : row - ((row - n + 2u) & ~1u);
+}
+
+static inline short bf_bits(float v) {
+    return as_short(intel_convert_bfloat16_as_ushort(v));
+}
+
+// Eight `x` pairs of one window, one row a lane.
+static inline int8 load_pairs(A_PTR xr) {
+#ifdef X_BF16
+    return as_int8(vload8(0, (global const uint *)xr));
+#else
+    float16 v = vload16(0, xr);
+    int8 b;
+    b.s0 = as_int(intel_convert_bfloat162_as_ushort2(v.s01));
+    b.s1 = as_int(intel_convert_bfloat162_as_ushort2(v.s23));
+    b.s2 = as_int(intel_convert_bfloat162_as_ushort2(v.s45));
+    b.s3 = as_int(intel_convert_bfloat162_as_ushort2(v.s67));
+    b.s4 = as_int(intel_convert_bfloat162_as_ushort2(v.s89));
+    b.s5 = as_int(intel_convert_bfloat162_as_ushort2(v.sab));
+    b.s6 = as_int(intel_convert_bfloat162_as_ushort2(v.scd));
+    b.s7 = as_int(intel_convert_bfloat162_as_ushort2(v.sef));
+    return b;
+#endif
+}
+
+// Byte `AT` of a loaded row, in every lane.
+#define ROW_BYTE(BODY, AT) \
+    (uint)sub_group_broadcast((BODY)[(AT) >> 4], (AT) & 15u)
+// The word after row `R`, one byte a lane.
+#define TAIL_BYTES(R) \
+    (uchar)(sub_group_broadcast(tail[(R) >> 4], (R) & 15u) >> ((lane & 3u) << 3))
+
+// Half bits hold an E4M3 value over 256, subnormals included.
+static inline short e4m3_bits(uchar c, float scale) {
+    short h = (short)(((short)as_char(c) << 7) & (short)0xBF80);
+    return bf_bits(convert_float(as_half(h)) * scale);
+}
+
+// Blocks of 33 bytes, so odd steps start mid word.
+static inline void mxfp8_step(
+    uint kind,
+    A_PTR xr,
+    global const uchar *const *wr,
+    global const uchar *const *lane_rows,
+    ulong off,
+    uint odd,
+    ACC_VEC *acc) {
+    uint lane = get_sub_group_local_id();
+    uchar4 body[TILE];
+    UNROLL for (uint r = 0u; r < TILE; r++) {
+        body[r] = W_UC4(wr[r] + off - SKEW(kind, r, odd));
+    }
+    uint tail[GATHERS];
+    UNROLL for (uint j = 0u; j < GATHERS; j++) {
+        tail[j] = W_UINT((global const uint *)(lane_rows[j] + off - SKEW(kind, lane, odd) + 64u));
+    }
+    float scale[2][TILE];
+    UNROLL for (uint r = 0u; r < TILE; r++) {
+        const uchar *raw = (const uchar *)&body[r];
+        scale[0][r] = as_float(ROW_BYTE(raw, SKEW(kind, r, odd)) << 23);
+        scale[1][r] = as_float(ROW_BYTE(raw, SKEW(kind, r, odd) + 33u) << 23);
+    }
+    UNROLL for (uint i = 0u; i < 4u; i++) {
+        int8 b = load_pairs(xr + i * 16u);
+        UNROLL for (uint t = 0u; t < BLOCKS; t++) {
+            A_VEC a;
+            UNROLL for (uint q = 0u; q < REP; q++) {
+                uint r = t * REP + q;
+                const uchar *raw = (const uchar *)&body[r];
+                uchar next = i == 3u ? TAIL_BYTES(r) : raw[(i + 1u) & 3u];
+                uint shift = SKEW(kind, r, odd) + 1u + (i >> 1);
+                uchar code = intel_sub_group_shuffle_down(raw[i], next, shift);
+                ((short *)&a)[q] = e4m3_bits(code, scale[i >> 1][r]);
+            }
+            acc[t] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, acc[t]);
+        }
+    }
+}
+
+static inline short nibble_bits(uint v) {
+    return bf_bits(convert_float((int)v - 8));
+}
+
+// Blocks of a half scale and 32 nibbles, low first.
+static inline void int4_step(
+    A_PTR xr,
+    global const uchar *const *wr,
+    global const uchar *const *lane_rows,
+    ulong off,
+    ACC_VEC *acc) {
+    uint lane = get_sub_group_local_id();
+    uchar2 body[TILE];
+    UNROLL for (uint r = 0u; r < TILE; r++) {
+        body[r] = W_UC2(wr[r] + off);
+    }
+    uint tail[GATHERS];
+    UNROLL for (uint j = 0u; j < GATHERS; j++) {
+        tail[j] = W_UINT((global const uint *)(lane_rows[j] + off + 32u));
+    }
+    UNROLL for (uint j = 0u; j < 2u; j++) {
+        // Low nibbles hold even positions, high nibbles odd ones.
+        int8 lo = load_pairs(xr + j * 32u);
+        int8 hi = load_pairs(xr + j * 32u + 16u);
+        uint8 even = (uint8)0u, uneven = (uint8)0u;
+        UNROLL for (uint p = 0u; p < 8u; p++) {
+            const int *from = p < 4u ? (const int *)&lo : (const int *)&hi;
+            uint u = (uint)from[(p & 3u) * 2u], v = (uint)from[(p & 3u) * 2u + 1u];
+            ((uint *)&even)[p] = (u & 0xFFFFu) | (v << 16);
+            ((uint *)&uneven)[p] = (u >> 16) | (v & 0xFFFF0000u);
+        }
+        UNROLL for (uint t = 0u; t < BLOCKS; t++) {
+            A_VEC a0, a1;
+            UNROLL for (uint q = 0u; q < REP; q++) {
+                uint r = t * REP + q;
+                const uchar *raw = (const uchar *)&body[r];
+                uchar next = j == 0u ? raw[1] : TAIL_BYTES(r);
+                uint pair = (uint)intel_sub_group_shuffle_down(raw[j], next, 2u + j * 2u);
+                ((short *)&a0)[q] = nibble_bits(pair & 15u);
+                ((short *)&a1)[q] = nibble_bits(pair >> 4);
+            }
+            ACC_VEC sum = 0.0f;
+            sum = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, as_int8(even), sum);
+            sum = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, as_int8(uneven), sum);
+            UNROLL for (uint q = 0u; q < REP; q++) {
+                const uchar *raw = (const uchar *)&body[t * REP + q];
+                uint bits = ROW_BYTE(raw, j * 18u) | (ROW_BYTE(raw, j * 18u + 1u) << 8);
+                float scale = convert_float(as_half((ushort)bits));
+                ((float *)&acc[t])[q] =
+                    fma(((const float *)&sum)[q], scale, ((const float *)&acc[t])[q]);
+            }
+        }
+    }
+}
+
+// Stored bf16 rows are DPAS operands as they are.
+static inline void bf16_step(
+    A_PTR xr, global const uchar *const *wr, ulong off, ACC_VEC *acc) {
+    ushort4 body[TILE];
+    UNROLL for (uint r = 0u; r < TILE; r++) {
+        body[r] = W_US4((global const ushort *)(wr[r] + off));
+    }
+    UNROLL for (uint i = 0u; i < 4u; i++) {
+        int8 b = load_pairs(xr + i * 16u);
+        UNROLL for (uint t = 0u; t < BLOCKS; t++) {
+            A_VEC a;
+            UNROLL for (uint q = 0u; q < REP; q++) {
+                ((ushort *)&a)[q] = ((const ushort *)&body[t * REP + q])[i];
+            }
+            acc[t] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, acc[t]);
+        }
+    }
+}

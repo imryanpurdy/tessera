@@ -1,0 +1,74 @@
+// Several matrices of one K, each with its own output.
+
+#define PART_ARGS(P) \
+    , A_PTR x##P, global const uchar *w##P, O_PTR out##P, uint n##P, uint at##P
+// Parts follow one another in whole groups.
+#define TAKE_PART(P) \
+    if (group >= at##P) { \
+        p.x = x##P; \
+        p.w = w##P; \
+        p.n = n##P; \
+        out = out##P; \
+        at.first = (group - at##P) * TILE; \
+        second = (SECOND_KIND >> P) & 1u; \
+    }
+
+__attribute__((reqd_work_group_size(TEAM * 16, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void XROWS_ENTRY(
+    uint m,
+    uint k,
+    A_PTR x0,
+    global const uchar *w0,
+    O_PTR out0,
+    uint n0
+    PART_ARGS(1)
+#if PARTS > 2
+    PART_ARGS(2)
+#endif
+#if PARTS > 3
+    PART_ARGS(3)
+#endif
+#if PARTS > 4
+    PART_ARGS(4)
+#endif
+#if PARTS > 5
+    PART_ARGS(5)
+#endif
+) {
+    uint lane = get_sub_group_local_id();
+    uint group = group_index();
+    place at = {group * TILE, 1u, get_sub_group_id()};
+    product p = {x0, w0, n0, k / STEP_K, SPLIT, k / STEP_K / SPLIT, SHARE(SPLIT)};
+    O_PTR out = out0;
+    uint second = SECOND_KIND & 1u;
+    TAKE_PART(1)
+#if PARTS > 2
+    TAKE_PART(2)
+#endif
+#if PARTS > 3
+    TAKE_PART(3)
+#endif
+#if PARTS > 4
+    TAKE_PART(4)
+#endif
+#if PARTS > 5
+    TAKE_PART(5)
+#endif
+    local float part[TILE * STRIPS * 16];
+    float scale = OUT_SCALE(KIND_A);
+    if (SECOND_KIND != 0u && second != 0u) {
+        run_strips(KIND_B, p, at, m, 0u, part);
+        scale = OUT_SCALE(KIND_B);
+    } else {
+        run_strips(KIND_A, p, at, m, 0u, part);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint r = get_sub_group_id(); r < TILE; r += TEAM) {
+        float v = sum_strips(part, r, 0u, SPLIT) * scale;
+        uint col = at.first + r;
+        if (lane < m && col < p.n) {
+            O_ST1(out, (ulong)lane * p.n + col, v);
+        }
+    }
+}

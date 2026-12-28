@@ -1,0 +1,100 @@
+// MXFP8 steps unpacked by register moves, with the same bits.
+
+// Sixteen outputs side by side: `mm_moves.kernel` of `tessera-intel-linear`.
+
+// A host has no such registers: the plain step stays.
+#ifndef EMULATED
+
+#if TILE != 8
+#error "register moves are written for eight rows"
+#endif
+// Register moves, written out for the compiler.
+#define ROW_NAMES(R, N, BYTES) \
+    ".decl B" #R " v_type=G type=b num_elts=" #BYTES " align=GRF alias=<%" #N ", 0>\n" \
+    ".decl U" #R " v_type=G type=ub num_elts=" #BYTES " align=GRF alias=<%" #N ", 0>\n" \
+    ".decl W" #R " v_type=G type=w num_elts=32 align=GRF\n" \
+    ".decl H" #R " v_type=G type=hf num_elts=32 align=GRF alias=<W" #R ", 0>\n" \
+    ".decl F" #R " v_type=G type=f num_elts=32 align=GRF\n" \
+    ".decl D" #R " v_type=G type=d num_elts=1 align=dword\n" \
+    ".decl S" #R " v_type=G type=f num_elts=1 align=dword alias=<D" #R ", 0>\n"
+// Codes widened to the bits of a half, two signs.
+#define ROW_CODES(R, AT) "shl (M1_NM, 32) W" #R "(0,0)<1> B" #R AT "<1;1,0> 0x7:w\n"
+// One sign, then times the scale, as bf16.
+#define ROW_HALVES(R, SCALE, TO) \
+    "shl (M1_NM, 1) D" #R "(0,0)<1> U" #R SCALE "<0;1,0> 0x17:d\n" \
+    "and (M1_NM, 32) W" #R "(0,0)<1> W" #R "(0,0)<1;1,0> 0xBF80:w\n" \
+    "mov (M1_NM, 16) F" #R "(0,0)<1> H" #R "(0,0)<1;1,0>\n" \
+    "mov (M1_NM, 16) F" #R "(1,0)<1> H" #R "(0,16)<1;1,0>\n" \
+    "mul (M1_NM, 16) A0" TO "<1> F" #R "(0,0)<1;1,0> S" #R "(0,0)<0;1,0>\n" \
+    "mul (M1_NM, 16) A1" TO "<1> F" #R "(1,0)<1;1,0> S" #R "(0,0)<0;1,0>\n"
+#define TILE_NAMES(BYTES) \
+    ".decl A0 v_type=G type=bf num_elts=128 align=GRF alias=<%0, 0>\n" \
+    ".decl A1 v_type=G type=bf num_elts=128 align=GRF alias=<%1, 0>\n" \
+    ROW_NAMES(0, 2, BYTES) ROW_NAMES(1, 3, BYTES) \
+    ROW_NAMES(2, 4, BYTES) ROW_NAMES(3, 5, BYTES) \
+    ROW_NAMES(4, 6, BYTES) ROW_NAMES(5, 7, BYTES) \
+    ROW_NAMES(6, 8, BYTES) ROW_NAMES(7, 9, BYTES)
+#define TILE_CODES(AT) \
+    ROW_CODES(0, AT) ROW_CODES(1, AT) ROW_CODES(2, AT) ROW_CODES(3, AT) \
+    ROW_CODES(4, AT) ROW_CODES(5, AT) ROW_CODES(6, AT) ROW_CODES(7, AT)
+#define TILE_HALVES(SCALE) \
+    ROW_HALVES(0, SCALE, "(0,0)") ROW_HALVES(1, SCALE, "(0,16)") \
+    ROW_HALVES(2, SCALE, "(1,0)") ROW_HALVES(3, SCALE, "(1,16)") \
+    ROW_HALVES(4, SCALE, "(2,0)") ROW_HALVES(5, SCALE, "(2,16)") \
+    ROW_HALVES(6, SCALE, "(3,0)") ROW_HALVES(7, SCALE, "(3,16)")
+// Eight rows of 32 weights into `a0` and `a1`.
+#define DECODE_TILE(MOVES, BODY, TAIL) \
+    __asm__("{\n" MOVES "}\n" \
+            : "=rw"(a0), "=rw"(a1) \
+            : "rw"((BODY)[0]), "rw"((BODY)[1]), "rw"((BODY)[2]), "rw"((BODY)[3]), \
+              "rw"((BODY)[4]), "rw"((BODY)[5]), "rw"((BODY)[6]), "rw"((BODY)[7]), \
+              "rw"(TAIL))
+// A row's later half joined with its gathered word.
+#define ROW_JOINED(R, N, AT) \
+    ".decl P" #R " v_type=G type=ud num_elts=16 align=GRF alias=<%" #N ", 0>\n" \
+    ".decl E" #R " v_type=G type=ud num_elts=16 align=GRF\n" \
+    ".decl J" #R " v_type=G type=b num_elts=64 align=GRF alias=<E" #R ", 0>\n" \
+    "mov (M1_NM, 8) E" #R "(0,0)<1> P" #R "(0,8)<1;1,0>\n" \
+    "mov (M1_NM, 1) E" #R "(0,8)<1> TD(0," #R ")<0;1,0>\n" \
+    "shl (M1_NM, 32) W" #R "(0,0)<1> J" #R AT "<1;1,0> 0x7:w\n"
+#define TILE_JOINED(AT) \
+    ".decl TD v_type=G type=ud num_elts=16 align=GRF alias=<%10, 0>\n" \
+    ROW_JOINED(0, 2, AT) ROW_JOINED(1, 3, AT) ROW_JOINED(2, 4, AT) ROW_JOINED(3, 5, AT) \
+    ROW_JOINED(4, 6, AT) ROW_JOINED(5, 7, AT) ROW_JOINED(6, 8, AT) ROW_JOINED(7, 9, AT)
+#define SHORT_BLOCK(I, MOVES) \
+    do { \
+        A_VEC a0, a1; \
+        int8 b0 = load_pairs(xr + (I) * 16u); \
+        int8 b1 = load_pairs(xr + (I) * 16u + 16u); \
+        DECODE_TILE(TILE_NAMES(64) MOVES, body, tail[0]); \
+        acc[0] = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b0, acc[0]); \
+        acc[0] = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b1, acc[0]); \
+    } while (0)
+
+// As the plain step, for rows that all start alike.
+static inline void short_step(
+    uint kind,
+    A_PTR xr,
+    global const uchar *const *wr,
+    global const uchar *const *lane_rows,
+    ulong off,
+    uint odd,
+    ACC_VEC *acc) {
+    ulong at = off - SKEW(kind, 0u, odd);
+    uchar4 body[TILE];
+    UNROLL for (uint r = 0u; r < TILE; r++) {
+        body[r] = W_UC4(wr[r] + at);
+    }
+    uint tail[GATHERS] = {W_UINT((global const uint *)(lane_rows[0] + at + 64u))};
+    if (SKEW(kind, 0u, odd) == 0u) {
+        SHORT_BLOCK(0u, TILE_CODES("(0,1)") TILE_HALVES("(0,0)"));
+        SHORT_BLOCK(2u, TILE_JOINED("(0,2)") TILE_HALVES("(0,33)"));
+    } else {
+        SHORT_BLOCK(0u, TILE_CODES("(0,3)") TILE_HALVES("(0,2)"));
+        SHORT_BLOCK(2u, TILE_JOINED("(0,4)") TILE_HALVES("(0,35)"));
+    }
+}
+#define mxfp8_step short_step
+
+#endif
+

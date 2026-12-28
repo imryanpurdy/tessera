@@ -1,0 +1,34 @@
+// Two products of one output, added as two launches would.
+
+#define MORE (STRIPS - SPLIT)
+
+__attribute__((reqd_work_group_size(TEAM * 16, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void XROWS_ENTRY(
+    A_PTR x0,
+    global const uchar *w0,
+    uint k0,
+    A_PTR x1,
+    global const uchar *w1,
+    uint k1,
+    O_PTR out,
+    uint m,
+    uint n) {
+    uint lane = get_sub_group_local_id();
+    place at = {group_index() * TILE, 1u, get_sub_group_id()};
+    product a = {x0, w0, n, k0 / STEP_K, SPLIT, k0 / STEP_K / SPLIT, SHARE(SPLIT)};
+    product b = {x1, w1, n, k1 / STEP_K, MORE, k1 / STEP_K / MORE, SHARE(MORE)};
+    local float part[TILE * STRIPS * 16];
+    run_strips(KIND_B, b, at, m, SPLIT, part);
+    run_strips(KIND_A, a, at, m, 0u, part);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint r = get_sub_group_id(); r < TILE; r += TEAM) {
+        float v = sum_strips(part, r, 0u, SPLIT) * OUT_SCALE(KIND_A);
+        // The second product alone would be stored first.
+        float other = sum_strips(part, r, SPLIT, MORE) * OUT_SCALE(KIND_B);
+        uint col = at.first + r;
+        if (lane < m && col < n) {
+            O_ST1(out, (ulong)lane * n + col, apply_epi(v, EPI_ADD, mid_round(other, MID_BF16)));
+        }
+    }
+}

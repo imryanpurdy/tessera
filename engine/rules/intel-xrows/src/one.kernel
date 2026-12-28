@@ -1,0 +1,115 @@
+// One text for the dense launches of a step.
+
+// The next launch then finds its code cached.
+
+#if STRIPS < 12
+#error "an added product needs four strips behind eight"
+#endif
+
+// Column of a tile's strips where an added product begins.
+#define ADDED 8u
+
+// Matrix `P`, its output and its first tile.
+#define PART_ARGS(P) \
+    , global const uchar *w##P, O_PTR out##P, uint n##P, uint at##P
+#define TAKE_PART(P) \
+    if (tile >= at##P) { \
+        p.w = w##P; \
+        p.n = n##P; \
+        out = out##P; \
+        first = at##P; \
+        id = P; \
+    }
+
+// The first `split` strips of a row, added in order.
+static inline float sum_some(local const float *part, uint split) {
+    float sum = 0.0f;
+    for (uint s = 0u; s < split; s += 4u) {
+        float strip[4];
+        UNROLL for (uint i = 0u; i < 4u; i++) {
+            strip[i] = as_float(
+                intel_sub_group_block_read((local const uint *)(part + (s + i) * 16u)));
+        }
+        UNROLL for (uint i = 0u; i < 4u; i++) {
+            sum = s + i < split ? sum + strip[i] : sum;
+        }
+    }
+    return sum;
+}
+
+// `cut`: steps, strips, steps a strip, strips a thread.
+static inline product cut_product(A_PTR x, global const uchar *w, uint n, uint4 cut) {
+    product p = {x, w, n, cut.x, cut.y, cut.z, cut.w};
+    return p;
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void XROWS_ENTRY(
+    uint m,
+    // Threads a tile, 2^16 over that, tiles a group, tiles.
+    uint4 crew,
+    A_PTR x,
+    uint4 cut,
+    // A product added to the first, when it has strips.
+    A_PTR x_more,
+    global const uchar *w_more,
+    uint4 cut_more,
+    // Bit P: matrix P is bf16. Bit 6: the added.
+    uint stored,
+    uint cap_bits,
+    uint round,
+    global const uchar *w0,
+    O_PTR out0,
+    uint n0
+    PART_ARGS(1)
+    PART_ARGS(2)
+    PART_ARGS(3)
+    PART_ARGS(4)
+    PART_ARGS(5)) {
+    uint lane = get_sub_group_local_id();
+    uint sg = get_sub_group_id();
+    uint own = (sg * crew.y) >> 16;
+    uint tile = group_index() * crew.z + own;
+    bool busy = tile < crew.w;
+    product p = cut_product(x, w0, n0, cut);
+    O_PTR out = out0;
+    uint first = 0u, id = 0u;
+    TAKE_PART(1)
+    TAKE_PART(2)
+    TAKE_PART(3)
+    TAKE_PART(4)
+    TAKE_PART(5)
+    tile -= first;
+    // Rows of odd step counts start two ways: tiles skip.
+    uint gap = 1u + ((cut.x | cut_more.x) & 1u);
+    uint start = gap == 1u ? tile * TILE : (tile >> 1) * (2u * TILE) + (tile & 1u);
+    place at = {start, gap, sg - own * crew.x};
+    local float all[HELD * TILE * STRIPS * 16];
+    local float *part = all + own * (TILE * STRIPS * 16u);
+    bool added = cut_more.y != 0u;
+    // One loop for both products, so one copy of code.
+    for (uint turn = busy ? 1u + (uint)added : 0u; turn != 0u; turn--) {
+        bool more = turn == 2u;
+        product q = more ? cut_product(x_more, w_more, p.n, cut_more) : p;
+        bool half_bits = ((stored >> (more ? 6u : id)) & 1u) != 0u;
+        run_strips(half_bits ? BF16 : MXFP8, q, at, m, more ? ADDED : 0u, part);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float scale = ((stored >> id) & 1u) != 0u ? OUT_SCALE(BF16) : OUT_SCALE(MXFP8);
+    for (uint r = at.seat; busy && r < TILE; r += crew.x) {
+        local const float *row = part + r * STRIPS * 16u;
+        float v = sum_some(row, p.split) * scale;
+        if (added) {
+            float other = sum_some(row + ADDED * 16u, cut_more.y);
+            other *= (stored >> 6) != 0u ? OUT_SCALE(BF16) : OUT_SCALE(MXFP8);
+            v = apply_epi(v, EPI_ADD, mid_round(other, round));
+        }
+        if (cap_bits != 0u) {
+            v = clamp_relu2(mid_round(v, round), as_float(cap_bits));
+        }
+        uint col = at.first + r * gap;
+        if (lane < m && col < p.n) {
+            O_ST1(out, (ulong)lane * p.n + col, v);
+        }
+    }
+}
