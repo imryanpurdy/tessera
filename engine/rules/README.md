@@ -35,8 +35,14 @@
 <tr><td><a href="guest">guest/</a></td><td>tessera-guest</td><td>The recipe module ABI: memory hand-off and the table format</td></tr>
 <tr><td><a href="hca">hca/</a></td><td>tessera-hca</td><td>Hierarchical compressed attention kernels registered as lowering rules</td></tr>
 <tr><td><a href="intel-attention">intel-attention/</a></td><td>tessera-intel-attention</td><td>Intel Xe2 OpenCL C attention lowering rules</td></tr>
+<tr><td><a href="intel-delta">intel-delta/</a></td><td>tessera-intel-delta</td><td>Intel Xe2 multi-Householder gated delta product lowering rules</td></tr>
+<tr><td><a href="intel-grid">intel-grid/</a></td><td>tessera-intel-grid</td><td>OpenCL C of sums and exchanges between Intel cards</td></tr>
+<tr><td><a href="intel-joined">intel-joined/</a></td><td>tessera-intel-joined</td><td>Intel Xe2 kernels that join small neighbouring launches</td></tr>
+<tr><td><a href="intel-kernels">intel-kernels/</a></td><td>tessera-intel-kernels</td><td>Intel Xe2 wide-residual, routing, and activation lowering rules</td></tr>
 <tr><td><a href="intel-linear">intel-linear/</a></td><td>tessera-intel-linear</td><td>Intel Xe2 OpenCL C linear matmul and GEMV lowering rules</td></tr>
+<tr><td><a href="intel-relu2">intel-relu2/</a></td><td>tessera-intel-relu2</td><td>Intel Xe2 MXFP4 MoE and ReLU^2 lowering rules</td></tr>
 <tr><td><a href="intel-trellis">intel-trellis/</a></td><td>tessera-intel-trellis</td><td>Intel Xe2 EXLR8 trellis decode rules</td></tr>
+<tr><td><a href="intel-xrows">intel-xrows/</a></td><td>tessera-intel-xrows</td><td>Intel Xe2 DPAS matmul for 1 to 64 rows</td></tr>
 <tr><td><a href="kernels">kernels/</a></td><td>tessera-kernels</td><td>Kernels and the lowering rules for each</td></tr>
 <tr><td><a href="linear">linear/</a></td><td>tessera-linear</td><td>Generated matmul kernels, registered as lowering rules</td></tr>
 <tr><td><a href="metal-attention">metal-attention/</a></td><td>tessera-metal-attention</td><td>Metal attention and indexer kernels, registered as lowering rules</td></tr>

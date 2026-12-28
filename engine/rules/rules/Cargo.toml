@@ -38,8 +38,13 @@ tessera-device-linear = { workspace = true }
 tessera-fused = { workspace = true }
 tessera-hca = { workspace = true }
 tessera-intel-attention = { workspace = true }
+tessera-intel-delta = { workspace = true }
+tessera-intel-joined = { workspace = true }
+tessera-intel-kernels = { workspace = true }
 tessera-intel-linear = { workspace = true }
+tessera-intel-relu2 = { workspace = true }
 tessera-intel-trellis = { workspace = true }
+tessera-intel-xrows = { workspace = true }
 tessera-kernels = { workspace = true }
 tessera-linear = { workspace = true }
 tessera-metal-attention = { workspace = true }
