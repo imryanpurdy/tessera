@@ -1,0 +1,172 @@
+// Intel Xe2 SIMD16 fused GDP decay and beta gate kernels.
+
+#ifndef INTEL_DELTA_GDP_GATES
+#define INTEL_DELTA_GDP_GATES
+
+#ifdef GDP_X_BF16
+#define GDP_ENTRY intel_gdp_decay_beta_bf16
+#define GDP_X_PTR global const ushort *
+static inline float4 gdp_ld_x4(global const ushort *p, ulong off) {
+    ushort4 h = vload4(0, p + off);
+    return (float4)(idl_bf2f(h.s0), idl_bf2f(h.s1), idl_bf2f(h.s2), idl_bf2f(h.s3));
+}
+#else
+#define GDP_ENTRY intel_gdp_decay_beta_f32
+#define GDP_X_PTR global const float *
+static inline float4 gdp_ld_x4(global const float *p, ulong off) {
+    return vload4(0, p + off);
+}
+#endif
+
+static inline float gdp_dot4(float acc, ushort h0, ushort h1, ushort h2, ushort h3, float4 xv) {
+    acc = fma(idl_bf2f(h0), xv.x, acc);
+    acc = fma(idl_bf2f(h1), xv.y, acc);
+    acc = fma(idl_bf2f(h2), xv.z, acc);
+    return fma(idl_bf2f(h3), xv.w, acc);
+}
+
+static inline float gdp_dot8(float acc, ushort8 h, GDP_X_PTR x, ulong off) {
+    float4 x0 = gdp_ld_x4(x, off);
+    float4 x1 = gdp_ld_x4(x, off + 4ul);
+    acc = gdp_dot4(acc, h.s0, h.s1, h.s2, h.s3, x0);
+    return gdp_dot4(acc, h.s4, h.s5, h.s6, h.s7, x1);
+}
+
+static inline float gdp_round(float v, uint bf) {
+    return bf ? idl_bf2f(idl_f2bf(v)) : v;
+}
+
+static inline float gdp_softplus(float x) {
+    return fmax(x, 0.0f) + log1p(exp(-fabs(x)));
+}
+
+// Decay of one projected value: softplus, scale, optional clamp.
+static inline float gdp_decay(float dot, float db, float al, float lower, uint flags) {
+    float v = gdp_round(dot, (flags >> 5u) & 1u);
+    float sum = gdp_round(v + db, (flags >> 6u) & 1u);
+    float sp = gdp_round(gdp_softplus(sum), (flags >> 7u) & 1u);
+    float an = gdp_round(-exp(al), (flags >> 8u) & 1u);
+    float out = sp * an;
+    if ((flags >> 10u) & 1u) {
+        out = gdp_round(out, (flags >> 11u) & 1u);
+        out = gdp_round(out - lower, (flags >> 12u) & 1u);
+        out = gdp_round(fmax(out, 0.0f), (flags >> 13u) & 1u);
+        out = out + lower;
+    }
+    return out;
+}
+
+// Beta of one projected value: sigmoid.
+static inline float gdp_beta(float dot, uint flags) {
+    float v = gdp_round(dot, (flags >> 9u) & 1u);
+    return 1.0f / (1.0f + exp(-v));
+}
+
+#ifndef GDP_WIDE
+
+// Arguments whose values the text knows.
+#ifndef GDP_FIXED
+#define GDP_FIXED
+#endif
+
+// Four-row tile with identical per-row K reduction order.
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void GDP_ENTRY(
+    GDP_X_PTR x,
+    global const ushort *w_decay,
+    global const void *dt_bias,
+    global const void *a_log,
+    global const ushort *w_beta,
+    global void *y_decay,
+    global void *y_beta,
+    uint rows,
+    uint n_decay,
+    uint n_beta,
+    uint k,
+    float decay_lower,
+    uint flags) {
+    GDP_FIXED
+    local float sm[32];
+
+    uint col = get_group_id(0);
+    uint row0 = get_group_id(1) * 4u;
+    if (col >= n_decay + n_beta || row0 >= rows) {
+        return;
+    }
+    uint rm = rows - row0;
+    if (rm > 4u) {
+        rm = 4u;
+    }
+
+    uint tid = get_local_id(0);
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+
+    uint is_decay = (col < n_decay) ? 1u : 0u;
+    uint local_c = is_decay ? col : (col - n_decay);
+    global const ushort *wr = (is_decay ? w_decay : w_beta) + (ulong)local_c * (ulong)k;
+    ulong base0 = (ulong)row0 * (ulong)k;
+    ulong stride = (ulong)k;
+
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+    float a2 = 0.0f;
+    float a3 = 0.0f;
+    // A known `k` would otherwise copy the body.
+    __attribute__((opencl_unroll_hint(1)))
+    for (uint i = tid << 3u; i < k; i += 1024u) {
+        ushort8 h = vload8((size_t)(i >> 3u), wr);
+        ulong off = base0 + (ulong)i;
+        a0 = gdp_dot8(a0, h, x, off);
+        if (rm > 1u) {
+            a1 = gdp_dot8(a1, h, x, off + stride);
+        }
+        if (rm > 2u) {
+            a2 = gdp_dot8(a2, h, x, off + 2ul * stride);
+        }
+        if (rm > 3u) {
+            a3 = gdp_dot8(a3, h, x, off + 3ul * stride);
+        }
+    }
+
+    float s0 = idl_sg_sum(a0);
+    float s1 = (rm > 1u) ? idl_sg_sum(a1) : 0.0f;
+    float s2 = (rm > 2u) ? idl_sg_sum(a2) : 0.0f;
+    float s3 = (rm > 3u) ? idl_sg_sum(a3) : 0.0f;
+    if (lane == 0u) {
+        sm[sg] = s0;
+        if (rm > 1u) {
+            sm[8u + sg] = s1;
+        }
+        if (rm > 2u) {
+            sm[16u + sg] = s2;
+        }
+        if (rm > 3u) {
+            sm[24u + sg] = s3;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (tid >= rm) {
+        return;
+    }
+
+    uint row = row0 + tid;
+    uint sb = tid * 8u;
+    float dot = (sm[sb] + sm[sb + 1u]) + (sm[sb + 2u] + sm[sb + 3u])
+        + ((sm[sb + 4u] + sm[sb + 5u]) + (sm[sb + 6u] + sm[sb + 7u]));
+    if (is_decay) {
+        float db = idl_ld1(dt_bias, (ulong)local_c, (flags >> 1u) & 1u);
+        float al = idl_ld1(a_log, (ulong)local_c, (flags >> 2u) & 1u);
+        float out = gdp_decay(dot, db, al, decay_lower, flags);
+        idl_st1(y_decay, (ulong)row * (ulong)n_decay + (ulong)local_c, out, (flags >> 3u) & 1u);
+    } else {
+        float out = gdp_beta(dot, flags);
+        idl_st1(y_beta, (ulong)row * (ulong)n_beta + (ulong)local_c, out, (flags >> 4u) & 1u);
+    }
+}
+
+#endif
+
+#endif

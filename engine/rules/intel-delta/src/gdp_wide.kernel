@@ -1,0 +1,161 @@
+// Xe2 SIMD16 GDP gates for many rows, one a lane.
+
+// Same chains, order and rounding as the four-row tile.
+
+// 128 chains of eight elements, summed as a balanced tree.
+
+// GDP_CPT columns a thread, in runs of GDP_RUN neighbours.
+
+#define GDP_ROWS 16
+#define GDP_ON(bit) ((GDP_FLAGS >> (bit)) & 1u)
+#define GDP_LOW 0xffff0000u
+
+#ifdef GDP_X_BF16
+#define GDP_WIDE_ENTRY intel_gdp_decay_beta_wide_bf16
+#define GDP_PIECE 4
+typedef uint4 gdp_piece;
+static inline gdp_piece gdp_ld_piece(global const uint *p) {
+    return vload4(0, p);
+}
+#define GDP_EVEN(v, s) as_float((v).s << 16u)
+#define GDP_ODD(v, s) as_float((v).s & GDP_LOW)
+#define GDP_X0(v) GDP_EVEN(v, s0)
+#define GDP_X1(v) GDP_ODD(v, s0)
+#define GDP_X2(v) GDP_EVEN(v, s1)
+#define GDP_X3(v) GDP_ODD(v, s1)
+#define GDP_X4(v) GDP_EVEN(v, s2)
+#define GDP_X5(v) GDP_ODD(v, s2)
+#define GDP_X6(v) GDP_EVEN(v, s3)
+#define GDP_X7(v) GDP_ODD(v, s3)
+#else
+#define GDP_WIDE_ENTRY intel_gdp_decay_beta_wide_f32
+#define GDP_PIECE 8
+typedef uint8 gdp_piece;
+static inline gdp_piece gdp_ld_piece(global const uint *p) {
+    return vload8(0, p);
+}
+#define GDP_X0(v) as_float((v).s0)
+#define GDP_X1(v) as_float((v).s1)
+#define GDP_X2(v) as_float((v).s2)
+#define GDP_X3(v) as_float((v).s3)
+#define GDP_X4(v) as_float((v).s4)
+#define GDP_X5(v) as_float((v).s5)
+#define GDP_X6(v) as_float((v).s6)
+#define GDP_X7(v) as_float((v).s7)
+#endif
+
+// First weight pair of a run, the last for spares.
+static inline global const uint *gdp_run(
+    global const uint *w_decay, global const uint *w_beta, uint col) {
+    uint c = min(col, (uint)(GDP_ND + GDP_NB - GDP_RUN));
+    global const uint *base = (c < GDP_ND) ? w_decay : w_beta;
+    uint at = (c < GDP_ND) ? c : c - GDP_ND;
+    return base + at * (GDP_K / 2);
+}
+
+// One element pair of chain `a` for all columns.
+#define GDP_PAIR(a, e, xe, xo) \
+    { \
+        float even = (xe); \
+        float odd = (xo); \
+        __attribute__((opencl_unroll_hint)) \
+        for (uint c = 0; c < GDP_CPT; c++) { \
+            acc[c][a] = fma(sub_group_broadcast(lo[c], (a) * 4 + (e)), even, acc[c][a]); \
+        } \
+        __attribute__((opencl_unroll_hint)) \
+        for (uint c = 0; c < GDP_CPT; c++) { \
+            acc[c][a] = fma(sub_group_broadcast(hi[c], (a) * 4 + (e)), odd, acc[c][a]); \
+        } \
+    }
+
+// Eight elements of chain `a`, in element order.
+#define GDP_CHAIN(a) \
+    GDP_PAIR(a, 0, GDP_X0(xv[a]), GDP_X1(xv[a])) \
+    GDP_PAIR(a, 1, GDP_X2(xv[a]), GDP_X3(xv[a])) \
+    GDP_PAIR(a, 2, GDP_X4(xv[a]), GDP_X5(xv[a])) \
+    GDP_PAIR(a, 3, GDP_X6(xv[a]), GDP_X7(xv[a]))
+
+// Sums a row's 32 parts like the four-row tile.
+static inline float gdp_tree(local const float *p) {
+    float s[8];
+    __attribute__((opencl_unroll_hint))
+    for (uint i = 0; i < 8; i++) {
+        float4 v = vload4(i, p);
+        s[i] = (v.s0 + v.s2) + (v.s1 + v.s3);
+    }
+    return ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]));
+}
+
+// Thread `t * 4 + l` walks every fourth chain from `l`.
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(512, 1, 1)))
+kernel void GDP_WIDE_ENTRY(
+    global const uint *x,
+    global const uint *w_decay,
+    global const uint *w_beta,
+    uint rows,
+    uint unused,
+    global const void *dt_bias,
+    global const void *a_log,
+    global void *y_decay,
+    global void *y_beta) {
+    local float part[GDP_CPT * GDP_ROWS * 32];
+    uint lane = get_sub_group_local_id();
+    uint sg = get_sub_group_id();
+    uint col0 = get_group_id(0) * GDP_CPT;
+    uint row = get_group_id(1) * GDP_ROWS + lane;
+    // Pair index of the thread's first chain.
+    uint first = (sg >> 2u) * 64u + (sg & 3u) * 4u;
+    global const uint *xr = x + (ulong)min(row, rows - 1u) * (GDP_K * GDP_PIECE / 8)
+        + first * (GDP_PIECE / 4);
+    uint pick = first + (lane >> 2u) * 16u + (lane & 3u);
+    global const uint *wr[GDP_CPT / GDP_RUN];
+    __attribute__((opencl_unroll_hint))
+    for (uint i = 0; i < GDP_CPT / GDP_RUN; i++) {
+        wr[i] = gdp_run(w_decay, w_beta, col0 + i * GDP_RUN) + pick;
+    }
+    float acc[GDP_CPT][4];
+    __attribute__((opencl_unroll_hint))
+    for (uint c = 0; c < GDP_CPT; c++) {
+        acc[c][0] = acc[c][1] = acc[c][2] = acc[c][3] = 0.0f;
+    }
+    for (uint j = 0; j < GDP_K / 1024; j++) {
+        gdp_piece xv[4];
+        float lo[GDP_CPT], hi[GDP_CPT];
+        __attribute__((opencl_unroll_hint))
+        for (uint a = 0; a < 4; a++) {
+            xv[a] = gdp_ld_piece(xr + (j * 128u + a * 4u) * GDP_PIECE);
+        }
+        __attribute__((opencl_unroll_hint))
+        for (uint c = 0; c < GDP_CPT; c++) {
+            global const uint *w = wr[c / GDP_RUN] + j * 512u;
+            uint pair = w[(c % GDP_RUN) * (GDP_K / 2)];
+            lo[c] = as_float(pair << 16u);
+            hi[c] = as_float(pair & GDP_LOW);
+        }
+        GDP_CHAIN(0)
+        GDP_CHAIN(1)
+        GDP_CHAIN(2)
+        GDP_CHAIN(3)
+    }
+    local float *mine = part + lane * 32u + sg;
+    __attribute__((opencl_unroll_hint))
+    for (uint c = 0; c < GDP_CPT; c++) {
+        mine[c * (GDP_ROWS * 32)] = (acc[c][0] + acc[c][2]) + (acc[c][1] + acc[c][3]);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    uint col = col0 + sg;
+    if (sg >= GDP_CPT || col >= GDP_ND + GDP_NB || row >= rows) {
+        return;
+    }
+    float dot = gdp_tree(part + (sg * GDP_ROWS + lane) * 32u);
+    if (col < GDP_ND) {
+        float db = idl_ld1(dt_bias, col, GDP_ON(1u));
+        float al = idl_ld1(a_log, col, GDP_ON(2u));
+        float out = gdp_decay(dot, db, al, GDP_LOWER, GDP_FLAGS);
+        idl_st1(y_decay, (ulong)row * GDP_ND + col, out, GDP_ON(3u));
+    } else {
+        float out = gdp_beta(dot, GDP_FLAGS);
+        idl_st1(y_beta, (ulong)row * GDP_NB + (col - GDP_ND), out, GDP_ON(4u));
+    }
+}

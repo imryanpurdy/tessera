@@ -1,0 +1,292 @@
+// Zero-SLM SIMD16 post-gate grouped RMSNorm for Intel Xe2.
+
+#ifndef INTEL_NORM_GATE_KERNEL
+#define INTEL_NORM_GATE_KERNEL
+
+#define NG_MAX_GX 65535u
+
+// Arguments whose values the text knows.
+#ifndef NG_FIXED
+#define NG_FIXED
+#endif
+
+// Computes SiLU or Sigmoid gate activation in FP32.
+static inline float ng_gate(float g, uint silu) {
+    float sig = 1.0f / (1.0f + exp(-g));
+    return silu ? (g * sig) : sig;
+}
+
+// Accumulates squared magnitude of four lanes into `s`.
+static inline float ng_ss4(float4 v, float s) {
+    return fma(v.s0, v.s0, fma(v.s1, v.s1, fma(v.s2, v.s2, fma(v.s3, v.s3, s))));
+}
+
+// Propagates NaN across scalar max comparisons.
+static inline float ng_maxf(float a, float b) {
+    return (isnan(a) || isnan(b)) ? (a + b) : fmax(a, b);
+}
+
+// Returns maximum absolute lane value across a float4.
+static inline float ng_absmax4(float4 v) {
+    float a = ng_maxf(fabs(v.s0), fabs(v.s1));
+    float b = ng_maxf(fabs(v.s2), fabs(v.s3));
+    return ng_maxf(a, b);
+}
+
+// Subgroup max propagating any NaN lane.
+static inline float ng_sg_max(float v) {
+    float mx = sub_group_reduce_max(v);
+    float has_nan = idl_sg_sum(isnan(v) ? 1.0f : 0.0f);
+    return (has_nan > 0.0f) ? as_float(0x7fc00000u) : mx;
+}
+
+// Divides each float4 component by scalar `a`.
+static inline float4 ng_div4(float4 v, float a) {
+    return (float4)(v.s0 / a, v.s1 / a, v.s2 / a, v.s3 / a);
+}
+
+#ifdef NG_FAST_MODE
+
+#if NG_FAST_MODE == 0
+#define NG_FAST_THR 16
+#else
+#define NG_FAST_THR 64
+#endif
+
+// Specialized zero-SLM width=64 no-skip path with 32-byte args.
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(NG_FAST_THR, 1, 1)))
+kernel void NG_FAST_ENTRY(
+    global const void *scan,
+    global const void *g,
+    global const void *w,
+    global void *out
+) {
+#if NG_FAST_MODE == 0
+    uint grp = get_group_id(0);
+    uint row = get_group_id(1);
+#elif NG_FAST_MODE == 1
+    uint grp = (get_group_id(0) << 2u) + get_sub_group_id();
+    uint row = get_group_id(1);
+#else
+    uint grp = get_group_id(0);
+    uint row = (get_group_id(1) << 2u) + get_sub_group_id();
+#endif
+    uint lane = get_sub_group_local_id();
+    ulong g0 = (ulong)grp << 6ul;
+    uint col = lane << 2u;
+    ulong base = (ulong)row * ((ulong)NG_GROUPS << 6ul) + g0;
+    ulong quad = (base + (ulong)col) >> 2ul;
+
+    float4 yv = idl_ld4(scan, quad, (NG_FLAGS >> 4u) & 1u);
+    float4 gv = idl_ld4(g, quad, (NG_FLAGS >> 6u) & 1u);
+    float4 wv = idl_ld4(w, (g0 + (ulong)col) >> 2ul, (NG_FLAGS >> 1u) & 1u);
+
+    uint silu = NG_FLAGS & 1u;
+    float4 v = (float4)(
+        yv.s0 * ng_gate(gv.s0, silu),
+        yv.s1 * ng_gate(gv.s1, silu),
+        yv.s2 * ng_gate(gv.s2, silu),
+        yv.s3 * ng_gate(gv.s3, silu));
+    float eps = as_float((uint)NG_EPS_BITS);
+    float inv_w = 1.0f / 64.0f;
+    float mean_sq = idl_sg_sum(ng_ss4(v, 0.0f)) * inv_w + eps;
+    float inv;
+    if (isfinite(mean_sq) && mean_sq > 1e-30f) {
+        inv = rsqrt(mean_sq);
+    } else {
+        float amax = ng_sg_max(ng_absmax4(v));
+        if (amax > 0.0f && isfinite(amax)) {
+            v = ng_div4(v, amax);
+            float s2 = idl_sg_sum(ng_ss4(v, 0.0f));
+            inv = rsqrt(s2 * inv_w + (eps / amax) / amax);
+        } else {
+            inv = rsqrt(mean_sq);
+        }
+    }
+    float4 outv = (float4)(
+        (v.s0 * inv) * wv.s0,
+        (v.s1 * inv) * wv.s1,
+        (v.s2 * inv) * wv.s2,
+        (v.s3 * inv) * wv.s3);
+    idl_st4(out, quad, outv, (NG_FLAGS >> 7u) & 1u);
+}
+
+#else
+
+// Evaluates four gated elements with optional per-head D skip.
+static inline float4 ng_eval4(
+    global const void *scan,
+    global const void *x,
+    global const void *d,
+    global const void *g,
+    ulong base,
+    uint grp,
+    uint g0,
+    uint col,
+    uint width,
+    uint head_dim,
+    uint flags
+) {
+    ulong quad = (base + (ulong)col) >> 2u;
+    float4 yv = idl_ld4(scan, quad, (flags >> 4u) & 1u);
+    if ((flags & 4u) != 0u) {
+        float4 xv = idl_ld4(x, quad, (flags >> 5u) & 1u);
+        uint hi = (head_dim == width) ? grp : ((g0 + col) / head_dim);
+        float dv = idl_ld1(d, (ulong)hi, (flags >> 3u) & 1u);
+        yv = (float4)(
+            fma(xv.s0, dv, yv.s0),
+            fma(xv.s1, dv, yv.s1),
+            fma(xv.s2, dv, yv.s2),
+            fma(xv.s3, dv, yv.s3));
+    }
+    float4 gv = idl_ld4(g, quad, (flags >> 6u) & 1u);
+    uint silu = flags & 1u;
+    return (float4)(
+        yv.s0 * ng_gate(gv.s0, silu),
+        yv.s1 * ng_gate(gv.s1, silu),
+        yv.s2 * ng_gate(gv.s2, silu),
+        yv.s3 * ng_gate(gv.s3, silu));
+}
+
+// Multiplies normalized values by weights and stores four outputs.
+static inline void ng_put4(
+    global const void *w,
+    global void *out,
+    ulong base,
+    uint g0,
+    uint col,
+    float4 v,
+    float inv,
+    uint flags
+) {
+    float4 wv = idl_ld4(w, (ulong)(g0 + col) >> 2u, (flags >> 1u) & 1u);
+    float4 outv = (float4)(
+        (v.s0 * inv) * wv.s0,
+        (v.s1 * inv) * wv.s1,
+        (v.s2 * inv) * wv.s2,
+        (v.s3 * inv) * wv.s3);
+    idl_st4(out, (base + (ulong)col) >> 2u, outv, (flags >> 7u) & 1u);
+}
+
+// Processes one `(row, group)` per 16-lane Xe2 subgroup without SLM.
+static inline void ng_run_group(
+    global const void *scan,
+    global const void *x,
+    global const void *d,
+    global const void *g,
+    global const void *w,
+    global void *out,
+    float eps,
+    uint rows,
+    uint groups,
+    uint width,
+    uint head_dim,
+    uint flags,
+    uint sgs
+) {
+    uint wg = get_group_id(1) * NG_MAX_GX + get_group_id(0);
+    uint sg = (sgs == 1u) ? 0u : get_sub_group_id();
+    uint gid = wg * sgs + sg;
+    uint total = rows * groups;
+    if (gid >= total) {
+        return;
+    }
+
+    uint lane = get_sub_group_local_id();
+    uint row = gid / groups;
+    uint grp = gid - row * groups;
+    uint g0 = grp * width;
+    ulong base = (ulong)row * ((ulong)groups * (ulong)width) + (ulong)g0;
+    float inv_w = 1.0f / (float)width;
+
+    // Single-pass register path for width == 64.
+    if (width == 64u) {
+        uint col = lane << 2u;
+        float4 v = ng_eval4(scan, x, d, g, base, grp, g0, col, width, head_dim, flags);
+        float mean_sq = idl_sg_sum(ng_ss4(v, 0.0f)) * inv_w + eps;
+        float inv;
+        if (isfinite(mean_sq) && mean_sq > 1e-30f) {
+            inv = rsqrt(mean_sq);
+        } else {
+            float amax = ng_sg_max(ng_absmax4(v));
+            if (amax > 0.0f && isfinite(amax)) {
+                v = ng_div4(v, amax);
+                float s2 = idl_sg_sum(ng_ss4(v, 0.0f));
+                inv = rsqrt(s2 * inv_w + (eps / amax) / amax);
+            } else {
+                inv = rsqrt(mean_sq);
+            }
+        }
+        ng_put4(w, out, base, g0, col, v, inv, flags);
+        return;
+    }
+
+    // General streaming path for any width multiple of 4.
+    float ss = 0.0f;
+    for (uint col = lane << 2u; col < width; col += 64u) {
+        float4 v = ng_eval4(scan, x, d, g, base, grp, g0, col, width, head_dim, flags);
+        ss = ng_ss4(v, ss);
+    }
+    float mean_sq = idl_sg_sum(ss) * inv_w + eps;
+    float pre = 0.0f;
+    float inv;
+    if (isfinite(mean_sq) && mean_sq > 1e-30f) {
+        inv = rsqrt(mean_sq);
+    } else {
+        float mx = 0.0f;
+        for (uint col = lane << 2u; col < width; col += 64u) {
+            float4 v = ng_eval4(scan, x, d, g, base, grp, g0, col, width, head_dim, flags);
+            mx = ng_maxf(mx, ng_absmax4(v));
+        }
+        float amax = ng_sg_max(mx);
+        if (amax > 0.0f && isfinite(amax)) {
+            pre = amax;
+            float s2 = 0.0f;
+            for (uint col = lane << 2u; col < width; col += 64u) {
+                float4 v = ng_eval4(scan, x, d, g, base, grp, g0, col, width, head_dim, flags);
+                s2 = ng_ss4(ng_div4(v, amax), s2);
+            }
+            inv = rsqrt(idl_sg_sum(s2) * inv_w + (eps / amax) / amax);
+        } else {
+            inv = rsqrt(mean_sq);
+        }
+    }
+    for (uint col = lane << 2u; col < width; col += 64u) {
+        float4 v = ng_eval4(scan, x, d, g, base, grp, g0, col, width, head_dim, flags);
+        if (pre != 0.0f) {
+            v = ng_div4(v, pre);
+        }
+        ng_put4(w, out, base, g0, col, v, inv, flags);
+    }
+}
+
+#define NG_DEFINE_ENTRY(NAME, SGS, THREADS)                                                       \
+    __attribute__((intel_reqd_sub_group_size(16)))                                                \
+    __attribute__((reqd_work_group_size(THREADS, 1, 1)))                                          \
+    kernel void NAME(                                                                             \
+        global const void *scan,                                                                  \
+        global const void *x,                                                                     \
+        global const void *d,                                                                     \
+        global const void *g,                                                                     \
+        global const void *w,                                                                     \
+        global void *out,                                                                         \
+        float eps,                                                                                \
+        uint rows,                                                                                \
+        uint groups,                                                                              \
+        uint width,                                                                               \
+        uint head_dim,                                                                            \
+        uint flags                                                                                \
+    ) {                                                                                           \
+        NG_FIXED                                                                                  \
+        ng_run_group(scan, x, d, g, w, out, eps, rows, groups, width, head_dim, flags, SGS);      \
+    }
+
+NG_DEFINE_ENTRY(intel_norm_gate_w1, 1u, 16)
+NG_DEFINE_ENTRY(intel_norm_gate_w4, 4u, 64)
+
+#undef NG_DEFINE_ENTRY
+
+#endif
+
+#endif
