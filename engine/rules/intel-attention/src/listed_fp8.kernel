@@ -1,0 +1,735 @@
+// Intel Xe2 SIMD16 listed attention over FP8 keys (width 256).
+
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
+
+#define LF_WIDTH 256u
+#define LF_LANES 16u
+#define LF_WARPS 8u
+#define LF_THREADS (LF_WARPS * LF_LANES)
+#define LF_QUADS (LF_WIDTH / 4u)
+#define LF_REGS 16u
+// Per head: a peak and a mass per lane.
+#define LF_STATE (2u * LF_LANES)
+#define LF_LOWEST 0xff800000u
+
+static inline bool lf_live(float mass) {
+    return (as_uint(mass) & 0x7fffffffu) != 0u;
+}
+
+static inline ushort lf_bf(float x) {
+    uint b = as_uint(x);
+    if ((b & 0x7fffffffu) > 0x7f800000u) {
+        return (ushort)((b >> 16u) | 0x0040u);
+    }
+    return (ushort)((b + 0x7fffu + ((b >> 16u) & 1u)) >> 16u);
+}
+
+static inline ushort4 lf_bf4(float4 x) {
+    ushort4 r;
+    r.s0 = lf_bf(x.s0);
+    r.s1 = lf_bf(x.s1);
+    r.s2 = lf_bf(x.s2);
+    r.s3 = lf_bf(x.s3);
+    return r;
+}
+
+// Joins partial softmax states, one per lane, into one.
+static inline float lf_join(float peak, float mass, float *best, float *total) {
+    bool live = lf_live(mass);
+    float top = sub_group_reduce_max(live ? peak : -INFINITY);
+    float share = live ? exp(peak - top) : 0.0f;
+    float sum = sub_group_reduce_add(live ? mass * share : 0.0f);
+    float hole = sub_group_reduce_add(live ? 0.0f : peak);
+    *best = lf_live(sum) ? top : hole;
+    *total = sum;
+    return share;
+}
+
+// Undoes both scales. Unseen rows give zero, weightless ones NaN.
+static inline float lf_inverse(float best, float total) {
+    return lf_live(total) ? (0x1p120f / total) : best;
+}
+
+#ifndef LF_ORDER
+#define LF_ORDER 0
+#endif
+#ifndef LF_ROUNDS
+#define LF_ROUNDS 1u
+#endif
+
+#if defined(LF_BUILD_SPLIT) || defined(LF_BUILD_FILL) || defined(LF_BUILD_TILES)
+
+// Group floats per thread: scores first, then its sums.
+#if defined(LF_BUILD_FILL) && LF_BLOCKS > LF_REGS
+#define LF_AREA (LF_SHARE * LF_LANES * LF_BLOCKS)
+#else
+#define LF_AREA (LF_SHARE * LF_WIDTH)
+#endif
+
+// Value rows in flight. Two spill looped scans.
+#if defined(LF_BUILD_FILL) || (defined(LF_BUILD_SPLIT) && LF_ROUNDS > 1)
+#define LF_BATCH 1u
+#else
+#define LF_BATCH 4u
+#endif
+
+#if LF_PAGED
+#define LF_PAGES                 \
+    global const uint *k_host,   \
+    global const uint *v_host,   \
+    global const uint *page_table,
+#define LF_PASS_PAGES k_host, v_host, page_table,
+#else
+#define LF_PAGES
+#define LF_PASS_PAGES
+#endif
+
+#define LF_READS                 \
+    global const uint *q,        \
+    global const uint *k,        \
+    global const uint *v,        \
+    global const uint *ids,      \
+    global const uint *slots,    \
+    global const uint *positions, LF_PAGES
+
+#define LF_SIZES                 \
+    float scale,                 \
+    uint units,                  \
+    uint queries,                \
+    uint keys,                   \
+    uint heads,                  \
+    uint kv_heads,               \
+    uint picks,                  \
+    uint ragged,                 \
+    uint lists,                  \
+    uint before,                 \
+    uint after,                  \
+    uint kept_param,             \
+    uint page_shift,             \
+    uint page_mask
+
+// Flags of `lists` about the ids.
+#define LF_GIVEN 1u
+#define LF_RANKED 2u
+
+typedef struct {
+    uint row, head, kv_head, slot, from, to;
+    bool listed;
+} LfRow;
+
+typedef struct {
+    uint krow, tier;
+    bool live;
+} LfKey;
+
+// Four FP8 bytes as floats scaled by 2^-120, subnormals included.
+static inline void lf_wide(uint w, float *o) {
+    char4 b = as_char4(w);
+    o[0] = as_float((convert_int(b.s0) << 20) & 0x87f00000);
+    o[1] = as_float((convert_int(b.s1) << 20) & 0x87f00000);
+    o[2] = as_float((convert_int(b.s2) << 20) & 0x87f00000);
+    o[3] = as_float((convert_int(b.s3) << 20) & 0x87f00000);
+}
+
+// Register and lane of a load's query dim.
+#if LF_QBF
+#define LF_QREGS 8u
+#define LF_QBANK(t, c) ((c) & 1u)
+#define LF_QLANE(t, c) (2u * (t) + ((c) >> 1u))
+#else
+#define LF_QREGS 16u
+#define LF_QBANK(t, c) ((t) >> 2u)
+#define LF_QLANE(t, c) ((4u * (t) + (c)) & 15u)
+#endif
+
+// Loads one query head scaled by 2^64. Bf16 stays packed.
+static inline void lf_query(global const uint *q, uint *o) {
+    uint8 a = intel_sub_group_block_read8(q);
+    uint w[8] = { a.s0, a.s1, a.s2, a.s3, a.s4, a.s5, a.s6, a.s7 };
+#if LF_QBF
+    #pragma unroll
+    for (uint i = 0u; i < 8u; i++) {
+        uint even = as_uint(as_float(w[i] << 16u) * 0x1p64f);
+        uint odd = as_uint(as_float(w[i] & 0xffff0000u) * 0x1p64f);
+        o[i] = (even >> 16u) | odd;
+    }
+#else
+    uint8 b = intel_sub_group_block_read8(q + 128u);
+    uint x[8] = { b.s0, b.s1, b.s2, b.s3, b.s4, b.s5, b.s6, b.s7 };
+    #pragma unroll
+    for (uint i = 0u; i < 8u; i++) {
+        o[i] = as_uint(as_float(w[i]) * 0x1p64f);
+        o[8u + i] = as_uint(as_float(x[i]) * 0x1p64f);
+    }
+#endif
+}
+
+// The 32 query dims that key load `m` meets.
+static inline void lf_unpack(const uint *qr, uint m, float *o) {
+#if LF_QBF
+    o[0] = as_float(qr[m] << 16u);
+    o[1] = as_float(qr[m] & 0xffff0000u);
+#else
+    o[0] = as_float(qr[2u * m]);
+    o[1] = as_float(qr[2u * m + 1u]);
+#endif
+}
+
+// Scores sixteen keys, one per lane, against every head.
+static inline void lf_score(const uint *qr, global const uint *kp, float scale, float *score) {
+    float even[LF_SHARE];
+    float odd[LF_SHARE];
+    #pragma unroll
+    for (uint h = 0u; h < LF_SHARE; h++) {
+        even[h] = 0.0f;
+        odd[h] = 0.0f;
+    }
+    // One load stays in flight while its predecessor is used.
+    uint8 next = vload8(0u, kp);
+    #pragma unroll
+    for (uint m = 0u; m < 8u; m++) {
+        uint8 r = next;
+        if (m < 7u) {
+            next = vload8(m + 1u, kp);
+        }
+        uint w[8] = { r.s0, r.s1, r.s2, r.s3, r.s4, r.s5, r.s6, r.s7 };
+        float qf[LF_SHARE * 2u];
+        #pragma unroll
+        for (uint h = 0u; h < LF_SHARE; h++) {
+            lf_unpack(qr + h * LF_QREGS, m, qf + 2u * h);
+        }
+        #pragma unroll
+        for (uint t = 0u; t < 8u; t++) {
+            float x[4];
+            lf_wide(w[t], x);
+            #pragma unroll
+            for (uint c = 0u; c < 4u; c += 2u) {
+                #pragma unroll
+                for (uint h = 0u; h < LF_SHARE; h++) {
+                    float qe = sub_group_broadcast(
+                        qf[2u * h + LF_QBANK(t, c)], LF_QLANE(t, c));
+                    float qo = sub_group_broadcast(
+                        qf[2u * h + LF_QBANK(t, c + 1u)], LF_QLANE(t, c + 1u));
+                    even[h] = fma(x[c], qe, even[h]);
+                    odd[h] = fma(x[c + 1u], qo, odd[h]);
+                }
+            }
+        }
+    }
+    // Undoes 2^64 of the query and 2^-120 of the key.
+    #pragma unroll
+    for (uint h = 0u; h < LF_SHARE; h++) {
+        score[h] = (even[h] + odd[h]) * (scale * 0x1p56f);
+    }
+}
+
+// Adds one value row, weighted for every head.
+static inline void lf_mix(uint4 r, const float *wt, float *acc) {
+    uint w[4] = { r.s0, r.s1, r.s2, r.s3 };
+    #pragma unroll
+    for (uint i = 0u; i < 4u; i++) {
+        float x[4];
+        lf_wide(w[i], x);
+        #pragma unroll
+        for (uint c = 0u; c < 4u; c++) {
+            #pragma unroll
+            for (uint h = 0u; h < LF_SHARE; h++) {
+                uint a = h * LF_REGS + i * 4u + c;
+                acc[a] = fma(x[c], wt[h], acc[a]);
+            }
+        }
+    }
+}
+
+// Weight below the peak, scaled by 2^100.
+static inline float lf_weight(float score, float peak) {
+    float base = (as_uint(peak) == LF_LOWEST) ? 0.0f : peak;
+    return exp(score - base) * 0x1p100f;
+}
+
+static inline LfRow lf_row(
+    uint unit, global const uint *slots, global const uint *positions,
+    uint queries, uint keys, uint heads, uint kv_heads, uint picks, uint ragged, uint lists,
+    uint before, uint after) {
+    uint bundles = heads / LF_SHARE;
+    LfRow r;
+    r.row = unit / bundles;
+    r.head = (unit % bundles) * LF_SHARE;
+    r.kv_head = r.head / (heads / kv_heads);
+    r.slot = r.row / queries;
+    uint position = keys - queries + (r.row % queries);
+    if (ragged != 0u) {
+        r.slot = slots[r.row];
+        position = positions[r.row];
+    }
+    r.from = (position > before) ? (position - before) : 0u;
+    r.to = ((ulong)position + (ulong)after < (ulong)keys) ? (position + after + 1u) : keys;
+    // A ranked list holds every key of a short row.
+    r.listed = lists == LF_GIVEN || (lists == LF_RANKED && r.to > r.from + picks);
+    return r;
+}
+
+// Key at list index `p`. Unseen ones read row zero.
+static inline LfKey lf_key(
+    uint p, LfRow r, global const uint *ids, global const uint *page_table,
+    uint picks, uint kept_param, uint page_shift, uint page_mask) {
+    LfKey e;
+    e.krow = 0u;
+    e.tier = 0u;
+    uint j = r.from + p;
+    bool live = p < picks;
+    if (r.listed && live) {
+        j = ids[(ulong)r.row * (ulong)picks + (ulong)p];
+    }
+    live = live && j >= r.from && j < r.to;
+    if (live) {
+#if LF_PAGED
+        uint ent = page_table[(ulong)r.slot * (ulong)kept_param + (ulong)(j >> page_shift)];
+        e.krow = ((ent & 0x3fffffffu) << page_shift) | (j & page_mask);
+        e.tier = ent >> 30u;
+#else
+        e.krow = r.slot * kept_param + j;
+#endif
+    }
+    e.live = live;
+    return e;
+}
+
+// Stored row `krow` of the device or host pool.
+static inline global const uint *lf_at(
+    global const uint *dev, global const uint *host, uint krow, uint tier,
+    uint kv_heads, uint kv_head) {
+    global const uint *base = (tier != 0u) ? host : dev;
+    return base + ((ulong)krow * (ulong)kv_heads + (ulong)kv_head) * LF_QUADS;
+}
+
+// Brings key and value rows to the L2 cache.
+static inline void lf_prefetch(global const uint *kp, global const uint *vp) {
+    #pragma unroll
+    for (uint c = 0u; c < 4u; c++) {
+        prefetch(kp + c * 16u, 1);
+        prefetch(vp + c * 16u, 1);
+    }
+}
+
+// Mixes the values of sixteen keys.
+static inline void lf_values(bool live, global const uint *vp, const float *wt, float *acc) {
+    uint seen = sub_group_reduce_add(live ? (1u << get_sub_group_local_id()) : 0u);
+    #pragma unroll
+    for (uint n = 0u; n < LF_LANES; n += LF_BATCH) {
+        if (((seen >> n) & ((1u << LF_BATCH) - 1u)) == 0u) {
+            continue;
+        }
+        uint4 r[LF_BATCH];
+        #pragma unroll
+        for (uint i = 0u; i < LF_BATCH; i++) {
+            r[i] = intel_sub_group_block_read4(
+                (global const uint *)sub_group_broadcast((ulong)vp, n + i));
+        }
+        #pragma unroll
+        for (uint i = 0u; i < LF_BATCH; i++) {
+            float wn[LF_SHARE];
+            #pragma unroll
+            for (uint h = 0u; h < LF_SHARE; h++) {
+                wn[h] = sub_group_broadcast(wt[h], n + i);
+            }
+            lf_mix(r[i], wn, acc);
+        }
+    }
+}
+
+// Joins warp states and scales sums to peak.
+static inline bool lf_share_scale(
+    const float *peak, const float *mass, float *acc, local float *pool,
+    float *best, float *total) {
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    if (lane == 0u) {
+        #pragma unroll
+        for (uint h = 0u; h < LF_SHARE; h++) {
+            pool[sg * LF_AREA + h] = peak[h];
+            pool[sg * LF_AREA + LF_SHARE + h] = mass[h];
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    uint warp = lane & (LF_WARPS - 1u);
+    bool live = false;
+    #pragma unroll
+    for (uint h = 0u; h < LF_SHARE; h++) {
+        bool used = lane < LF_WARPS;
+        float pk = pool[warp * LF_AREA + h];
+        float ms = pool[warp * LF_AREA + LF_SHARE + h];
+        float all = lf_join(used ? pk : 0.0f, used ? ms : 0.0f, best + h, total + h);
+        live = live || lf_live(total[h]);
+        float own = sub_group_broadcast(all, sg);
+        #pragma unroll
+        for (uint i = 0u; i < LF_REGS; i++) {
+            acc[h * LF_REGS + i] *= own;
+        }
+    }
+    return live;
+}
+
+// Writes scaled sums to group memory.
+static inline void lf_share_store(const float *acc, local float *pool) {
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    barrier(CLK_LOCAL_MEM_FENCE);
+    #pragma unroll
+    for (uint h = 0u; h < LF_SHARE; h++) {
+        #pragma unroll
+        for (uint i = 0u; i < 4u; i++) {
+            uint a = h * LF_REGS + i * 4u;
+            float4 o;
+            o.s0 = acc[a];
+            o.s1 = acc[a + 1u];
+            o.s2 = acc[a + 2u];
+            o.s3 = acc[a + 3u];
+            vstore4(o, h * LF_QUADS + i * LF_LANES + lane, pool + sg * LF_AREA);
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+}
+
+// Scales each thread's sums to the group's peak.
+static inline void lf_share(
+    const float *peak, const float *mass, float *acc, local float *pool,
+    float *best, float *total) {
+    lf_share_scale(peak, mass, acc, pool, best, total);
+    lf_share_store(acc, pool);
+}
+
+// Adds four dims of one head over the group's threads.
+static inline float4 lf_total(uint quad, local const float *pool) {
+    float4 o = vload4(quad, pool);
+    #pragma unroll
+    for (uint w = 1u; w < LF_WARPS; w++) {
+        o += vload4(quad, pool + w * LF_AREA);
+    }
+    return o;
+}
+
+#if defined(LF_BUILD_FILL) || (defined(LF_BUILD_SPLIT) && LF_ORDER && LF_ROUNDS > 1)
+
+// Attends blocks of 128 keys from `first`.
+static inline void lf_scan(
+    global const uint *q, global const uint *k, global const uint *v,
+    global const uint *ids, LF_PAGES
+    LfRow r, ulong qbase, uint first, uint blocks,
+    float scale, uint picks, uint kv_heads, uint kept_param, uint page_shift, uint page_mask,
+    local float *pool, float *peak, float *mass, float *acc) {
+#if !LF_PAGED
+    global const uint *k_host = k;
+    global const uint *v_host = v;
+    global const uint *page_table = ids;
+#endif
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    local uint *own = (local uint *)(pool + sg * LF_AREA);
+    #pragma unroll
+    for (uint h = 0u; h < LF_SHARE; h++) {
+        peak[h] = -INFINITY;
+        mass[h] = 0.0f;
+    }
+    uint hits = 0u;
+    if (blocks > 0u) {
+        uint qr[LF_SHARE * LF_QREGS];
+        #pragma unroll
+        for (uint h = 0u; h < LF_SHARE; h++) {
+            lf_query(q + (qbase + h) * LF_QWORDS, qr + h * LF_QREGS);
+        }
+        #pragma unroll 1
+        for (uint b = 0u; b < blocks; b++) {
+            uint p = first + (b * LF_WARPS + sg) * LF_LANES + lane;
+            LfKey e = lf_key(p, r, ids, page_table, picks, kept_param, page_shift, page_mask);
+            float s[LF_SHARE];
+            if (sub_group_any(e.live)) {
+                global const uint *kp = lf_at(k, k_host, e.krow, e.tier, kv_heads, r.kv_head);
+                lf_prefetch(kp, lf_at(v, v_host, e.krow, e.tier, kv_heads, r.kv_head));
+                lf_score(qr, kp, scale, s);
+                hits = 1u;
+            }
+            #pragma unroll
+            for (uint h = 0u; h < LF_SHARE; h++) {
+                s[h] = e.live ? s[h] : -INFINITY;
+                peak[h] = fmax(peak[h], sub_group_reduce_max(s[h]));
+                intel_sub_group_block_write(own + (b * LF_SHARE + h) * LF_LANES, as_uint(s[h]));
+            }
+        }
+    }
+    #pragma unroll
+    for (uint i = 0u; i < LF_SHARE * LF_REGS; i++) {
+        acc[i] = 0.0f;
+    }
+    #pragma unroll 1
+    for (uint b = 0u; b < blocks; b++) {
+        uint p = first + (b * LF_WARPS + sg) * LF_LANES + lane;
+        LfKey e = lf_key(p, r, ids, page_table, picks, kept_param, page_shift, page_mask);
+        float wt[LF_SHARE];
+        #pragma unroll
+        for (uint h = 0u; h < LF_SHARE; h++) {
+            float s = as_float(intel_sub_group_block_read(own + (b * LF_SHARE + h) * LF_LANES));
+            wt[h] = lf_weight(s, peak[h]);
+            mass[h] += sub_group_reduce_add(wt[h]);
+        }
+        lf_values(e.live, lf_at(v, v_host, e.krow, e.tier, kv_heads, r.kv_head), wt, acc);
+    }
+    #pragma unroll
+    for (uint h = 0u; h < LF_SHARE; h++) {
+        // Seen keys without weight leave NaN.
+        peak[h] = lf_live(mass[h]) ? peak[h] : ((hits != 0u) ? peak[h] * mass[h] : 0.0f);
+    }
+}
+
+#endif
+
+#endif
+
+#ifdef LF_BUILD_SPLIT
+
+// Stores this split's peak and mass per head.
+static inline void lf_write_state(
+    global float *parts, uint unit, uint split, const float *best, const float *total) {
+    if (get_local_id(0) == 0u) {
+        global float *state = parts + (ulong)unit * (LF_SHARE * LF_STATE) + split;
+        #pragma unroll
+        for (uint h = 0u; h < LF_SHARE; h++) {
+            state[h * LF_STATE] = best[h];
+            state[h * LF_STATE + LF_LANES] = total[h];
+        }
+    }
+}
+
+// Each thread attends sixteen listed keys for every sharing head.
+__attribute__((reqd_work_group_size(LF_THREADS, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void LF_ENTRY(LF_READS global float *parts, LF_SIZES) {
+    uint group_id = get_group_id(0);
+    uint unit = group_id / LF_SPLITS;
+    if (unit >= units) {
+        return;
+    }
+    uint split = group_id - unit * LF_SPLITS;
+    LfRow r = lf_row(unit, slots, positions, queries, keys, heads, kv_heads, picks, ragged, lists,
+        before, after);
+    local float pool[LF_WARPS * LF_AREA];
+    float acc[LF_SHARE * LF_REGS];
+    float peak[LF_SHARE];
+    float mass[LF_SHARE];
+#if LF_ORDER
+    // Empty splits write zero state and skip reductions.
+    uint first = split * (LF_ROUNDS * LF_THREADS);
+    if (first >= picks || r.from >= r.to || (!r.listed && first >= r.to - r.from)) {
+        float zeros[LF_SHARE];
+        #pragma unroll
+        for (uint h = 0u; h < LF_SHARE; h++) {
+            zeros[h] = 0.0f;
+        }
+        lf_write_state(parts, unit, split, zeros, zeros);
+        return;
+    }
+#endif
+#if LF_ORDER && LF_ROUNDS > 1
+    uint avail = r.to - r.from;
+    uint span = (r.listed || picks < avail) ? picks : avail;
+    uint rem = span - first;
+    uint blocks = (rem + LF_THREADS - 1u - get_sub_group_id() * LF_LANES) / LF_THREADS;
+    if (blocks > LF_ROUNDS) {
+        blocks = LF_ROUNDS;
+    }
+    ulong qbase = (ulong)r.row * (ulong)heads + (ulong)r.head;
+    lf_scan(q, k, v, ids, LF_PASS_PAGES r, qbase, first, blocks, scale, picks, kv_heads,
+        kept_param, page_shift, page_mask, pool, peak, mass, acc);
+#else
+#if !LF_PAGED
+    global const uint *k_host = k;
+    global const uint *v_host = v;
+    global const uint *page_table = ids;
+#endif
+#if LF_ORDER
+    uint p = first + get_sub_group_id() * LF_LANES + get_sub_group_local_id();
+#else
+    // A key's thread depends on its list index alone.
+    uint p = (get_sub_group_local_id() * LF_SPLITS + split) * LF_WARPS + get_sub_group_id();
+#endif
+    LfKey e = lf_key(p, r, ids, page_table, picks, kept_param, page_shift, page_mask);
+    #pragma unroll
+    for (uint i = 0u; i < LF_SHARE * LF_REGS; i++) {
+        acc[i] = 0.0f;
+    }
+    #pragma unroll
+    for (uint h = 0u; h < LF_SHARE; h++) {
+        peak[h] = 0.0f;
+        mass[h] = 0.0f;
+    }
+    if (sub_group_any(e.live)) {
+        global const uint *kp = lf_at(k, k_host, e.krow, e.tier, kv_heads, r.kv_head);
+        global const uint *vp = lf_at(v, v_host, e.krow, e.tier, kv_heads, r.kv_head);
+        lf_prefetch(kp, vp);
+        float wt[LF_SHARE];
+        {
+            uint qr[LF_SHARE * LF_QREGS];
+            #pragma unroll
+            for (uint h = 0u; h < LF_SHARE; h++) {
+                ulong list = (ulong)r.row * (ulong)heads + (ulong)(r.head + h);
+                lf_query(q + list * LF_QWORDS, qr + h * LF_QREGS);
+            }
+            lf_score(qr, kp, scale, wt);
+        }
+        #pragma unroll
+        for (uint h = 0u; h < LF_SHARE; h++) {
+            float s = e.live ? wt[h] : -INFINITY;
+            peak[h] = sub_group_reduce_max(s);
+            wt[h] = lf_weight(s, peak[h]);
+            mass[h] = sub_group_reduce_add(wt[h]);
+            // Seen keys without weight leave NaN.
+            peak[h] = lf_live(mass[h]) ? peak[h] : peak[h] * mass[h];
+        }
+        lf_values(e.live, vp, wt, acc);
+    }
+#endif
+
+    float best[LF_SHARE];
+    float total[LF_SHARE];
+#if LF_ORDER
+    bool live = lf_share_scale(peak, mass, acc, pool, best, total);
+    if (!live) {
+        lf_write_state(parts, unit, split, best, total);
+        return;
+    }
+#else
+    lf_share_scale(peak, mass, acc, pool, best, total);
+#endif
+    lf_share_store(acc, pool);
+
+    uint tid = get_local_id(0);
+    global float *data = parts + (ulong)units * (LF_SHARE * LF_STATE)
+        + (ulong)group_id * LF_AREA;
+    for (uint quad = tid; quad < LF_SHARE * LF_QUADS; quad += LF_THREADS) {
+        vstore4(lf_total(quad, pool), quad, data);
+    }
+    lf_write_state(parts, unit, split, best, total);
+}
+
+#endif
+
+#ifdef LF_BUILD_FILL
+
+// One group attends a whole row. Rows never share state.
+__attribute__((reqd_work_group_size(LF_THREADS, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void LF_ENTRY(LF_READS global uchar *out, LF_SIZES) {
+    uint unit = get_group_id(0);
+    if (unit >= units) {
+        return;
+    }
+    uint sg = get_sub_group_id();
+    LfRow r = lf_row(unit, slots, positions, queries, keys, heads, kv_heads, picks, ragged, lists,
+        before, after);
+    ulong first = (ulong)r.row * (ulong)heads + (ulong)r.head;
+    uint span = r.listed ? picks : (r.to > r.from ? r.to - r.from : 0u);
+    uint blocks = (span + LF_THREADS - 1u - sg * LF_LANES) / LF_THREADS;
+
+    local float pool[LF_WARPS * LF_AREA];
+    float peak[LF_SHARE];
+    float mass[LF_SHARE];
+    float acc[LF_SHARE * LF_REGS];
+    lf_scan(q, k, v, ids, LF_PASS_PAGES r, first, 0u, blocks, scale, picks, kv_heads,
+        kept_param, page_shift, page_mask, pool, peak, mass, acc);
+
+    float best[LF_SHARE];
+    float total[LF_SHARE];
+    lf_share(peak, mass, acc, pool, best, total);
+    float inv[LF_SHARE];
+    #pragma unroll
+    for (uint h = 0u; h < LF_SHARE; h++) {
+        inv[h] = lf_inverse(best[h], total[h]);
+    }
+    for (uint quad = get_local_id(0); quad < LF_SHARE * LF_QUADS; quad += LF_THREADS) {
+        uint head = quad / LF_QUADS;
+        float factor = inv[0];
+        #pragma unroll
+        for (uint h = 1u; h < LF_SHARE; h++) {
+            factor = (head == h) ? inv[h] : factor;
+        }
+        float4 o = lf_total(quad, pool) * factor;
+#if LF_OBF
+        vstore4(lf_bf4(o), first * LF_QUADS + quad, (global ushort *)out);
+#else
+        vstore4(o, first * LF_QUADS + quad, (global float *)out);
+#endif
+    }
+}
+
+#endif
+
+#ifdef LF_BUILD_MERGE
+
+// Reads and combines all splits in flight.
+static inline float4 lf_merge_all(global const uint *data, float weight) {
+    float4 x[LF_SPLITS];
+    #pragma unroll
+    for (uint s = 0u; s < LF_SPLITS; s++) {
+        x[s] = as_float4(intel_sub_group_block_read4(data + s * (LF_SHARE * LF_WIDTH)));
+    }
+    float4 o = x[0] * sub_group_broadcast(weight, 0u);
+    #pragma unroll
+    for (uint s = 1u; s < LF_SPLITS; s++) {
+        o += x[s] * sub_group_broadcast(weight, s);
+    }
+    return o;
+}
+
+// Joins the splits of every sharing head.
+__attribute__((reqd_work_group_size(LF_SHARE * 64u, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void LF_ENTRY(global const uint *parts, global uchar *out, uint units) {
+    uint unit = get_group_id(0);
+    if (unit >= units) {
+        return;
+    }
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    uint h = sg >> 2u;
+    uint first = (sg & 3u) * 64u;
+
+    global const uint *state = parts + ((ulong)unit * LF_SHARE + h) * LF_STATE;
+    global const uint *data = parts + (ulong)units * (LF_SHARE * LF_STATE)
+        + ((ulong)unit * (LF_SPLITS * LF_SHARE) + h) * LF_WIDTH + first;
+    float peak = as_float(intel_sub_group_block_read(state));
+    float mass = as_float(intel_sub_group_block_read(state + LF_LANES));
+    bool used = lane < LF_SPLITS;
+    float best;
+    float total;
+    float share = lf_join(used ? peak : 0.0f, used ? mass : 0.0f, &best, &total);
+    float weight = share * lf_inverse(best, total);
+#if LF_ORDER
+    uint live = sub_group_reduce_add((used && lf_live(mass)) ? (1u << lane) : 0u);
+    float4 o = (float4)(0.0f);
+    if (live == 0u) {
+        o = (float4)(weight);
+    } else if (live == ((1u << LF_SPLITS) - 1u)) {
+        o = lf_merge_all(data, weight);
+    } else {
+        #pragma unroll 1
+        for (uint s = 0u; s < LF_SPLITS; s++) {
+            if ((live & (1u << s)) != 0u) {
+                float4 x = as_float4(
+                    intel_sub_group_block_read4(data + s * (LF_SHARE * LF_WIDTH)));
+                o += x * sub_group_broadcast(weight, s);
+            }
+        }
+    }
+#else
+    float4 o = lf_merge_all(data, weight);
+#endif
+    ulong at = ((ulong)unit * LF_SHARE + h) * LF_WIDTH + first;
+#if LF_OBF
+    intel_sub_group_block_write_us4((global ushort *)out + at, lf_bf4(o));
+#else
+    intel_sub_group_block_write4((global uint *)out + at, as_uint4(o));
+#endif
+}
+
+#endif

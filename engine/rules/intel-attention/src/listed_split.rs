@@ -32,7 +32,7 @@ pub(crate) const MERGE_SLM: usize = 4 * 32;
 pub(crate) const LISTED_KILL: &str = "TESSERA_DISABLE_INTEL_LISTED_FAST";
 
 const SOURCE: &str = include_str!("listed_split.kernel");
-const INTEL_LACKS: &[Backend] = Backend::Intel.others();
+pub(crate) const INTEL_LACKS: &[Backend] = Backend::Intel.others();
 const SPLIT_GUESS: f64 = GUESS * 0.25;
 const MERGE_GUESS: f64 = GUESS * 0.25;
 
@@ -41,7 +41,7 @@ const MERGE_GUESS: f64 = GUESS * 0.25;
     clippy::disallowed_methods,
     reason = "runtime kill switch for intel_listed_split"
 )]
-fn killed() -> bool {
+pub(crate) fn killed() -> bool {
     std::env::var_os(LISTED_KILL).as_deref() == Some(std::ffi::OsStr::new("1"))
 }
 
@@ -90,7 +90,10 @@ impl MergeSpec {
     }
 }
 
-fn kept_geom(layout: &dyn Layout, context: usize) -> Option<(bool, usize, usize, usize)> {
+pub(crate) fn kept_geom(
+    layout: &dyn Layout,
+    context: usize,
+) -> Option<(bool, usize, usize, usize)> {
     match layout.page() {
         Some(page) if page.is_power_of_two() => Some((
             true,

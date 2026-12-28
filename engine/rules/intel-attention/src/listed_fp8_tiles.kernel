@@ -1,0 +1,271 @@
+
+// Intel Xe2 DPAS prompt rows: sixteen heads share every key.
+
+#ifdef LF_BUILD_TILES
+
+// Sixteen-key blocks of one round: each thread has LT_NEAR.
+#define LT_BLOCKS (LF_WARPS * LT_NEAR)
+// Words of a block: scores, later weights in two parts.
+#define LT_WORDS 256u
+// Registers of eight value dims one thread mixes.
+#define LT_ROWS 4u
+
+// An FP8 byte as BF16, subnormals included.
+static inline uint lt_widen(char c) {
+    return as_uint(as_float((convert_int(c) << 20) & 0x87f00000) * 0x1p120f);
+}
+
+// Sixteen dims of a key per lane, as BF16 pairs.
+static inline int8 lt_pairs(const uint *w) {
+    uint b[8];
+    #pragma unroll
+    for (uint i = 0u; i < 4u; i++) {
+        char4 c = as_char4(w[i]);
+        b[2u * i] = (lt_widen(c.s0) >> 16u) | lt_widen(c.s1);
+        b[2u * i + 1u] = (lt_widen(c.s2) >> 16u) | lt_widen(c.s3);
+    }
+    return as_int8(vload8(0u, b));
+}
+
+// Eight dims of a value per lane, one per component.
+static inline short8 lt_dims(const uint *w) {
+    ushort b[8];
+    #pragma unroll
+    for (uint i = 0u; i < 2u; i++) {
+        char4 c = as_char4(w[i]);
+        b[4u * i] = (ushort)(lt_widen(c.s0) >> 16u);
+        b[4u * i + 1u] = (ushort)(lt_widen(c.s1) >> 16u);
+        b[4u * i + 2u] = (ushort)(lt_widen(c.s2) >> 16u);
+        b[4u * i + 3u] = (ushort)(lt_widen(c.s3) >> 16u);
+    }
+    return as_short8(vload8(0u, b));
+}
+
+#define LT_MAD(ACC, A, B) ACC = intel_sub_group_bf16_bf16_matrix_mad_k16(A, B, ACC)
+
+// Dots of 16 heads with 16 keys, one per lane.
+static inline void lt_dots(global const uint *q, global const uint *kp, float8 *dots) {
+    float8 low = (float8)(0.0f);
+    float8 high = (float8)(0.0f);
+    #pragma unroll
+    for (uint m = 0u; m < 8u; m++) {
+        uint8 r = vload8(m, kp);
+        // Two tiles of sixteen heads by sixteen dims.
+        ushort a[32];
+        intel_sub_group_2d_block_read_16b_16r16x2c(
+            (global void *)q, (int)(LF_WIDTH * 2u), (int)LF_SHARE, (int)(LF_WIDTH * 2u),
+            (int2)((int)(m * 32u), 0), a);
+        #pragma unroll
+        for (uint t = 0u; t < 2u; t++) {
+            int8 b = lt_pairs((const uint *)&r + 4u * t);
+            LT_MAD(low, as_short8(vload8(2u * t, a)), b);
+            LT_MAD(high, as_short8(vload8(2u * t + 1u, a)), b);
+        }
+    }
+    dots[0] = low;
+    dots[1] = high;
+}
+
+// Stores a block's scores. Unseen keys score lowest.
+static inline void lt_store(const float8 *dots, bool live, float scale, local uint *tile) {
+    #pragma unroll
+    for (uint g = 0u; g < 2u; g++) {
+        uint s[8];
+        #pragma unroll
+        for (uint h = 0u; h < 8u; h++) {
+            float x = ((const float *)&dots[g])[h] * scale;
+            s[h] = live ? as_uint(x) : LF_LOWEST;
+        }
+        intel_sub_group_block_write8(tile + g * 128u, vload8(0u, s));
+    }
+}
+
+// A block's scores, one head per lane.
+static inline void lt_scores(local const uint *tile, float *s) {
+    #pragma unroll
+    for (uint g = 0u; g < 2u; g++) {
+        uint8 r = vload8(2u * get_sub_group_local_id() + g, tile);
+        #pragma unroll
+        for (uint i = 0u; i < 8u; i++) {
+            s[8u * g + i] = as_float(((const uint *)&r)[i]);
+        }
+    }
+}
+
+// Highest score so far, one head per lane.
+static inline float lt_top(local const uint *tile, float top) {
+    float s[LF_LANES];
+    lt_scores(tile, s);
+    #pragma unroll
+    for (uint i = 0u; i < LF_LANES; i++) {
+        top = fmax(top, s[i]);
+    }
+    return top;
+}
+
+// Gives every thread the others' floats, one head per lane.
+static inline void lt_gather(float x, local uint *shared, float *all) {
+    intel_sub_group_block_write(shared + get_sub_group_id() * LF_LANES, as_uint(x));
+    barrier(CLK_LOCAL_MEM_FENCE);
+    #pragma unroll
+    for (uint w = 0u; w < LF_WARPS; w++) {
+        all[w] = as_float(intel_sub_group_block_read((local const uint *)shared + w * LF_LANES));
+    }
+}
+
+// Turns a block's scores into weights and adds them up.
+static inline float lt_weigh(float mass, float peak, local uint *tile) {
+    float s[LF_LANES];
+    lt_scores(tile, s);
+    uint big[8];
+    uint small[8];
+    #pragma unroll
+    for (uint i = 0u; i < 8u; i++) {
+        uint hi[2];
+        uint lo[2];
+        #pragma unroll
+        for (uint j = 0u; j < 2u; j++) {
+            float x = s[2u * i + j];
+            float w = (as_uint(x) == LF_LOWEST) ? 0.0f : exp(x - peak);
+            mass += w;
+            // Two BF16 parts keep sixteen bits of a weight.
+            hi[j] = (as_uint(w) + 0x8000u) & 0xffff0000u;
+            lo[j] = as_uint(w - as_float(hi[j])) + 0x8000u;
+        }
+        big[i] = (hi[0] >> 16u) | hi[1];
+        small[i] = (lo[0] >> 16u) | (lo[1] & 0xffff0000u);
+    }
+    // Every lane has read the scores.
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+    intel_sub_group_block_write8(tile, vload8(0u, big));
+    intel_sub_group_block_write8(tile + 128u, vload8(0u, small));
+    return mass;
+}
+
+// Adds sixteen weighted value rows to this thread's dims.
+static inline void lt_mix(local const uint *tile, local const uint *rows, float8 *acc) {
+    global const uint *vp = (global const uint *)as_ulong(intel_sub_group_block_read2(rows));
+    uint8 r = vload8(get_sub_group_id(), vp);
+    int8 big = as_int8(intel_sub_group_block_read8(tile));
+    int8 small = as_int8(intel_sub_group_block_read8(tile + 128u));
+    #pragma unroll
+    for (uint g = 0u; g < LT_ROWS; g++) {
+        short8 v = lt_dims((const uint *)&r + 2u * g);
+        LT_MAD(acc[g], v, big);
+        LT_MAD(acc[g], v, small);
+    }
+}
+
+// Writes this thread's dims, one head per lane.
+static inline void lt_write(const float8 *acc, float inverse, global uint *out, ulong first) {
+    ulong head = first + get_sub_group_local_id();
+#if LF_OBF
+    ulong at = head * (LF_WIDTH / 16u) + 2u * get_sub_group_id();
+    #pragma unroll
+    for (uint g = 0u; g < 2u; g++) {
+        uint o[8];
+        #pragma unroll
+        for (uint i = 0u; i < 8u; i++) {
+            const float *x = (const float *)&acc[2u * g + i / 4u] + 2u * (i % 4u);
+            o[i] = (uint)lf_bf(x[0] * inverse) | ((uint)lf_bf(x[1] * inverse) << 16u);
+        }
+        vstore8(vload8(0u, o), at + g, out);
+    }
+#else
+    ulong at = head * (LF_WIDTH / 8u) + LT_ROWS * get_sub_group_id();
+    #pragma unroll
+    for (uint g = 0u; g < LT_ROWS; g++) {
+        vstore8(as_uint8(acc[g] * inverse), at + g, out);
+    }
+#endif
+}
+
+// One group attends a row, round by round.
+__attribute__((reqd_work_group_size(LF_THREADS, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void LF_ENTRY(LF_READS global uchar *out, LF_SIZES) {
+    uint unit = get_group_id(0);
+    if (unit >= units) {
+        return;
+    }
+#if !LF_PAGED
+    global const uint *k_host = k;
+    global const uint *v_host = v;
+    global const uint *page_table = ids;
+#endif
+    uint sg = get_sub_group_id();
+    LfRow r = lf_row(unit, slots, positions, queries, keys, heads, kv_heads, picks, ragged, lists,
+        before, after);
+    ulong first = (ulong)r.row * (ulong)heads + (ulong)r.head;
+    uint span = r.listed ? picks : (r.to - r.from);
+
+    local uint tiles[LT_BLOCKS * LT_WORDS];
+    // Value rows per block, then floats by head and thread.
+    local uint rows[LT_BLOCKS * 2u * LF_LANES];
+    local uint shared[LF_THREADS];
+    float8 acc[LT_ROWS];
+    #pragma unroll
+    for (uint g = 0u; g < LT_ROWS; g++) {
+        acc[g] = (float8)(0.0f);
+    }
+    float peak = -INFINITY;
+    float mass = 0.0f;
+    float all[LF_WARPS];
+    #pragma unroll 1
+    for (uint from = 0u; from < span; from += LT_BLOCKS * LF_LANES) {
+        float next = -INFINITY;
+        #pragma unroll 1
+        for (uint i = 0u; i < LT_NEAR; i++) {
+            uint n = i * LF_WARPS + sg;
+            uint p = from + n * LF_LANES + get_sub_group_local_id();
+            LfKey e = lf_key(p, r, ids, page_table, picks, kept_param, page_shift, page_mask);
+            global const uint *vp = lf_at(v, v_host, e.krow, e.tier, kv_heads, r.kv_head);
+            intel_sub_group_block_write2(rows + n * 2u * LF_LANES, as_uint2((ulong)vp));
+            float8 dots[2];
+            dots[0] = (float8)(0.0f);
+            dots[1] = (float8)(0.0f);
+            if (sub_group_any(e.live)) {
+                global const uint *kp = lf_at(k, k_host, e.krow, e.tier, kv_heads, r.kv_head);
+                lf_prefetch(kp, vp);
+                lt_dots(q + first * LF_QWORDS, kp, dots);
+            }
+            lt_store(dots, e.live, scale, tiles + n * LT_WORDS);
+            sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+            next = lt_top(tiles + n * LT_WORDS, next);
+        }
+        lt_gather(next, shared, all);
+        next = peak;
+        #pragma unroll
+        for (uint w = 0u; w < LF_WARPS; w++) {
+            next = fmax(next, all[w]);
+        }
+        // Earlier sums stand below a lower peak.
+        float keep = (as_uint(peak) == LF_LOWEST) ? 0.0f : exp(peak - next);
+        peak = next;
+        mass *= keep;
+        #pragma unroll 1
+        for (uint i = 0u; i < LT_NEAR; i++) {
+            mass = lt_weigh(mass, peak, tiles + (i * LF_WARPS + sg) * LT_WORDS);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        #pragma unroll
+        for (uint g = 0u; g < LT_ROWS; g++) {
+            acc[g] *= keep;
+        }
+        #pragma unroll 1
+        for (uint n = 0u; n < LT_BLOCKS && from + n * LF_LANES < span; n++) {
+            lt_mix(tiles + n * LT_WORDS, rows + n * 2u * LF_LANES, acc);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    lt_gather(mass, shared, all);
+    float total = all[0];
+    #pragma unroll
+    for (uint w = 1u; w < LF_WARPS; w++) {
+        total += all[w];
+    }
+    // Rows without a visible key give zero.
+    lt_write(acc, (total == 0.0f) ? 0.0f : 1.0f / total, (global uint *)out, first);
+}
+
+#endif

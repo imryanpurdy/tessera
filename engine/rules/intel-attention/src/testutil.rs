@@ -1,12 +1,27 @@
 //! Shared builders for Intel Xe2 attention rule tests.
 
+pub mod dsa;
+mod listed_fp8_card;
+mod listed_fp8_gate;
+mod listed_fp8_harness;
+mod listed_fp8_tiles;
 mod listed_split_gate;
 mod listed_split_harness;
 mod qsa_intel_gate;
 mod qsa_intel_harness;
 mod qsa_keys_gpu;
 mod qsa_keys_harness;
+mod timed;
 
+pub use listed_fp8_card::{
+    early_on_card, listed_bounds, listed_on_card, listed_on_host, listed_plans, ordered_on_card,
+};
+pub use listed_fp8_gate::{
+    fp8_compile_gate, fp8_ordered_compile, fp8_ordered_keys, fp8_ordered_rows, fp8_ordered_splits,
+    fp8_plan_gate, reference,
+};
+pub use listed_fp8_harness::{Build, Case, Host, Inputs};
+pub use listed_fp8_tiles::{tiles_compile_gate, tiles_plan_gate};
 pub use listed_split_gate::{listed_compile_gate, listed_plan_gate};
 pub use listed_split_harness::{ListedCase, ListedStats, ListedVariant, run_listed};
 pub use qsa_intel_gate::{compile_gate, plan_gate};

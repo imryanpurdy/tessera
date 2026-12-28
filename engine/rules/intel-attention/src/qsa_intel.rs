@@ -43,7 +43,7 @@ const QSA_V2_KILL: &str = "TESSERA_DISABLE_QSA_V2";
     clippy::disallowed_methods,
     reason = "runtime kill switch for native QSA"
 )]
-fn kill_set(name: &str) -> bool {
+pub(crate) fn kill_set(name: &str) -> bool {
     std::env::var_os(name).as_deref() == Some(std::ffi::OsStr::new("1"))
 }
 

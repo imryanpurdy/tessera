@@ -191,61 +191,65 @@ pub fn compile_gate() {
         let Source::Fixed { text, .. } = step.kernel.source() else {
             panic!("expected fixed source for {name}");
         };
-        let entry = step.kernel.entry().to_string();
-        let dir = Path::new("/tmp").join(format!("tessera-qsa-ze-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let cl = dir.join("kernel.cl");
-        std::fs::write(&cl, text[Backend::Intel]).unwrap();
-        let out = dir.join("out");
-        std::fs::create_dir_all(&out).unwrap();
-        let Ok(run) = Command::new("ocloc")
-            .args(["compile", "-file"])
-            .arg(&cl)
-            .args(["-device", "bmg", "-out_dir"])
-            .arg(&out)
-            .args(["-options", ""])
-            .output()
-        else {
-            eprintln!("ocloc unavailable, skipping {name}");
-            return;
-        };
-        let log = format!(
-            "{}{}",
-            String::from_utf8_lossy(&run.stdout),
-            String::from_utf8_lossy(&run.stderr)
-        );
-        assert!(
-            !log.contains("Build failed"),
-            "{name}: ocloc failed:\n{log}"
-        );
-        for line in log.lines() {
-            let benign = line.contains("RetryManager");
-            assert!(
-                benign || (!line.contains("warning:") && !line.contains("error:")),
-                "{name}: ocloc diagnostic:\n{log}"
-            );
-        }
-        let bin = std::fs::read_dir(&out)
-            .expect("out dir")
-            .flatten()
-            .map(|e| e.path())
-            .find(|p| p.extension().is_some_and(|x| x == "bin"))
-            .unwrap_or_else(|| panic!("{name}: missing device binary:\n{log}"));
-        let Some(info) = ze_info(&bin) else {
-            eprintln!("readelf unavailable, skipping spill check of {name}");
-            return;
-        };
-        assert!(
-            !info.contains("spill_size:")
-                && !info.to_lowercase().contains("scratch")
-                && !info.contains("private_mem_size:"),
-            "{name}: spills found:\n{info}"
-        );
-        assert!(
-            info.contains(&entry),
-            "{name}: missing entry {entry} in ze_info:\n{info}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
+        compiles(name, &step.kernel.entry(), text[Backend::Intel]);
     }
+}
+
+/// Compiles `text` offline, without spills or warnings.
+pub(super) fn compiles(name: &str, entry: &str, text: &str) {
+    let dir = Path::new("/tmp").join(format!("tessera-qsa-ze-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cl = dir.join("kernel.cl");
+    std::fs::write(&cl, text).unwrap();
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let Ok(run) = Command::new("ocloc")
+        .args(["compile", "-file"])
+        .arg(&cl)
+        .args(["-device", "bmg", "-out_dir"])
+        .arg(&out)
+        .args(["-options", ""])
+        .output()
+    else {
+        eprintln!("ocloc unavailable, skipping {name}");
+        return;
+    };
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(
+        !log.contains("Build failed"),
+        "{name}: ocloc failed:\n{log}"
+    );
+    for line in log.lines() {
+        let benign = line.contains("RetryManager");
+        assert!(
+            benign || (!line.contains("warning:") && !line.contains("error:")),
+            "{name}: ocloc diagnostic:\n{log}"
+        );
+    }
+    let bin = std::fs::read_dir(&out)
+        .expect("out dir")
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "bin"))
+        .unwrap_or_else(|| panic!("{name}: missing device binary:\n{log}"));
+    let Some(info) = ze_info(&bin) else {
+        eprintln!("readelf unavailable, skipping spill check of {name}");
+        return;
+    };
+    assert!(
+        !info.contains("spill_size:")
+            && !info.to_lowercase().contains("scratch")
+            && !info.contains("private_mem_size:"),
+        "{name}: spills found:\n{info}"
+    );
+    assert!(
+        info.contains(entry),
+        "{name}: missing entry {entry} in ze_info:\n{info}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
