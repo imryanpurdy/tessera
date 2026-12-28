@@ -134,7 +134,7 @@ fn commit_shared() {
     let g = check(g_vs, g_ops, Val(5));
     assert!(g[0].also == [g[0].reads[2], g[0].reads[1]]);
     assert!(g[1].also == [g[1].reads[2], g[1].reads[1]]);
-    let make = |n: usize| {
+    let make = |n: usize, commits_apart: bool| {
         let mut vs = vec![val(64, Home::Input(0))];
         let mut ops = Vec::new();
         for i in 0..n {
@@ -147,6 +147,7 @@ fn commit_shared() {
             ops,
             inputs: vec![Val(0)],
             outputs: vec![(Val((2 * n) as u32), vec![64])],
+            commits_apart,
             ..Selected::default()
         };
         let order: Vec<usize> = (0..n).collect();
@@ -157,7 +158,7 @@ fn commit_shared() {
         );
         p
     };
-    let (p4, p8) = (make(4), make(8));
+    let (p4, p8) = (make(4, false), make(8, false));
     assert_eq!(p8.scratch(), p4.scratch());
     let c8 = &p8.steps[p8.commit()];
     for i in 0..4 {
@@ -168,6 +169,10 @@ fn commit_shared() {
         }
     }
     assert!(LaneSync::plan(c8, false).waits.iter().all(Vec::is_empty));
+    // Commits that overlap write scratch of their own.
+    let own = make(8, true);
+    let writes = own.steps[own.commit()].iter().map(|s| s.write.offset);
+    assert_eq!(writes.collect::<std::collections::BTreeSet<_>>().len(), 8);
 }
 #[test]
 fn lending_edges() {

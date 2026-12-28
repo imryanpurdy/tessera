@@ -318,7 +318,7 @@ fn replay_chunks_live_runners() {
     assert_eq!(run_c(&mut *runner_a, &p_dyn, &bound_dyn), Some((8, 1024)));
 }
 /// Two slots of `width`-float recurrent state in buffer 1.
-fn stateful_plan(width: u32) -> Plan {
+pub(crate) fn stateful_plan(width: u32) -> Plan {
     let mut p = make_plan(vec![256, 8 * width as usize], vec![]);
     p.kept = vec![(0, Slot::floats(1, 2 * width as usize))];
     p.kept_info = vec![kept_info(2, 1, width, 0)];

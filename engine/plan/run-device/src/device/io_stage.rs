@@ -13,7 +13,7 @@ use tessera_run::held::{Held, is_var_weight};
 /// Minimum transfer size (64 KiB) staged through pinned memory.
 pub(crate) const MIN_STAGE_BYTES: usize = 64 * 1024;
 /// Maximum pinned host staging buffer size per runner (32 MiB).
-const MAX_STAGE_BYTES: usize = 32 * 1024 * 1024;
+pub(super) const MAX_STAGE_BYTES: usize = 32 * 1024 * 1024;
 /// Alignment between queued slices in the staging buffer.
 const ALIGN: usize = 256;
 
@@ -331,6 +331,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             if src.len() == slot.len
                 && !self.ctx.unified()
                 && !self.ctx.capturing()
+                && !self.ctx.uploads_ordered()
+                && !src.pinned()
                 && bytes >= MIN_STAGE_BYTES
             {
                 let raw = src.packed()?;

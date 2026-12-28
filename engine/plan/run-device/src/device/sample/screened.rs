@@ -31,6 +31,10 @@ pub(crate) struct Samplers<D: Device> {
     /// The token sampler, or `Some(None)` where it cannot compile.
     pub(crate) plain: Option<Option<DeviceSampler<D>>>,
     screened: Option<Screened<D>>,
+    /// The row cut, or `Some(None)` where it cannot compile.
+    pub(crate) cut: Option<Option<super::Cutter<D>>>,
+    /// Pinned memory whole rows read through.
+    pub(crate) stage: Option<DeviceBuffer<D>>,
 }
 
 impl<D: Device> Default for Samplers<D> {
@@ -38,6 +42,8 @@ impl<D: Device> Default for Samplers<D> {
         Self {
             plain: None,
             screened: None,
+            cut: None,
+            stage: None,
         }
     }
 }
@@ -200,7 +206,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Samplers<D> {
             return Err(Error::Gpu("screened slot cannot fall back to host logits"));
         }
         let (n_req, tiles) = (rows.clamp(1, MAX_REQ), vocab.div_ceil(TILE));
-        let Self { plain, screened } = self;
+        let Self {
+            plain, screened, ..
+        } = self;
         match plain {
             Some(None) => Err(Error::Gpu("screened slot cannot fall back to host logits")),
             Some(Some(sampler)) => {

@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
+use tessera_gpukit::backend::Backend;
 use tessera_gpukit::device::{Device, DeviceBuffer, cached_prefixed, cached_source};
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Plan;
@@ -332,9 +333,19 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         plan: &Plan,
         sum: Option<&mut (dyn Sum + 'static)>,
     ) -> Result<(), Error> {
+        if self.holds_plan(plan) {
+            return self.check_ready();
+        }
         let res = self.replan_inner(plan, None, sum);
         self.sync_pager_ledger();
         res
+    }
+
+    /// Whether `plan` is bound and all replans are complete.
+    fn holds_plan(&self, plan: &Plan) -> bool {
+        let same = plan.id != 0 && plan.id == self.base.plan.id;
+        let done = !self.dirty && self.retired.is_empty() && self.evicted.is_empty();
+        same && done && !self.poisoned && self.pager.is_none()
     }
 
     /// Replans from a shared `Arc<Plan>`, avoiding deep plan clones.
@@ -343,6 +354,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         plan: Arc<Plan>,
         sum: Option<&mut (dyn Sum + 'static)>,
     ) -> Result<(), Error> {
+        if self.holds_plan(&plan) {
+            return self.check_ready();
+        }
         let ptr = Arc::clone(&plan);
         let res = self.replan_inner(&ptr, Some(plan), sum);
         self.sync_pager_ledger();
@@ -391,7 +405,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             if !self.base.plan.kept.is_empty() {
                 self.kv.bind(&self.base.plan);
             }
-            self.mx4_kn.bind_plan(&self.base.plan);
+            if D::BACKEND != Backend::Intel {
+                self.mx4_kn.bind_plan(&self.base.plan);
+            }
             if stale {
                 self.apply();
                 if self.overrides.is_some() {
@@ -756,7 +772,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         self.ptrs = self.bound_ptrs();
         self.kv.bind(plan);
-        self.mx4_kn.bind_plan(plan);
+        if D::BACKEND != Backend::Intel {
+            self.mx4_kn.bind_plan(plan);
+        }
         if self.pager.is_some() {
             if let Some(g) = sum.as_deref_mut() {
                 g.pause().map_err(|e| undo(self, e))?;

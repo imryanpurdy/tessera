@@ -363,6 +363,8 @@ pub(super) struct SplitMockSum {
     pub(super) allow_gr_split: bool,
     pub(super) direct: Option<DirectStage>,
     pub(super) events: Vec<(&'static str, u8, u64)>,
+    /// Launches before each phase of a gather, and its shares.
+    pub(super) phases: Vec<(usize, Vec<usize>)>,
 }
 impl SplitMockSum {
     pub(super) fn new(ctx: &'static TinyDevice) -> Self {
@@ -373,6 +375,7 @@ impl SplitMockSum {
             allow_gr_split: true,
             direct: None,
             events: vec![],
+            phases: vec![],
         }
     }
     pub(super) fn run(&mut self, r: &Runner<TinyDevice>, n: usize) {
@@ -383,6 +386,12 @@ impl SplitMockSum {
     }
     pub(super) fn kinds(&self) -> Vec<(&'static str, u8)> {
         self.events.iter().map(|&(k, l, _)| (k, l)).collect()
+    }
+    fn phase(&mut self, k: &'static str, op: GatherOp<'_>) -> Result<bool, RunError> {
+        let launched = |e: &&String| e.starts_with("launch:");
+        let before = self.ctx.state().events.iter().filter(launched).count();
+        self.phases.push((before, op.widths.to_vec()));
+        self.ok(k, op.from)
     }
     fn ok(&mut self, k: &'static str, from: u64) -> Result<bool, RunError> {
         self.events.push((k, self.ctx.active_lane(), from));
@@ -417,8 +426,6 @@ impl Sum for SplitMockSum {
             gather_rows_send(SliceOp) => "gr_send";
             gather_rows_wait(SliceOp) => "gr_wait";
             gather_parts(GatherOp<'_>) => "gather_parts";
-            gather_send(GatherOp<'_>) => "ag_send";
-            gather_wait(GatherOp<'_>) => "ag_wait";
             reduce_scatter(SliceOp) => "reduce_scatter";
             reduce_scatter_send(SliceOp) => "rs_send";
             reduce_scatter_wait(SliceOp) => "rs_wait";
@@ -429,6 +436,22 @@ impl Sum for SplitMockSum {
             supports_split_gather(GatherOp<'_>) => allow_gr_split;
             supports_split_reduce_scatter(SliceOp) => allow_gr_split;
         }
+    }
+    fn gather_bf16(
+        &mut self,
+        from: u64,
+        _: u64,
+        _: usize,
+        _: usize,
+        _: usize,
+    ) -> Result<bool, RunError> {
+        self.ok("gather_bf16", from)
+    }
+    fn gather_send(&mut self, op: GatherOp<'_>) -> Result<bool, RunError> {
+        self.phase("ag_send", op)
+    }
+    fn gather_wait(&mut self, op: GatherOp<'_>) -> Result<bool, RunError> {
+        self.phase("ag_wait", op)
     }
     fn sum_wait_add_norm(&mut self, a: AddNorm) -> Result<bool, RunError> {
         let k = ["sum_wait_norm", "sum_wait_norm1"][usize::from(a.plus_one)];

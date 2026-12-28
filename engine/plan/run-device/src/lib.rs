@@ -31,6 +31,7 @@ pub(crate) fn pause_grid(sum: &mut Grid<'_>) -> Result<(), tessera_run::Error> {
     sum.as_deref_mut().map_or(Ok(()), tessera_run::Sum::pause)
 }
 
+pub use device::{Cutter, stage_rows};
 use tessera_engine_settings::Settings;
 use tessera_gpukit::backend::dispatch;
 use tessera_lower::Plan;

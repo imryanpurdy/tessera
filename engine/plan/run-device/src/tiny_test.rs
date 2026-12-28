@@ -19,6 +19,14 @@ struct HandOp(u64, u64, u64, usize, bool);
 #[derive(Clone, Copy)]
 struct StampOp(u64, u64, usize, u32);
 type GraphOps = (Vec<u64>, Vec<HandOp>, Vec<StampOp>, Vec<(u64, u64, usize)>);
+/// Work that a deferring device still has to do.
+enum Later {
+    /// A lane and what it replays.
+    Replay(u8, GraphOps),
+    Write(u64, Vec<u8>),
+    Copy(u64, u64, usize),
+    Mark(u64),
+}
 #[derive(Default)]
 pub struct MockState {
     pub events: Vec<String>,
@@ -33,7 +41,11 @@ pub struct MockState {
     pub launched: Vec<(u32, u32, u32, u32)>,
     recording: Option<GraphOps>,
     pub defer_replays: bool,
-    pending_replays: Vec<(u8, GraphOps)>,
+    later: VecDeque<Later>,
+    /// Uploads take turns behind deferred work.
+    pub in_turn: bool,
+    pub marks: u64,
+    pub fail_reach: bool,
     pub last_replayed: Vec<u64>,
     pub last_chunks: Option<(usize, usize)>,
     pub mem: HashMap<u64, Vec<u8>>,
@@ -66,6 +78,10 @@ pub struct MockState {
     pub marked_launches: usize,
     /// Queue mode: lanes, tickets and in-flight reads, without graphs.
     pub lanes: bool,
+    /// Captures need barriers to order launches.
+    pub relaxed: bool,
+    /// The architecture name.
+    pub chip: &'static str,
     pub lane: u8,
     pub fail_launch: usize,
     pub fail_alloc: bool,
@@ -180,6 +196,39 @@ impl MockState {
             .collect();
         span_mut(&mut self.mem, ledger + marks::COUNTS as u64, bytes.len()).copy_from_slice(&bytes);
     }
+    /// Ends the queued work if it writes to this place.
+    fn end_writes(&mut self, ptr: u64, size: usize) {
+        let end = ptr + size as u64;
+        let meets = |work: &Later| match work {
+            Later::Write(at, bytes) => *at < end && ptr < at + bytes.len() as u64,
+            _ => false,
+        };
+        if self.later.iter().any(meets) {
+            self.catch_up(None, true);
+        }
+    }
+    /// Does deferred work up to `mark`, lane replays only if `full`.
+    fn catch_up(&mut self, mark: Option<u64>, full: bool) {
+        let mut stay = VecDeque::new();
+        while let Some(work) = self.later.pop_front() {
+            match work {
+                Later::Replay(lane, _) if !full && lane >= OVERLAP_LANE => stay.push_back(work),
+                Later::Replay(_, ops) => self.replay_ops(&ops),
+                Later::Write(ptr, bytes) => {
+                    span_mut(&mut self.mem, ptr, bytes.len()).copy_from_slice(&bytes);
+                }
+                Later::Copy(dst, src, size) => self.copy(dst, src, size),
+                Later::Mark(at) if Some(at) == mark => break,
+                Later::Mark(_) => (),
+            }
+        }
+        stay.append(&mut self.later);
+        self.later = stay;
+    }
+    fn copy(&mut self, dst: u64, src: u64, size: usize) {
+        let data = span_ref(&self.mem, src, size).to_vec();
+        span_mut(&mut self.mem, dst, size).copy_from_slice(&data);
+    }
     fn replay_ops(&mut self, (ptrs, hands, stamps, uploads): &GraphOps) {
         for &p in ptrs {
             let live = self
@@ -235,15 +284,7 @@ impl TinyDevice {
             s.peer_fault_before_finish -= 1;
             s.drain_failures += 1;
         }
-        let mut keep_replays = Vec::new();
-        for (lane, ops) in std::mem::take(&mut s.pending_replays) {
-            if full || lane < OVERLAP_LANE {
-                s.replay_ops(&ops);
-            } else {
-                keep_replays.push((lane, ops));
-            }
-        }
-        s.pending_replays = keep_replays;
+        s.catch_up(None, full);
         if full {
             s.finishes += 1;
             s.events.push("finish_ok".into());
@@ -286,6 +327,8 @@ impl Launch for TinyDevice {
         if s.lanes {
             let lane = s.lane;
             s.events.push(format!("launch:{lane}"));
+        } else if s.relaxed {
+            s.events.push(format!("launch {}", grid.0));
         }
         if s.launched.len() == s.fail_launch {
             return Err(GpuError::Cuda("injected launch failure".into()));
@@ -374,7 +417,7 @@ impl Device for TinyDevice {
         let mut s = self.state();
         if s.defer_replays {
             let lane = s.lane;
-            s.pending_replays.push((lane, graph.1.clone()));
+            s.later.push_back(Later::Replay(lane, graph.1.clone()));
         } else {
             s.replay_ops(&graph.1);
         }
@@ -383,6 +426,20 @@ impl Device for TinyDevice {
     fn replay_chunks(&self, graph: &TinyGraph, chunks: (usize, usize)) -> Result<(), GpuError> {
         self.state().last_chunks = Some(chunks);
         self.replay(graph)
+    }
+    fn overlap_captures(&self, on: bool) {
+        self.state().relaxed = on;
+    }
+    fn has_barriers(&self) -> bool {
+        let s = self.state();
+        s.relaxed && s.recording.is_some()
+    }
+    fn set_concurrent(&self, on: bool) {
+        self.state().events.push(format!("concurrent {on}"));
+    }
+    fn barrier(&self) -> Result<(), GpuError> {
+        self.state().events.push("barrier".into());
+        Ok(())
     }
     fn capturing(&self) -> bool {
         self.state().recording.is_some()
@@ -462,7 +519,35 @@ impl Device for TinyDevice {
             *slot = u64::from_ne_bytes(bytes.try_into().unwrap());
             return Ok(());
         }
+        if s.in_turn && s.defer_replays {
+            s.later.push_back(Later::Write(ptr, bytes.to_vec()));
+            return Ok(());
+        }
+        s.end_writes(ptr, bytes.len());
         span_mut(&mut s.mem, ptr, bytes.len()).copy_from_slice(bytes);
+        Ok(())
+    }
+    fn order_uploads(&self, on: bool) {
+        self.state().in_turn = on;
+    }
+    fn uploads_ordered(&self) -> bool {
+        let s = self.state();
+        s.in_turn && s.recording.is_none()
+    }
+    fn mark(&self) -> Result<u64, GpuError> {
+        let mut s = self.state();
+        s.marks += 1;
+        let mark = s.marks;
+        s.later.push_back(Later::Mark(mark));
+        Ok(mark)
+    }
+    fn reach(&self, mark: u64) -> Result<(), GpuError> {
+        let mut s = self.state();
+        s.events.push(format!("reach:{mark}"));
+        if std::mem::take(&mut s.fail_reach) {
+            return Err(GpuError::Cuda("injected wait failure".into()));
+        }
+        s.catch_up(Some(mark), true);
         Ok(())
     }
     fn download(&self, ptr: u64, bytes: &mut [u8]) -> Result<(), GpuError> {
@@ -471,6 +556,9 @@ impl Device for TinyDevice {
         s.downloads += 1;
         if s.use_stamps {
             s.clock_us += 50.0;
+        }
+        if s.in_turn {
+            s.catch_up(None, true);
         }
         bytes.copy_from_slice(span_ref(&s.mem, ptr, bytes.len()));
         Ok(())
@@ -482,8 +570,21 @@ impl Device for TinyDevice {
         let mut s = self.state();
         s.d2d_copies += 1;
         s.track(dst, size);
-        let data = span_ref(&s.mem, src, size).to_vec();
-        span_mut(&mut s.mem, dst, size).copy_from_slice(&data);
+        if s.in_turn && s.defer_replays {
+            s.later.push_back(Later::Copy(dst, src, size));
+        } else {
+            s.copy(dst, src, size);
+        }
+        Ok(())
+    }
+    fn copy_d2d_batch(&self, spans: &[(u64, u64, usize)]) -> Result<(), GpuError> {
+        let active: usize = spans.iter().filter(|&&(d, s, n)| n > 0 && d != s).count();
+        if active > 1 {
+            self.state().events.push(format!("d2d_batch:{active}"));
+        }
+        for &(dst, src, size) in spans {
+            self.copy_d2d(dst, src, size)?;
+        }
         Ok(())
     }
     fn unified(&self) -> bool {
@@ -598,6 +699,7 @@ impl Device for TinyDevice {
         }
         s.track(pinned.as_ptr() as u64, pinned.len());
         if !s.drop_q {
+            s.end_writes(ptr, pinned.len());
             span_mut(&mut s.mem, ptr, pinned.len()).copy_from_slice(pinned);
         }
         Ok(())
@@ -614,7 +716,10 @@ impl Device for TinyDevice {
         self.state().next_l2 = l2;
     }
     fn platform(&self) -> Platform {
-        Platform::assumed(Limits::assumed())
+        Platform {
+            arch: self.state().chip.into(),
+            ..Platform::assumed(Limits::assumed())
+        }
     }
     fn name(&self) -> String {
         "tiny".into()

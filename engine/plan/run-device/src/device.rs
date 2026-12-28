@@ -16,8 +16,8 @@ use tessera_graph::DimName;
 use tessera_lower::{Dialect, Filed, Knobs, Launch as Call, Launching, Plan, Shape, Slot, Step};
 use tessera_mem::{Buffer, DType, Tensor, View};
 use tessera_run::{
-    Backed, CacheTrim, Drawn, Error, HostPool, KvBulkOp, Marks, SampleRow, SavedKv, TapStageOp,
-    TapStageOut, VerifyRow,
+    Ahead, Backed, CacheTrim, Drawn, Error, HostPool, KvBulkOp, Marks, RowCut, SampleRow, SavedKv,
+    TapStageOp, TapStageOut, VerifyRow,
     cache::{GraphKey, GraphSet, Lru, Prepared, graph_budget, prepared_budget, store_graph},
     grid::{self, Grid},
     kernels::{self, Kernels},
@@ -28,6 +28,9 @@ use tessera_run::{
 };
 use tessera_steps::hazard::Waves;
 
+mod ahead;
+#[cfg(test)]
+mod ahead_test;
 mod build;
 pub(crate) mod fuse_ar;
 #[cfg(test)]
@@ -37,6 +40,12 @@ pub(crate) mod io_stage;
 mod io_stage_test;
 mod kv_shift;
 mod l2;
+mod lend;
+#[cfg(test)]
+mod lend_test;
+mod overlap;
+#[cfg(test)]
+mod overlap_test;
 mod pager;
 mod replan;
 #[cfg(test)]
@@ -46,9 +55,16 @@ mod shelf;
 pub(crate) mod split_ar;
 #[cfg(test)]
 mod split_ar_test;
+mod states;
+#[cfg(test)]
+mod states_test;
 mod timing;
+mod waves;
+#[cfg(test)]
+mod waves_test;
 
 pub(crate) use l2::replay_chunks_for;
+pub use sample::{Cutter, stage_rows};
 
 pub(crate) struct Runner<D: Device> {
     pub(crate) ctx: &'static D,
@@ -131,6 +147,7 @@ pub(crate) struct Runner<D: Device> {
     pub(crate) tap_stage: crate::tap_stage::TapStage<D>,
     /// Reusable pinned host staging buffer for discrete GPU H2D/D2H transfers.
     pub(crate) io_stage: RefCell<io_stage::IoStage<D>>,
+    loans: tessera_run::lend::Loans<crate::kv::Pinned<D>>,
     /// The token samplers, opened on first use.
     sampler: sample::Samplers<D>,
     /// On-device KV shifter, or `Some(None)` if unavailable.
@@ -229,12 +246,14 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             stash: crate::frame::FrameStash::default(),
             tap_stage: crate::tap_stage::TapStage::default(),
             io_stage: RefCell::new(io_stage::IoStage::new(ctx)),
+            loans: Default::default(),
             sampler: sample::Samplers::default(),
             kv_shift: None,
             knobs: Knobs::default(),
             chip: ctx.platform().arch.clone(),
             swaps: 0,
         };
+        runner.sync_state_knobs();
         runner.replan(&plan)?;
         Ok(runner)
     }
@@ -246,14 +265,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     /// Device address of the first element of `slot`.
     fn slot_ptr(&self, slot: Slot) -> u64 {
         self.buffer(slot).device_ptr() + slot.at(0) as u64
-    }
-
-    fn bound_ptrs(&self) -> Vec<u64> {
-        self.base
-            .held
-            .bound()
-            .map(|b| device_buf::<D>(b).device_ptr())
-            .collect()
     }
 
     fn fire(
@@ -349,18 +360,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if self.gated.replace(0) > 0 {
             self.ctx.release();
         }
-    }
-
-    /// Drains the device stream.
-    pub(crate) fn finish_ctx(&self) -> Result<(), Error> {
-        self.fence.check_access(self.ctx)?;
-        self.ctx.finish()?;
-        if self.ctx.thread_local_queue() {
-            self.fence.sync(self.ctx)?;
-        }
-        self.fence.clear();
-        self.note_pager_sync(true);
-        Ok(())
     }
 
     /// Whether any step in `steps` has active `TS_MARK()` calls.
@@ -550,6 +549,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if !self.pager.as_ref().is_some_and(stages) {
             order.retain(|(_, i, _)| i.is_some());
         }
+        let cuts = self.regroup(&steps, &mut order);
         let ordered: Vec<&Step> = order.iter().map(|(.., s)| *s).collect();
         let turns = self.pager.as_ref().is_some_and(Pager::turns);
         let grid_ref = sums.as_deref().map(|g| g as &dyn Sum);
@@ -567,6 +567,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             false => LaneSync::default(),
         };
         let mut waves = Waves::new(&self.base.plan, self.ctx.has_barriers() && !sync.active);
+        let mut early = self.early(&ordered, &cuts);
+        waves.cut(cuts);
         let stamps = stamped.then_some(self.stamps.as_ref()).flatten();
         let len = steps.len();
         if let Some(st) = stamps {
@@ -578,6 +580,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         let mut direct = fuse_ar::plan_direct(self, &order, &sync, &split, grid_ref)?;
         let bar = |ok: bool| if ok { self.ctx.barrier() } else { Ok(()) };
+        let overlap = waves.active() && self.overlap();
         let run = (|| -> Result<(), Capture> {
             let mut exec = split_ar::StepCtx {
                 runner: self,
@@ -589,6 +592,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 waves: &mut waves,
                 stamps,
                 len,
+                overlap,
             };
             let mut at = 0usize;
             while at < order.len() {
@@ -603,6 +607,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     at += 1;
                     continue;
                 };
+                self.read_early(&mut early, exec.waves, &ordered, at)?;
                 let advance = exec.run_step(at, i, sums.as_deref_mut())?;
                 for d in 0..advance {
                     sync.after(self.ctx, at + d, lane)?;
@@ -615,11 +620,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             }
             Ok(())
         })();
-        let end = waves.active().then(|| {
-            let b = self.ctx.barrier();
-            self.ctx.set_concurrent(false);
-            b
-        });
+        let end = waves.active().then(|| self.close_waves());
         if sync.active {
             self.ctx.set_lane(0);
         }
@@ -696,6 +697,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         self.write_staged(slot, src, None)
     }
 
+    fn lend(&mut self, shape: &[usize]) -> Option<Tensor> {
+        self.lend_floats(shape)
+    }
+
     fn write_at(&mut self, slot: Slot, offset: usize, bytes: &[u8]) -> Result<(), Error> {
         self.write_at_staged(slot, offset, bytes, None)
     }
@@ -723,8 +728,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
 
     fn knobs(&mut self, knobs: &Knobs, chip: &str) {
         if self.knobs != *knobs || self.chip != chip {
-            self.knobs = knobs.clone();
-            self.chip = chip.to_owned();
+            (self.knobs, self.chip) = (knobs.clone(), chip.to_owned());
+            self.sync_state_knobs();
             self.drop_graphs();
         }
     }
@@ -816,6 +821,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     }
     fn can_screen_rows(&mut self, rows: usize, vocab: usize) -> bool {
         self.can_screen_draws(rows, vocab)
+    }
+    fn row_cut(&mut self) -> Option<&mut dyn RowCut> {
+        self.row_reads()
+    }
+    fn ahead(&mut self) -> Option<&mut dyn Ahead> {
+        Some(self)
     }
 
     fn sample_rows(

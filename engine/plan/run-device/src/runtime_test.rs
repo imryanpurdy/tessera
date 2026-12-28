@@ -883,3 +883,50 @@ fn pager_runner_coherence() {
     );
     assert!(peer.base.reserved_bytes() >= 128);
 }
+
+#[test]
+fn d2d_snap_batch() {
+    let (_g, ctx) = lock_ctx();
+    let (n, sz) = (64usize, 256usize);
+    let mut plan = make_plan(vec![sz; n], vec![]);
+    plan.kept = (0..n)
+        .map(|i| (i as u32, Slot::floats(i as u32, 64)))
+        .collect();
+    plan.kept_info = vec![kept_info(1, 1, 64, 0); n];
+    for (chip, knob, want_batches) in [
+        ("0xe223", "state_snaps:batch_d2d=0", 0usize),
+        ("sm_90", "state_snaps:batch_d2d=1", 0),
+        ("0xe223", "", 2),
+    ] {
+        ctx.reset();
+        ctx.state().chip = chip;
+        let mut r = open_runner(plan.clone(), false);
+        if !knob.is_empty() {
+            let mut knobs = tessera_lower::Knobs::default();
+            knobs.parse(knob).unwrap();
+            r.knobs(&knobs, chip);
+        }
+        for i in 0..n {
+            let pay = vec![(i as u8).wrapping_mul(17).wrapping_add(3); sz];
+            r.held_mut().upload_at(plan.kept[i].1, 0, &pay).unwrap();
+        }
+        assert!(r.copy_state(0, 0, true).unwrap());
+        for i in 0..n {
+            r.held_mut()
+                .upload_at(plan.kept[i].1, 0, &vec![0u8; sz])
+                .unwrap();
+        }
+        assert!(r.restore_state(0, 0, 0).unwrap());
+        let batches = ctx
+            .state()
+            .events
+            .iter()
+            .filter(|e| e.as_str() == "d2d_batch:64")
+            .count();
+        assert_eq!(batches, want_batches, "chip={chip} {knob}");
+        for i in 0..n {
+            let want = vec![(i as u8).wrapping_mul(17).wrapping_add(3); sz];
+            assert_eq!(held(&*r, plan.kept[i].1, 0), want);
+        }
+    }
+}

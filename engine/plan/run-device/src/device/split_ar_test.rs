@@ -1,9 +1,11 @@
 use super::{Runner, replay_test::*};
 use crate::tiny_test::{TinyDevice, make_plan, step_of};
 use tessera_engine_settings::Settings;
+use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::kernels::{AllGather, GatherRows, Map, MapStage, ReduceScatter};
-use tessera_lower::{KernelRef, Slot, Step, form::F32_FORM};
+use tessera_lower::{KernelRef, Slot, Step};
 use tessera_mem::DType;
+use tessera_run::{GatherOp, SharedSum};
 use tessera_steps::hazard::COMM_LANE as C;
 
 const W: DType = DType::F32;
@@ -132,4 +134,61 @@ fn split_collective_overlap() {
     let ev = ctx.state().events.clone();
     assert!(ev.iter().any(|x| x.starts_with("record:0:")));
     assert!(ev.iter().any(|x| x.starts_with("wait:1:")));
+}
+
+#[test]
+fn split_gather_overlap() {
+    let (_guard, ctx) = lanes_ctx();
+    let (part, total) = (4 * 640, 4 * 2560);
+    let lens = [part, part, total, part, total];
+    let [x, own, all, other, out] = [0, 1, 2, 3, 4].map(|i| Slot {
+        form: BF16_FORM,
+        ..Slot::floats(i, lens[i as usize])
+    });
+    let run = |widths: Vec<usize>, split| {
+        let gather = KernelRef::new(AllGather {
+            len: total,
+            rows: 4,
+            wire: DType::Bf16,
+            bf16: true,
+            widths,
+        });
+        let steps = vec![
+            step_of(0, ol("query"), vec![x], own),
+            step_of(C, gather, vec![own], all),
+            step_of(0, ol("keys"), vec![x], other),
+            step_of(0, ol("use"), vec![all, other], out),
+        ];
+        let mut plan = make_plan(lens.map(|len| len * 2).to_vec(), steps);
+        (plan.rank, plan.ranks) = (1, 4);
+        let r = Runner::<TinyDevice>::new(plan, &Settings::default()).unwrap();
+        let mut sum = SplitMockSum::new(ctx);
+        sum.allow_gr_split = split;
+        sum.run(&r, 4);
+        (sum, r.slot_ptr(own))
+    };
+    // The keys launch runs between the send and its wait.
+    for widths in [Vec::new(), vec![640; 4]] {
+        let (sum, from) = run(widths, true);
+        assert_eq!(sum.events, [("ag_send", 0, from), ("ag_wait", 0, from)]);
+        assert_eq!(sum.phases, [1, 2].map(|before| (before, vec![640; 4])));
+    }
+    let (sum, from) = run(Vec::new(), false);
+    assert_eq!(sum.events, [("gather_bf16", C, from)]);
+    assert!(sum.phases.is_empty());
+    // A shared grid must forward both phases.
+    let grid = Box::new(SplitMockSum::new(ctx));
+    let [mut shared, _] = SharedSum::share::<2>(grid);
+    let op = GatherOp {
+        from,
+        to: from,
+        part,
+        total,
+        widths: &[640; 4],
+        rows: 4,
+        wire: DType::Bf16,
+        bf16: true,
+    };
+    assert!(shared.supports_split_gather(op));
+    assert!(shared.gather_send(op).unwrap() && shared.gather_wait(op).unwrap());
 }

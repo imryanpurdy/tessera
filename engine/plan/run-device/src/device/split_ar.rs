@@ -265,6 +265,8 @@ pub(super) fn plan_split<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     if turns {
         return SplitPlan::default();
     }
+    // Overlapped captures only wait right before a lane-0 launch.
+    let strict = runner.overlap();
     let mut plan = SplitPlan::default();
     let mut at = 0usize;
     while at < order.len() {
@@ -281,10 +283,10 @@ pub(super) fn plan_split<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
             continue;
         };
         let join = scan_join(runner, order, at + 1, comm);
-        if join > at + 1 {
-            let before_ok = join < order.len()
-                && matches!(order[join], (_, Some(_), js) if js.lane == 0 || js.lane == COMM_LANE)
-                && !plan.waits.contains_key(&join);
+        let waits = |lane| lane == 0 || (lane == COMM_LANE && !strict);
+        let before_ok = matches!(order.get(join), Some((_, Some(_), js)) if waits(js.lane))
+            && !plan.waits.contains_key(&join);
+        if join > at + 1 && (before_ok || !strict) {
             plan.sends.insert(at, kind);
             if before_ok {
                 plan.waits.insert(join, at);
@@ -451,9 +453,23 @@ pub(super) struct StepCtx<'a, D: Device> {
     pub(super) waves: &'a mut tessera_steps::hazard::Waves,
     pub(super) stamps: Option<&'a Stamps<D>>,
     pub(super) len: usize,
+    /// Whether launches overlap unless `in_order` runs them.
+    pub(super) overlap: bool,
 }
 
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> StepCtx<'_, D> {
+    /// Runs `f` in order, as a grid may launch twice.
+    fn in_order<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        if self.overlap {
+            self.runner.ctx.set_concurrent(false);
+        }
+        let ran = f(self);
+        if self.overlap {
+            self.runner.ctx.set_concurrent(true);
+        }
+        ran
+    }
+
     fn emit_wait(
         &mut self,
         send_at: usize,
@@ -466,15 +482,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> StepCtx<'_, D> {
             st.emit(self.runner.ctx, send_rel, marks::LANE_BEGIN)?;
         }
         grid.set_pdl(self.runner.launching.pdl && self.runner.overlaps);
-        let fused = run_wait(
-            self.runner,
-            self.order,
-            self.sync,
-            self.split,
-            self.direct,
-            (send_at, at, allow_fuse),
-            grid,
-        )?;
+        let fused = self.in_order(|s| {
+            let sites = (send_at, at, allow_fuse);
+            run_wait(s.runner, s.order, s.sync, s.split, s.direct, sites, grid)
+        })?;
         if let Some(st) = self.stamps {
             let mode = if self.sync.active {
                 marks::LANE_END
@@ -519,20 +530,16 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> StepCtx<'_, D> {
                 && let Some(grid) = sums.as_deref_mut()
             {
                 grid.set_pdl(self.runner.launching.pdl && self.runner.overlaps);
-                run_send(self.runner, self.order, self.split, self.direct, at, grid)?;
+                self.in_order(|s| run_send(s.runner, s.order, s.split, s.direct, at, grid))?;
             } else if step.kernel.crosses()
                 && let Some(grid) = sums.as_deref_mut()
             {
                 grid.set_pdl(self.runner.launching.pdl && self.runner.overlaps);
-                fused_next = super::fuse_ar::run_cross(
-                    self.runner,
-                    self.order,
-                    self.sync,
-                    self.split,
-                    self.direct,
-                    at,
-                    grid,
-                )?;
+                fused_next = self.in_order(|s| {
+                    super::fuse_ar::run_cross(
+                        s.runner, s.order, s.sync, s.split, s.direct, at, grid,
+                    )
+                })?;
             } else {
                 let subst = self.direct.write_subst(at);
                 for (k, launch) in self.runner.base.launches(i)?.iter().enumerate() {

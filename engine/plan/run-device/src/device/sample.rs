@@ -1,7 +1,9 @@
 //! Draws and verify redraws from device logits.
 
 use super::Runner;
+mod cut;
 mod screened;
+pub use cut::{Cutter, stage_rows};
 pub(super) use screened::Samplers;
 use screened::ScreenedHead;
 

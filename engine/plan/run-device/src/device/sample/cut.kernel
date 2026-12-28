@@ -1,0 +1,136 @@
+// Keeps each logits row's best entries for the host sampler.
+
+// One group reads a row twice: bar, then ids.
+
+// An ask is a row, `keep` and `drop`.
+
+// Answers hold a count, the bar, ids and logits.
+
+#define CUT_LANES 512u
+#define CUT_TEAMS 32u
+#define CUT_WIDTH 16u
+#define CUT_BLOCK 128u
+#define CUT_ROOM 4096u
+#define CUT_WORDS (2u + 2u * CUT_ROOM)
+#define CUT_NONE ((int)0x80000000)
+#define CUT_TOP 0x7fffffff
+#define CUT_FEW 0xffffffffu
+
+// Signed order is `total_cmp`. Not finite is lowest.
+static inline int cut_key(uint u) {
+    int flip = (int)((uint)(as_int(u) >> 31) >> 1);
+    return (u & 0x7f800000u) == 0x7f800000u ? CUT_NONE : (as_int(u) ^ flip);
+}
+
+// The logit's bits of a finite key.
+static inline uint cut_bits(int key) {
+    return as_uint(key) ^ ((uint)(key >> 31) >> 1);
+}
+
+static inline int cut_max8(uint8 v) {
+    int a = max(cut_key(v.s0), cut_key(v.s1));
+    int b = max(cut_key(v.s2), cut_key(v.s3));
+    int c = max(cut_key(v.s4), cut_key(v.s5));
+    int d = max(cut_key(v.s6), cut_key(v.s7));
+    return max(max(a, b), max(c, d));
+}
+
+// Appends an id and bits. Past the room only counts.
+static inline void cut_put(uint u, uint id, int bar, volatile local uint *found, global uint *to) {
+    if (cut_key(u) >= bar) {
+        uint at = atomic_inc(found);
+        if (at < CUT_ROOM) {
+            to[2u + 2u * at] = id;
+            to[3u + 2u * at] = u;
+        }
+    }
+}
+
+__attribute__((reqd_work_group_size(CUT_LANES, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void intel_row_cut_f32(
+    const global uint *logits,
+    const global uint *asks,
+    global uint *out,
+    uint vocab)
+{
+    local int tops[CUT_LANES];
+    volatile local uint found;
+    volatile local int kept;
+    volatile local int best;
+
+    uint which = (uint)get_group_id(0);
+    uint team = get_sub_group_id();
+    uint lane = team * CUT_WIDTH + get_sub_group_local_id();
+    uint keep = asks[3u * which + 1u];
+    uint drop = asks[3u * which + 2u];
+    const global uint *row = logits + (ulong)asks[3u * which] * vocab;
+    global uint *to = out + which * CUT_WORDS;
+    uint blocks = vocab / CUT_BLOCK;
+    uint whole = blocks * CUT_BLOCK;
+    if (lane == 0u) {
+        found = 0u;
+        kept = CUT_TOP;
+        best = CUT_NONE;
+    }
+
+    // Each lane's best key over its own logits.
+    int top = CUT_NONE;
+    for (uint b = team; b < blocks; b += CUT_TEAMS) {
+        top = max(top, cut_max8(intel_sub_group_block_read8(row + b * CUT_BLOCK)));
+    }
+    if (whole + lane < vocab) {
+        top = max(top, cut_key(row[whole + lane]));
+    }
+    tops[lane] = top;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // Find the best of these, and the `keep`-th best.
+    uint above = 0u;
+    for (uint j = 0u; j < CUT_LANES; j++) {
+        above += (uint)(tops[j] > top);
+    }
+    int least = sub_group_reduce_min(above < keep ? top : CUT_TOP);
+    int most = sub_group_reduce_max(top);
+    if (get_sub_group_local_id() == 0u) {
+        atomic_min(&kept, least);
+        atomic_max(&best, most);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    // The bar is the higher of `keep`'s and `drop`'s.
+    int bar = keep == 0u ? CUT_NONE : kept;
+    if (drop < 0x7f800000u) {
+        float under = as_float(cut_bits(best)) - as_float(drop);
+        bar = max(bar, cut_key(as_uint(under)));
+    }
+    if (bar == CUT_NONE) {
+        // Every logit would pass.
+        if (lane == 0u) {
+            to[0] = CUT_FEW;
+        }
+        return;
+    }
+
+    for (uint b = team; b < blocks; b += CUT_TEAMS) {
+        uint8 v = intel_sub_group_block_read8(row + b * CUT_BLOCK);
+        if (cut_max8(v) >= bar) {
+            uint id = b * CUT_BLOCK + get_sub_group_local_id();
+            cut_put(v.s0, id, bar, &found, to);
+            cut_put(v.s1, id + 16u, bar, &found, to);
+            cut_put(v.s2, id + 32u, bar, &found, to);
+            cut_put(v.s3, id + 48u, bar, &found, to);
+            cut_put(v.s4, id + 64u, bar, &found, to);
+            cut_put(v.s5, id + 80u, bar, &found, to);
+            cut_put(v.s6, id + 96u, bar, &found, to);
+            cut_put(v.s7, id + 112u, bar, &found, to);
+        }
+    }
+    if (whole + lane < vocab) {
+        cut_put(row[whole + lane], whole + lane, bar, &found, to);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane == 0u) {
+        to[0] = found;
+        to[1] = cut_bits(bar);
+    }
+}

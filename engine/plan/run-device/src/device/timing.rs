@@ -44,10 +44,7 @@ impl<D: Device> Runner<D> {
     }
 
     pub(super) fn has_override(&self, step: usize) -> bool {
-        let Some(files) = self.overrides.as_ref() else {
-            return false;
-        };
-        let Some(&idx) = self.uses.get(step) else {
+        let Some((files, &idx)) = self.overrides.as_ref().zip(self.uses.get(step)) else {
             return false;
         };
         let entry = &self.entries[idx].0;
@@ -293,6 +290,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     /// Opens the gate, then reads stamps. Errors discard stamps.
     pub(super) fn opened<T>(&self, done: Result<T, Error>) -> Result<(T, Vec<f64>), Error> {
         self.open();
+        self.base.notify_submitted();
         match done {
             Ok(done) => Ok((done, self.ctx.stamps()?)),
             Err(e) => {
@@ -365,6 +363,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     ) -> Result<Option<f64>, Error> {
         if !wait || !timed {
             work(self)?;
+            self.base.notify_submitted();
             return if wait { self.finish_active() } else { Ok(None) };
         }
         self.close()?;
@@ -482,7 +481,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if self.evicted.is_empty() && self.retired.is_empty() {
             return Ok(());
         }
-        self.drain_ctx()?;
+        self.drain_evicted()?;
         // Drop graphs before freeing buffers their captures referenced.
         self.evicted.clear();
         self.retired.clear();
@@ -774,10 +773,13 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         let mut freed = false;
         loop {
+            self.ctx
+                .overlap_captures(!profiled && self.overlap_in(steps));
             let captured = self.ctx.capture_l2(l2, || {
                 let cap = if cross { sums.as_deref_mut() } else { None };
                 self.launch_all(steps.clone(), cap, profiled)
             });
+            self.ctx.overlap_captures(false);
             match captured {
                 Err(Capture::Err(e)) if !freed && self.has_reclaimable() && is_alloc_oom(&e) => {
                     eprintln!("warning: graph capture out of memory, freeing cached graphs: {e}");
@@ -938,11 +940,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     #[cfg(test)]
     pub(crate) fn set_resident_grid(
         &mut self,
-        step: usize,
-        grid: Option<Box<dyn tessera_run::grid::Grid>>,
+        s: usize,
+        g: Option<Box<dyn tessera_run::grid::Grid>>,
     ) {
-        self.resident[step] = grid.is_some();
-        *self.grid.get_mut() = grid;
+        (self.resident[s], *self.grid.get_mut()) = (g.is_some(), g);
     }
 
     /// Times `TS_MARK()` gaps for `step` on CUDA devices.

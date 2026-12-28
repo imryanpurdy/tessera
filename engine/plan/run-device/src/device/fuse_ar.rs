@@ -10,10 +10,11 @@ use tessera_lower::kernels::{AllReduce, GatherRows};
 use tessera_lower::{Arg, Extent, Slot, Step};
 use tessera_run::fuse::{
     HC_POST, check_add_norm, check_hc_post, check_map_norm_with, check_narrow_add_norm,
-    check_narrow_step, io_bf16, rs_aligned, slot_dead_after, slot_overlaps, slot_same, wire,
+    check_narrow_step, check_wide, io_bf16, rs_aligned, slot_dead_after, slot_overlaps, slot_same,
+    wire,
 };
 use tessera_run::rank::Sum;
-use tessera_run::{AddNorm, Error, HcPostSum};
+use tessera_run::{AddNorm, Error, HcPostSum, WideSum};
 
 fn all_reduce_at<'a>(order: &[(usize, Option<usize>, &'a Step)], at: usize) -> Option<&'a Step> {
     let (_, Some(_), step) = order[at] else {
@@ -97,6 +98,16 @@ pub(super) fn run_cross<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
             args.from = p;
         }
         if grid.sum_hc_post(args)? {
+            return Ok(Some((1, next_rel)));
+        }
+    }
+    let next_free = !sync.has_wait(at + 1) && direct.write_subst(at + 1).is_none();
+    let wide = next_free
+        .then(|| match_wide(runner, order, at))
+        .transpose()?;
+    if let Some((next_rel, mut args)) = wide.flatten() {
+        args.from = direct.ar_from(at).unwrap_or(args.from);
+        if grid.sum_wide(args)? {
             return Ok(Some((1, next_rel)));
         }
     }
@@ -494,4 +505,30 @@ pub(super) fn match_hc_post<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     };
     let ptr = |s: Slot| runner.slot_ptr(s);
     Ok(check_hc_post(&runner.base.plan, step, next_i, next, &vals, ptr).map(|a| (next_rel, a)))
+}
+
+/// Matches an `AllReduce` followed by an Intel wide-residual step.
+fn match_wide<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
+    runner: &Runner<D>,
+    order: &[(usize, Option<usize>, &Step)],
+    at: usize,
+) -> Result<Option<(usize, WideSum)>, Error> {
+    let Some(step) = all_reduce_at(order, at) else {
+        return Ok(None);
+    };
+    let Some(&(next_rel, Some(next_i), next)) = order.get(at + 1) else {
+        return Ok(None);
+    };
+    // The planner kept the sum's input alive only for these.
+    if !runner.base.plan.joins.contains(&next.kernel.name())
+        || !fusable_next(runner, step, next, next_i, false)
+    {
+        return Ok(None);
+    }
+    let Some(vals) = single_u32s(runner, next_i)? else {
+        return Ok(None);
+    };
+    let ptr = |s: Slot| runner.slot_ptr(s);
+    let found = check_wide(&runner.base.plan, step, (next_i, next), &vals, ptr);
+    Ok(found.map(|a| (next_rel, a)))
 }
