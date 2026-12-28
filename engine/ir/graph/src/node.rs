@@ -796,4 +796,6 @@ pub enum Role {
     FramePositions,
     /// Per-slot KV logit bias `[Seqs, FrameContext, TotalBiasKvHeads]`.
     SlotBias,
+    /// This rank's own columns of `Logits`.
+    OwnLogits,
 }

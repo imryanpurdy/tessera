@@ -21,6 +21,15 @@ enum Need {
 
 /// Step `entry` with a `Picks` port. Outputs hold those rows.
 pub fn trim(g: &Graph, entry: usize) -> Result<Graph, VerifyError> {
+    trim_as(g, entry, false)
+}
+
+/// As `trim`, but taps read all-rows copies.
+pub fn trim_taps_apart(g: &Graph, entry: usize) -> Result<Graph, VerifyError> {
+    trim_as(g, entry, true)
+}
+
+fn trim_as(g: &Graph, entry: usize, apart: bool) -> Result<Graph, VerifyError> {
     let top = |message: String| VerifyError {
         node: None,
         error: ErrorKind::Shape.err(message),
@@ -30,7 +39,25 @@ pub fn trim(g: &Graph, entry: usize) -> Result<Graph, VerifyError> {
     let (Some(rows), true) = (rows, step) else {
         return Err(top(format!("entry {entry} is not a step over rows")));
     };
-    let need = needs(g, entry);
+    let wide = needs(g, entry, Need::All);
+    let need = match apart {
+        true => needs(g, entry, Need::Picked),
+        false => wide.clone(),
+    };
+    // Row-wide for the taps alone: these get an all-rows copy.
+    let mut twin: Vec<bool> = (0..g.nodes.len())
+        .map(|i| wide[i] == Need::All && need[i] != Need::All)
+        .collect();
+    if twin
+        .iter()
+        .zip(&g.nodes)
+        .any(|(t, n)| *t && matches!(n.op, Op::Input { .. }))
+    {
+        return Err(top(
+            "a tap reads an input that the picked rows narrow".into()
+        ));
+    }
+    twin_gates(g, &mut twin);
     let mut anchors = vec![None; g.nodes.len()];
     for (i, n) in g.nodes.iter().enumerate() {
         if need[i] != Need::Picked {
@@ -54,7 +81,7 @@ pub fn trim(g: &Graph, entry: usize) -> Result<Graph, VerifyError> {
             earliest(&mut anchors[at], g.nodes.len());
         }
     }
-    let mut out = rebuild(g, entry, &need, &anchors);
+    let (mut out, copy) = rebuild(g, entry, &need, &anchors, &twin);
     // A layer with picked rows splits apart. Models read picks.
     let regions = std::mem::take(&mut out.regions);
     for (r, was) in regions.into_iter().zip(&g.regions) {
@@ -65,6 +92,7 @@ pub fn trim(g: &Graph, entry: usize) -> Result<Graph, VerifyError> {
             out.regions.push(r);
         }
     }
+    twin_regions(g, &mut out, &copy);
     if !out.dims.iter().any(|d| d.name == Picks) {
         out.dims.push(Dim {
             name: Picks,
@@ -74,6 +102,21 @@ pub fn trim(g: &Graph, entry: usize) -> Result<Graph, VerifyError> {
     retype(&mut out)?;
     verify(&out)?;
     Ok(out)
+}
+
+/// Copies read copies of rowless values, so rules fuse both.
+fn twin_gates(g: &Graph, twin: &mut [bool]) {
+    for i in (0..g.nodes.len()).rev() {
+        if !twin[i] {
+            continue;
+        }
+        for a in &g.nodes[i].args {
+            let n = g.node(*a);
+            let made = matches!(n.op, Op::Row(_) | Op::Cast(_) | Op::View(_));
+            let rowless = !n.ty.shape.0.iter().any(|e| mentions(e, Rows));
+            twin[a.0 as usize] |= made && rowless;
+        }
+    }
 }
 
 /// A named region whose nodes all moved to picked rows.
@@ -105,10 +148,10 @@ fn gathers(g: &Graph, need: &[Need], i: usize, j: usize) -> bool {
 }
 
 /// Each node's need, with regions and gathers kept whole.
-fn needs(g: &Graph, entry: usize) -> Vec<Need> {
+fn needs(g: &Graph, entry: usize, taps: Need) -> Vec<Need> {
     let mut forced = vec![false; g.nodes.len()];
     loop {
-        let need = sweep(g, entry, &forced);
+        let need = sweep(g, entry, &forced, taps);
         let mut more = false;
         for r in g.regions.iter().filter(|r| r.kind.block()) {
             let span = r.start.0 as usize..r.end.0 as usize;
@@ -136,7 +179,7 @@ fn needs(g: &Graph, entry: usize) -> Vec<Need> {
 }
 
 /// One pass from the outputs back to the inputs.
-fn sweep(g: &Graph, entry: usize, forced: &[bool]) -> Vec<Need> {
+fn sweep(g: &Graph, entry: usize, forced: &[bool], taps: Need) -> Vec<Need> {
     let mut need = vec![Need::Unused; g.nodes.len()];
     for (i, n) in g.nodes.iter().enumerate() {
         if forced[i] || n.op.keeps() {
@@ -145,10 +188,10 @@ fn sweep(g: &Graph, entry: usize, forced: &[bool]) -> Vec<Need> {
     }
     for (e, en) in g.entries.iter().enumerate() {
         for o in &en.outputs {
-            let want = if e == entry && o.role != Role::Taps {
-                Need::Picked
-            } else {
-                Need::All
+            let want = match (e == entry, o.role == Role::Taps) {
+                (true, false) => Need::Picked,
+                (true, true) => taps,
+                (false, _) => Need::All,
             };
             let at = &mut need[o.node.0 as usize];
             *at = (*at).max(want);
@@ -254,7 +297,13 @@ fn renamed(e: &DimExpr) -> DimExpr {
 }
 
 /// The nodes again, with each gather before `anchors` names.
-fn rebuild(g: &Graph, entry: usize, need: &[Need], anchors: &[Option<usize>]) -> Graph {
+fn rebuild(
+    g: &Graph,
+    entry: usize,
+    need: &[Need],
+    anchors: &[Option<usize>],
+    twin: &[bool],
+) -> (Graph, Vec<Option<NodeId>>) {
     let mut out = g.clone();
     out.nodes.clear();
     for (i, n) in g.nodes.iter().enumerate() {
@@ -275,6 +324,8 @@ fn rebuild(g: &Graph, entry: usize, need: &[Need], anchors: &[Option<usize>]) ->
         }
     }
     let mut map: Vec<NodeId> = Vec::with_capacity(g.nodes.len());
+    let mut copy: Vec<Option<NodeId>> = vec![None; g.nodes.len()];
+    let last_twin = twin.iter().rposition(|t| *t);
     let mut gathered: Vec<Option<NodeId>> = vec![None; g.nodes.len()];
     let mut picks = None;
     let ahead = early(g, anchors);
@@ -309,25 +360,88 @@ fn rebuild(g: &Graph, entry: usize, need: &[Need], anchors: &[Option<usize>]) ->
         let id = push(&mut out, op, args);
         out.nodes[id.0 as usize].numerics = n.numerics;
         map.push(id);
+        // Copies follow the last node they stand for.
+        if Some(i) == last_twin {
+            for (t, tn) in g.nodes.iter().enumerate().take(i + 1) {
+                if !twin[t] {
+                    continue;
+                }
+                let args = tn.args.iter().map(|a| {
+                    let a = a.0 as usize;
+                    copy[a].unwrap_or(map[a])
+                });
+                let id = push(&mut out, tn.op.clone(), args.collect());
+                out.nodes[id.0 as usize].numerics = tn.numerics;
+                copy[t] = Some(id);
+            }
+        }
     }
+    // Taps read copies. So do regions that hand taps on.
+    let tapped: Vec<usize> = g.entries[entry]
+        .outputs
+        .iter()
+        .filter(|o| o.role == Role::Taps)
+        .map(|o| o.node.0 as usize)
+        .collect();
+    let wide = |was: usize| copy[was].filter(|_| tapped.contains(&was));
     for (e, en) in out.entries.iter_mut().enumerate() {
         for o in &mut en.outputs {
             let was = o.node.0 as usize;
-            o.node = gathered[was]
-                .filter(|_| e == entry && o.role != Role::Taps)
-                .unwrap_or(map[was]);
+            o.node = match (e == entry, o.role == Role::Taps) {
+                (true, true) => wide(was).unwrap_or(map[was]),
+                (true, false) => gathered[was].unwrap_or(map[was]),
+                (false, _) => map[was],
+            };
         }
     }
     for r in &mut out.regions {
         r.start = map[r.start.0 as usize];
         r.end = NodeId(map[r.end.0 as usize - 1].0 + 1);
-        r.outputs.iter_mut().for_each(|o| *o = map[o.0 as usize]);
+        for o in &mut r.outputs {
+            let was = o.0 as usize;
+            *o = wide(was)
+                .filter(|c| r.start <= *c && *c < r.end)
+                .unwrap_or(map[was]);
+        }
     }
     for k in 0..out.regions.len() {
         let (start, end) = (out.regions[k].start, out.regions[k].end);
         out.regions[k].inputs = out.reads(start, end);
     }
-    out
+    (out, copy)
+}
+
+/// Gives copied blocks and layers a region over their copies.
+fn twin_regions(g: &Graph, out: &mut Graph, copy: &[Option<NodeId>]) {
+    let mut added = Vec::new();
+    for r in &g.regions {
+        let span = r.start.0 as usize..r.end.0 as usize;
+        let mut made = copy[span.clone()].iter().flatten().copied();
+        let whole = copy[span].iter().all(Option::is_some);
+        let layer = r.kind == Composite::Layer;
+        let Some(first) = made.next().filter(|_| layer || r.kind.block() && whole) else {
+            continue;
+        };
+        let end = NodeId(made.last().unwrap_or(first).0 + 1);
+        let outputs = r.outputs.iter().filter_map(|o| copy[o.0 as usize]);
+        let outputs = outputs.collect();
+        added.push(Region::new(
+            r.kind,
+            [first, end],
+            out.reads(first, end),
+            outputs,
+        ));
+    }
+    // Inner regions precede outer ones.
+    for twin in added {
+        let holds = |r: &Region| r.start <= twin.start && twin.end <= r.end;
+        let at = out
+            .regions
+            .iter()
+            .position(holds)
+            .unwrap_or(out.regions.len());
+        out.regions.insert(at, twin);
+    }
 }
 
 /// Where picks go: before a model region that gathers.
