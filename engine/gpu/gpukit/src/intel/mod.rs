@@ -6,6 +6,9 @@ mod ahead_test;
 mod cards;
 #[cfg(test)]
 mod cards_test;
+mod memory;
+#[cfg(test)]
+mod memory_test;
 mod ocloc;
 mod ze;
 
@@ -47,6 +50,7 @@ struct Queues {
     replayed: Vec<Arc<GraphData>>,
     stamps: cards::Readings,
     turns: ahead::Turns,
+    memory: memory::Memory,
 }
 
 impl Queues {
@@ -264,6 +268,7 @@ impl Context {
             replayed: Vec::new(),
             stamps: cards::Readings::default(),
             turns: ahead::Turns::default(),
+            memory: memory::Memory::default(),
         });
         Ok(Self(Arc::new(State {
             queues,
@@ -488,6 +493,8 @@ impl Device for Context {
             },
             "zeMemAllocDevice",
         )?;
+        let mut queues = state.queues.lock().unwrap_or_else(|e| e.into_inner());
+        queues.memory.add(ptr as u64, size.max(1));
         Ok(ptr as u64)
     }
 
@@ -497,6 +504,7 @@ impl Device for Context {
         drop(exports);
         let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
         if self.wait_queues(&mut queues).is_ok() {
+            queues.memory.remove(ptr);
             unsafe { (self.0.api.free)(self.0.context.raw(), ptr as *mut c_void) };
         }
     }
