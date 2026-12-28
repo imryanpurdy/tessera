@@ -1,7 +1,7 @@
 //! Checks Tekken v15 detection, rendering, and reply parsing.
 
 use crate::mistral5::Mistral5;
-use serde_json::{from_str, json};
+use serde_json::{Value, from_str, from_value, json};
 use std::fs;
 use tessera_chat::{Chat, Message, RenderOptions, Renderer, Signs};
 use tessera_testkit::Scratch;
@@ -45,8 +45,49 @@ fn mistral5_v15_chat() {
     let mut chat = Chat::from_config(&v15, "{}").unwrap();
     let controls = vec!["<s>".into(), "[INST]".into()];
     assert!(chat.template.as_mut().unwrap().mark_data(&controls));
-    let raw = r#"[THINK]T[/THINK][TOOL_CALLS]f[ARGS]{"a":1}[TOOL_CALLS]g[ARGS]{"b":2}</s>"#;
-    let p = chat.response.unwrap().parse(raw, true, false);
+    let raw = r#"[THINK]T[/THINK][TOOL_CALLS]f[ARGS]{"a":1}[TOOL_CALLS]g[ARGS]{"b":2}"#;
+    let parser = chat.response.unwrap();
+    // The end token never arrives as text, only its name.
+    let named = "Close it with </s> here.";
+    assert_eq!(parser.parse(named, true, false).content, named);
+    let p = parser.parse(raw, true, false);
     assert!(p.reasoning == "T" && p.content.is_empty() && p.tool_calls.len() == 2);
     assert_eq!(p.tool_calls[1].function.name, "g");
+}
+
+/// The reference encoder wrote all prompts except the `own` ones.
+#[test]
+fn reference_prompts() {
+    let cases: Value = from_str(include_str!("mistral5_test.json")).unwrap();
+    for (name, case) in cases.as_object().unwrap() {
+        let messages: Vec<Message> = from_value(case["messages"].clone()).unwrap();
+        let tools = case["tools"].as_array().cloned().unwrap_or_default();
+        let options = RenderOptions {
+            think: case["think"].as_bool(),
+            reasoning_effort: case["effort"].as_str(),
+            tools: &tools,
+            ..Default::default()
+        };
+        let text = Mistral5.render(&messages, &options, None).unwrap();
+        let got = json!({"text": text, "images": Mistral5.image_order(&messages)});
+        assert_eq!(got, case["want"], "{name}");
+    }
+}
+
+/// However a client spells arguments, the prompt has the model's.
+#[test]
+fn calls_return_as_written() {
+    let (own, tight) = (
+        r#"{"a": "x: 1, 2", "b": [1, 2.0]}"#,
+        r#"{"a":"x: 1, 2","b":[1,2.0]}"#,
+    );
+    let value: Value = from_str(own).unwrap();
+    for args in [json!(own), json!(tight), value] {
+        let call = json!({"function": {"name": "f", "arguments": args}});
+        let turn = json!([{"role": "assistant", "tool_calls": [call]}]);
+        let messages: Vec<Message> = from_value(turn).unwrap();
+        let text = Mistral5.render(&messages, &RenderOptions::default(), None);
+        let want = format!("[TOOL_CALLS]f[ARGS]{own}</s>");
+        assert!(text.unwrap().ends_with(&want), "{args}");
+    }
 }

@@ -54,6 +54,18 @@ fn open() -> Hf {
 }
 
 #[test]
+fn plainest_ids() {
+    let tok = open();
+    let ascii = tok.matching(str::is_ascii);
+    let picked = tok.plainest(ascii.len() + 3);
+    assert!(picked.is_sorted() && ascii.iter().all(|id| picked.contains(id)));
+    // Ten special ids and 128 ASCII bytes precede the others.
+    let others = picked.iter().filter(|id| !ascii.contains(id));
+    assert_eq!(others.collect::<Vec<_>>(), [&138, &139, &140]);
+    assert_eq!(tok.plainest(5), [0, 1, 2, 3, 4]);
+}
+
+#[test]
 fn tekken_specials_and_merges() {
     let tok = open();
     assert_eq!(tok.id("<unk>"), Some(0));
@@ -66,6 +78,7 @@ fn tekken_specials_and_merges() {
     assert_eq!(tok.encode("hello world").unwrap(), [10 + 259, 10 + 264]);
     assert_eq!(tok.encode("hellow").unwrap(), [10 + 259, 10 + 119]);
     assert_eq!(tok.encode("[INST]hello[/INST]").unwrap(), [3, 10 + 259, 4]);
+    assert_eq!(tok.encode_special("hello").unwrap(), [1, 10 + 259]);
     // Control specials drop on decode while non-control specials stay.
     assert_eq!(tok.decode(&[1, 10 + 259, 10 + 264, 2]), "hello world");
     assert_eq!(tok.decode(&[5, 10 + 259, 6]), "[THINK]hello[/THINK]");

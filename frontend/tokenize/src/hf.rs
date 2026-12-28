@@ -234,6 +234,17 @@ impl Hf {
         out
     }
 
+    /// `count` ids in order: ASCII texts first, then the lowest.
+    pub fn plainest(&self, count: usize) -> Vec<u32> {
+        let all = 0..self.0.get_vocab_size(true) as u32;
+        let ascii = |id: &u32| self.decode(&[*id]).is_ascii();
+        let (mut ids, others): (Vec<u32>, Vec<u32>) = all.partition(ascii);
+        ids.extend(others);
+        ids.truncate(count);
+        ids.sort_unstable();
+        ids
+    }
+
     /// The tokenizer as `tokenizer.json` text.
     pub fn json(&self) -> Result<String, Error> {
         self.0.to_string(false)

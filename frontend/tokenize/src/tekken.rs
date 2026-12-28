@@ -11,6 +11,8 @@ use std::path::Path;
 
 /// The Tekken tokenizer file name.
 pub(crate) const FILE: &str = "tekken.json";
+/// The token that starts every Tekken prompt.
+const START: &str = "<s>";
 
 #[derive(Deserialize)]
 struct TekkenFile {
@@ -41,6 +43,19 @@ struct TekkenSpecial {
     token_str: String,
     #[serde(default)]
     is_control: bool,
+}
+
+/// A post-processor that puts `token` before a text.
+fn starting(token: &TekkenSpecial) -> Value {
+    let name = &token.token_str;
+    let start = |kind: u32| json!({ "SpecialToken": { "id": name, "type_id": kind } });
+    let text = |id: &str, kind: u32| json!({ "Sequence": { "id": id, "type_id": kind } });
+    json!({
+        "type": "TemplateProcessing",
+        "single": [start(0), text("A", 0)],
+        "pair": [start(0), text("A", 0), start(1), text("B", 1)],
+        "special_tokens": { name: { "id": name, "ids": [token.rank], "tokens": [name] } },
+    })
 }
 
 /// Builds a `tokenizer.json` document from `dir/tekken.json`.
@@ -78,10 +93,8 @@ pub(crate) fn document(dir: &Path) -> Result<Value, Error> {
             "special": sp.is_control,
         }));
     }
-    Ok(bpe_document(
-        &ranks,
-        num_special,
-        &file.config.pattern,
-        added,
-    ))
+    let mut doc = bpe_document(&ranks, num_special, &file.config.pattern, added);
+    let start = file.special_tokens.iter().find(|t| t.token_str == START);
+    doc["post_processor"] = start.map_or(Value::Null, starting);
+    Ok(doc)
 }
