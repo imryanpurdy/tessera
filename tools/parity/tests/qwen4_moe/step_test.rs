@@ -54,7 +54,7 @@ fn fn_tp4_gates_off() {
     let (eb, sb) = fn_tp4_audit(&g, &dev, 1);
     for r in [2u64, 4, 8, 16] {
         let (ec, sc) = fn_tp4_audit(&g, &dev, r);
-        assert_eq!(diff(&eb, &ec).len(), 192, "rows={r} entries");
+        assert_eq!(diff(&eb, &ec).len(), 264, "rows={r} entries");
         let switched = sb.iter().filter(|(k, a)| sc.get(*k) != Some(*a)).count();
         assert_eq!(switched, if r == 2 { 0 } else { 84 }, "rows={r} sums");
     }

@@ -1,6 +1,9 @@
 //! Mistral 5 (NemoChonk) parity suite.
 
 mod cuda_plan_test;
+mod intel_plan_test;
+mod join_sums_test;
+mod joined_steps_test;
 
 use tessera_models::mistral5::{Config, Moe, program, stepper};
 use tessera_parity::{Spec, Stepper, stepped, suite};
