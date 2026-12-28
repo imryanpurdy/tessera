@@ -1,0 +1,101 @@
+// Shared Intel Xe2 OpenCL helpers for 3-HH delta rules.
+
+#ifndef INTEL_DELTA_COMMON
+#define INTEL_DELTA_COMMON
+
+#pragma OPENCL FP_CONTRACT OFF
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
+
+// Round-to-nearest-even conversion from FP32 to BF16 bits.
+static inline ushort idl_f2bf(float x) {
+    uint bits = as_uint(x);
+    uint rnd = (bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u;
+    uint nan = ((bits >> 16u) & 0x8000u) | 0x7fc0u;
+    return (ushort)(((bits & 0x7fffffffu) > 0x7f800000u) ? nan : rnd);
+}
+
+// Widens BF16 bits to FP32.
+static inline float idl_bf2f(ushort h) {
+    return as_float((uint)h << 16u);
+}
+
+// Rounds four FP32 lanes through BF16 when enabled.
+static inline float4 idl_bf_round4(float4 v, uint is_bf) {
+    if (!is_bf) {
+        return v;
+    }
+    return (float4)(
+        idl_bf2f(idl_f2bf(v.s0)),
+        idl_bf2f(idl_f2bf(v.s1)),
+        idl_bf2f(idl_f2bf(v.s2)),
+        idl_bf2f(idl_f2bf(v.s3)));
+}
+
+// Packs two FP32 values into one BF16 pair word.
+static inline uint idl_pack2_bf(float a, float b) {
+    return (uint)idl_f2bf(a) | ((uint)idl_f2bf(b) << 16u);
+}
+
+// Subgroup sum across all 16 lanes on Xe2.
+static inline float idl_sg_sum(float v) {
+    return sub_group_reduce_add(v);
+}
+
+// Runtime-flagged scalar load for F32 or BF16 global buffers.
+static inline float idl_ld1(global const void *p, ulong idx, uint is_bf) {
+    if (is_bf) {
+        return idl_bf2f(((global const ushort *)p)[idx]);
+    }
+    return ((global const float *)p)[idx];
+}
+
+// Runtime-flagged float4 load for F32 or BF16 global buffers.
+static inline float4 idl_ld4(global const void *p, ulong quad, uint is_bf) {
+    if (is_bf) {
+        ushort4 h = vload4((size_t)quad, (global const ushort *)p);
+        return (float4)(
+            idl_bf2f(h.s0),
+            idl_bf2f(h.s1),
+            idl_bf2f(h.s2),
+            idl_bf2f(h.s3));
+    }
+    return vload4((size_t)quad, (global const float *)p);
+}
+
+// Runtime-flagged scalar store for F32 or BF16 global buffers.
+static inline void idl_st1(global void *p, ulong idx, float v, uint is_bf) {
+    if (is_bf) {
+        ((global ushort *)p)[idx] = idl_f2bf(v);
+    } else {
+        ((global float *)p)[idx] = v;
+    }
+}
+
+// Runtime-flagged float4 store for F32 or BF16 global buffers.
+static inline void idl_st4(global void *p, ulong quad, float4 v, uint is_bf) {
+    if (is_bf) {
+        ushort4 h = (ushort4)(
+            idl_f2bf(v.s0),
+            idl_f2bf(v.s1),
+            idl_f2bf(v.s2),
+            idl_f2bf(v.s3));
+        vstore4(h, (size_t)quad, (global ushort *)p);
+    } else {
+        vstore4(v, (size_t)quad, (global float *)p);
+    }
+}
+
+// Computes inverse RMS norm factor times optional post-scale.
+static inline float idl_qk_inv(float sum_sq, uint dim, float eps, float post_scale) {
+    float mean_sq = sum_sq / (float)dim;
+    return rsqrt(mean_sq + eps) * post_scale;
+}
+
+// Packed BF16 SLM B-tile index for Xe2 k16 DPAS.
+static inline uint idl_sb_idx(uint bn_blks, uint kp, uint col) {
+    uint ks = kp >> 3u;
+    return ((ks * bn_blks + (col >> 4u)) * 8u + (kp & 7u)) * 16u + (col & 15u);
+}
+
+#endif
