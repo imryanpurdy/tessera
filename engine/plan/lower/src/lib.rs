@@ -125,6 +125,7 @@ pub fn sliding_ring_slack_with(g: &Graph, knobs: &Knobs) -> usize {
         .unwrap_or(usize::MAX)
 }
 
+use std::borrow::Cow;
 use tessera_graph::{DimName, Graph, Size as DimSize};
 use tessera_steps::pack_shape;
 
@@ -185,27 +186,95 @@ fn pack(
     } else {
         picked
     };
+    let mut ranked = across_ranks(picked, device, batch_rows);
+    let commits = |s: &Selected| s.ops.iter().any(|op| op.kernel.commit().is_some());
+    if assign::commits_overlap(device) && commits(&ranked) {
+        ranked.to_mut().commits_apart = true;
+    }
+    let picked = &*ranked;
     let max_buf = device.platform.limits.max_buffer_bytes;
     let mut plan = if Backend::named(&device.platform.backend) == Some(Backend::Metal) {
         assign::assign_capped(picked, &schedule_waves(picked), true, false, max_buf)
     } else {
-        let side = assign::router_side(
-            &device.knobs,
-            &device.platform.arch,
-            batch_rows.unwrap_or(0),
-        );
+        let (chip, rows) = (&device.platform.arch, batch_rows.unwrap_or(0));
+        let side = assign::router_side(&device.knobs, chip, rows);
         let heavy = device.knobs.phase_heavy();
-        let order = tessera_steps::schedule_phased(picked, heavy);
+        let joins = device.knobs.sum_joins(module::Target { rows, chip });
+        let order = tessera_steps::schedule_phased(picked, heavy, joins);
         assign::assign_phased(
             picked,
             &order,
             side,
             max_buf,
             (heavy, device.knobs.phase_lane()),
+            joins,
         )
     };
     plan.batch_rows = batch_rows;
     plan
+}
+
+/// `picked` with fewer sums, more overlap, and room to pause.
+fn across_ranks<'a>(picked: &'a Selected, device: &Device, rows: Option<u64>) -> Cow<'a, Selected> {
+    let mut out = Cow::Borrowed(picked);
+    // Plans with an open row count stay as they are.
+    let Some(rows) = rows.filter(|_| picked.ranks > 1) else {
+        return out;
+    };
+    let (knobs, chip) = (&device.knobs, &device.platform.arch);
+    let target = module::Target { rows, chip };
+    let most = most_joined(knobs, picked.ranks, target);
+    if most > 0 {
+        let resize = kernels::AllReduce::resized;
+        let joined = tessera_steps::join_sums(picked, most, resize);
+        out = joined.map_or(out, Cow::Owned);
+    }
+    let most = AllToAllTune::at(knobs, target).max_bytes();
+    let grid = knobs.for_plan(None, chip);
+    // Without its small program a grid would ask the host.
+    let small = grid.get_tabled("p2p_sum", "intel_bulk") != Some(0);
+    let even = picked.ranks == 4 && device.division().is_even();
+    if most > 0 && small && even {
+        let rank = [picked.rank, picked.ranks].map(|r| r as usize);
+        let kept = tessera_steps::keep_own(&out, |gather, cut| {
+            let pair = kernels::AllToAll::of(&*gather.kernel, &*cut.kernel, rank)?;
+            let form = out.values[cut.write.0 as usize].form;
+            (form.bytes(pair.len) <= most).then(|| KernelRef::new(pair))
+        });
+        out = kept.map_or(out, Cow::Owned);
+    }
+    let most = ScratchTune::at(knobs, target).apart_rows() as u64;
+    if (1..=most).contains(&rows) {
+        out.to_mut().apart = true;
+    }
+    if ranks_pause(knobs, target) {
+        out.to_mut().pauses = true;
+    }
+    out
+}
+
+/// Rows from which plans across ranks may pause, or zero.
+pub fn pause_rows(knobs: &Knobs, target: module::Target) -> usize {
+    ScratchTune::at(knobs, target).pause_rows()
+}
+
+/// Whether plans across ranks may pause between layers.
+pub fn ranks_pause(knobs: &Knobs, target: module::Target) -> bool {
+    // The ranks compare the value at zero rows.
+    let least = pause_rows(knobs, module::Target { rows: 0, ..target }) as u64;
+    least > 0 && target.rows >= least
+}
+
+/// Bytes up to which `ranks` ranks join sums, or zero.
+fn most_joined(knobs: &Knobs, ranks: u32, target: module::Target) -> usize {
+    let sums = JoinSumsTune::at(knobs, target);
+    // Eight ranks add short and long sums in other orders.
+    if sums.on() == 0 || !matches!(ranks, 2 | 4) {
+        return 0;
+    }
+    let grid = knobs.for_plan(None, target.chip);
+    let once = grid.get_tabled("p2p_sum", "one_shot_max_bytes");
+    sums.max_bytes().min(once.unwrap_or(usize::MAX))
 }
 
 knob_table! {
@@ -217,6 +286,48 @@ knob_table! {
     kernel "kv" as KvSlackTune;
     // Persistent rollback slack rows reserved by each sliding KV ring.
     ring_slack = RING_SLACK, knob 64..=65_536;
+}
+
+knob_table! {
+    kernel "join_sums" as JoinSumsTune;
+    // 1 sends independent sums in one exchange.
+    on = 0, knob 0..=1;
+    on = 1, chip "0xe223";
+    // p2p_sum:one_shot_max_bytes counts too: longer sums add in pairs.
+    max_bytes = 393_216, knob 0..=67_108_864;
+    max_bytes = 491_520, chip "0xe223";
+}
+
+knob_table! {
+    kernel "all_to_all" as AllToAllTune;
+    // Own rows come without the others up to this size.
+    max_bytes = 0, knob 0..=15_728_640;
+    max_bytes = 1_572_864, chip "0xe223";
+}
+
+/// Bytes up to which own rows cross alone on `chip`.
+pub fn own_rows_cap(knobs: &Knobs, chip: &str) -> usize {
+    AllToAllTune::at(knobs, module::Target { rows: 1, chip }).max_bytes()
+}
+
+/// Bytes up to which plans on `chip` join sums.
+pub fn joined_sum_cap(knobs: &Knobs, chip: &str) -> usize {
+    let sums = JoinSumsTune::at(knobs, module::Target { rows: 1, chip });
+    match sums.on() {
+        1 => sums.max_bytes(),
+        _ => 0,
+    }
+}
+
+knob_table! {
+    kernel "scratch" as ScratchTune;
+    // Up to these rows, freed memory waits for a sum.
+    apart_rows = 0, knob 0..=4096;
+    // Launches overlap unless one writes what another reads.
+    apart_rows = 64, chip "0xe223";
+    // From these rows, plans across ranks may pause (0 = never).
+    pause_rows = 0, knob 0..=65_536;
+    pause_rows = 128, chip "0xe223";
 }
 
 /// The same, with `upto` dimensions read at launch.

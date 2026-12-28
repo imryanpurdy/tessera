@@ -8,9 +8,10 @@ use tessera_graph::{
 };
 use tessera_lower::form::named;
 use tessera_lower::kernels::{Map, MapStage};
+use tessera_lower::rule::{FastRule, ProposeFn};
 use tessera_lower::{
     ByBackend, Cluster, Device, Draft, Error, Kernel, Limits, Link, Load, Needs, Pins, Platform,
-    Source, T, Term, Tree, Uncovered, Unsupported, Wants, Zone, ZoneKind, lower,
+    Rule, Source, T, Term, Tree, Uncovered, Unsupported, Wants, Zone, ZoneKind, lower,
 };
 use tessera_sim::Tag;
 use tessera_testkit::graphs::push_node;
@@ -53,6 +54,17 @@ fn propose_heavy(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let n = tree.node(at);
     matches!(n.term, Term::Stage(Stage::Softmax))
         .then(|| vec![Draft::new(FixedGpu(true), [n.args[0]], tree.elements(at))])
+}
+
+fn propose_light(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let n = tree.node(at);
+    matches!(n.term, Term::Stage(Stage::Softmax))
+        .then(|| vec![Draft::new(FixedGpu(false), [n.args[0]], tree.elements(at))])
+}
+
+fn propose_owning(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let drafts = propose_heavy(tree, at)?;
+    Some(drafts.into_iter().map(Draft::owning).collect())
 }
 
 fn stage_chain(dims: Vec<Dim>, stages: &[Stage]) -> Graph {
@@ -99,6 +111,30 @@ fn cpu_keeps_made() {
         let p = lower(&g, 0, &[(Rows, 4)], &d).unwrap();
         assert_eq!((p.steps.len(), p.steps[0].kernel.name()), (1, "map"));
     }
+}
+
+#[test]
+fn owning_beats_plain() {
+    let g = stage_chain(vec![Dim::bounded(Rows, 8)], &[Stage::Softmax]);
+    let fast = |propose| FastRule {
+        propose,
+        why_not: |_, _| None,
+        lacks: &[],
+    };
+    let cheap = mk_rule("cheap", propose_light);
+    let won = |propose: ProposeFn, favor: &str| {
+        let dev = Device::default()
+            .on(gb10_platform())
+            .adding(cheap)
+            .adding(Rule::made("costly", "", fast(propose)))
+            .favoring(favor);
+        let p = lower(&g, 0, &[(Rows, 4)], &dev).unwrap();
+        p.steps[0].rule
+    };
+    assert_eq!(won(propose_heavy, ""), "cheap");
+    assert_eq!(won(propose_owning, ""), "costly");
+    // A recipe's choice still stands above both.
+    assert_eq!(won(propose_owning, "cheap"), "cheap");
 }
 
 fn check_zone0(g: &Graph, dev: &Device) {

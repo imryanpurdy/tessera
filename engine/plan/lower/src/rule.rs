@@ -183,8 +183,12 @@ pub struct Draft {
     /// Zeroed `u32` counter elements needed by this launch.
     pub counters: usize,
     pub(crate) write_form: Option<&'static dyn Load>,
+    /// Storage form for an intermediate draft's output.
+    pub(crate) form: Option<&'static dyn Load>,
     /// Alternate kernel used when `rule` wins `at`.
     pub(crate) if_chosen: Option<(T, &'static str, KernelRef, Option<FormTag>)>,
+    /// Whether plain rules lose to it at any cost.
+    pub(crate) owns: bool,
 }
 
 impl Draft {
@@ -203,7 +207,9 @@ impl Draft {
             scratch: 0,
             counters: 0,
             write_form: None,
+            form: None,
             if_chosen: None,
+            owns: false,
         }
     }
 
@@ -231,6 +237,12 @@ impl Draft {
         self
     }
 
+    /// The same draft, storing its output as `form`.
+    pub fn form(mut self, form: &'static dyn Load) -> Self {
+        self.form = Some(form);
+        self
+    }
+
     /// Uses `kernel` when `rule` wins `at`.
     pub fn when_chosen(mut self, at: T, rule: &'static str, kernel: impl Kernel + 'static) -> Self {
         self.if_chosen = Some((at, rule, KernelRef::new(kernel), None));
@@ -240,6 +252,12 @@ impl Draft {
     /// Uses `k` when peer `(at, rule)` agrees on `(form, writes)`.
     pub fn when_chosen_form(mut self, to: SwapPeer, k: impl Kernel + 'static) -> Self {
         self.if_chosen = Some((to.0, to.1, KernelRef::new(k), Some((to.2, to.3))));
+        self
+    }
+
+    /// Wins over plain rules, so sizes share one kernel's bits.
+    pub fn owning(mut self) -> Self {
+        self.owns = true;
         self
     }
 }

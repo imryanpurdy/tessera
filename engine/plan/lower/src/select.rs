@@ -356,10 +356,11 @@ fn emit_choice(
             });
         }
         // The last launch writes the node's own type.
-        let (f, shape) = match d.writes {
-            Some(w) => (tree.node(w).form, pack_shape(&tree.node(w).shape, d.len)),
-            None if i == last => (n.form, pack_shape(&n.shape, d.len)),
-            None => (form::F32_FORM, pack_shape(&[d.len], d.len)),
+        let (f, shape) = match (d.writes, d.form) {
+            (Some(w), _) => (tree.node(w).form, pack_shape(&tree.node(w).shape, d.len)),
+            (None, _) if i == last => (n.form, pack_shape(&n.shape, d.len)),
+            (None, Some(f)) => (f, pack_shape(&[d.len], d.len)),
+            (None, None) => (form::F32_FORM, pack_shape(&[d.len], d.len)),
         };
         let form = d.write_form.unwrap_or(f);
         let mut swa_commits = Vec::new();

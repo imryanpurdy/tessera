@@ -2,6 +2,7 @@
 
 mod own;
 mod pair;
+mod pick;
 mod pin;
 mod turn;
 
@@ -159,8 +160,8 @@ pub struct Tree<'a> {
     /// Model config JSON for runtime rules.
     pub config: Option<String>,
     /// How split axes divide, and which part this plan is.
-    pub(crate) parts: Parts,
-    pub(crate) rank: u32,
+    pub parts: Parts,
+    pub rank: u32,
     /// Per node: the part of a split weight loaded here.
     shares: Vec<Option<Share>>,
     /// Per graph node: the tree node holding its value.
@@ -375,7 +376,7 @@ impl<'a> Tree<'a> {
         let (roles, role_clash, post_f32) =
             pin::output_roles(g, entry, base_pins, labels.as_deref(), &mut spotted);
         let in_moe = moe_nodes(g);
-        let exact = pin::exact_f32(g);
+        let exact = pin::exact_f32(g, entry, base_pins);
         let masked_topk = pin::masked_topk_f32(g, &full, parts.ranks());
         let is_quant = |f: &'static dyn Load| matches!(f.name(), "int4" | "nvfp4");
         let wants_int4 =
@@ -782,7 +783,7 @@ impl<'a> Tree<'a> {
     pub fn bytes(&self, t: T) -> usize {
         self.node(t).form.bytes(self.elements(t))
     }
-    /// Wire dtype for collectives, f32 for masked top-k gathers.
+    /// Wire dtype for collectives, f32 on the way to picks.
     pub fn wire(&self, t: T) -> Option<DType> {
         let wire = self.g.node(self.node(t).from).numerics?.wire?;
         Some(if self.f32_wires.contains(&t) {

@@ -16,6 +16,8 @@ use tessera_sim::ZoneKind;
 pub(crate) struct Choice {
     pub(crate) rule: &'static str,
     pub(crate) builtin: bool,
+    /// Whether a fast rule offered it.
+    fast: bool,
     pub(crate) drafts: Vec<Draft>,
     /// Seconds for the drafts and for all they read.
     pub(crate) cost: f64,
@@ -31,6 +33,7 @@ impl Choice {
         Choice {
             rule,
             builtin: true,
+            fast: false,
             drafts,
             cost,
             offered,
@@ -401,6 +404,7 @@ impl<'a> Cover<'a> {
             let (mut offered, mut runnable) = (Vec::new(), Vec::new());
             let mut proposed = false;
             let (mut won, mut fall_won): (Option<usize>, Option<usize>) = (None, None);
+            let mut owned = false;
             let mut seen = 0;
             // Default scatter cover for kept appends, competing with fused rules.
             if let Some(index) = append {
@@ -493,6 +497,9 @@ impl<'a> Cover<'a> {
                             None => ways.push((rule.name, kernels, cost * 1e3, ops)),
                         }
                     }
+                    // An owning draft shuts plain rules out of its node.
+                    let fast = rule.propose.fast();
+                    owned |= !swallowed && drafts.iter().any(|d| d.owns);
                     // A picked kernel wins, then a favored rule, then cost.
                     let (mine, favored) = (picked(&drafts), favors(rule.name));
                     let beaten = |b: &Choice| match (picked(&b.drafts), mine) {
@@ -501,6 +508,7 @@ impl<'a> Cover<'a> {
                         _ => match (b.rule == rule.name, favors(b.rule)) {
                             (true, _) => cost < b.cost,
                             (false, true) => false,
+                            (false, false) if owned && !favored && fast != b.fast => fast,
                             (false, false) => favored || cost < b.cost,
                         },
                     };
@@ -513,6 +521,7 @@ impl<'a> Cover<'a> {
                         *tag = Some(seen);
                         let mut c = Choice::new(rule.name, drafts, cost);
                         c.builtin = self.device.is_builtin_rule(rule);
+                        c.fast = fast;
                         *slot = Some(c);
                     }
                 }
@@ -740,7 +749,9 @@ impl<'a> Cover<'a> {
 
     /// Seconds for one draft. A module's sum costs the engine's.
     pub(crate) fn seconds(&self, zone: u32, d: &Draft) -> Option<f64> {
-        let form = d.writes.map_or(F32_FORM, |w| self.tree.node(w).form);
+        let form = d
+            .writes
+            .map_or(d.form.unwrap_or(F32_FORM), |w| self.tree.node(w).form);
         let span = |r: &Read| match r {
             Read::Node(t) if self.tree.weighed(*t) => {
                 Some(self.tree.weight_span(*t, &self.device.pins))
@@ -800,10 +811,11 @@ impl<'a> Cover<'a> {
         let mut seconds = 0.0;
         let last = drafts.len().saturating_sub(1);
         for (i, d) in drafts.iter().enumerate() {
-            let form = match d.writes {
-                Some(w) => self.tree.node(w).form,
-                None if i == last => self.tree.node(t).form,
-                None => F32_FORM,
+            let form = match (d.writes, d.form) {
+                (Some(w), _) => self.tree.node(w).form,
+                (None, _) if i == last => self.tree.node(t).form,
+                (None, Some(f)) => f,
+                (None, None) => F32_FORM,
             };
             if form.narrow() && !d.kernel.emits_at(0, form) {
                 let narrow = Narrow { len: d.len, form };

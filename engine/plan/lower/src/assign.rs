@@ -4,7 +4,7 @@ use crate::form::Load;
 use crate::kernels::Map;
 use crate::module::Target;
 use crate::select::Selected;
-use crate::{KernelRef, Knobs, Plan};
+use crate::{Device, KernelRef, Knobs, Plan};
 use tessera_steps::assign::{self as packing, Packing};
 
 fn copy(from: &'static dyn Load, to: &'static dyn Load) -> KernelRef {
@@ -58,6 +58,7 @@ pub(crate) fn assign_phased(
     side: bool,
     max_buf: Option<u64>,
     (heavy, lane): (u64, u8),
+    joins: &'static [&'static str],
 ) -> Plan {
     let how = Packing {
         waves: false,
@@ -65,6 +66,7 @@ pub(crate) fn assign_phased(
         max_buf,
         heavy,
         lane,
+        joins,
     };
     packing::assign(s, order, how, copy)
 }
@@ -85,4 +87,11 @@ pub fn router_side(knobs: &Knobs, chip: &str, rows: u64) -> bool {
     let tune = LaneKnobs::at(knobs, Target { rows, chip });
     tune.router()
         .map_or(rows == 1 && chip == "sm_121", |on| on == 1)
+}
+
+/// Whether a runner overlaps all launches of a commit.
+pub(crate) fn commits_overlap(device: &Device) -> bool {
+    let grid = device.knobs.for_plan(None, &device.platform.arch);
+    let on = |knob| grid.get_tabled("intel_waves", knob) == Some(1);
+    on("on") && on("commits")
 }

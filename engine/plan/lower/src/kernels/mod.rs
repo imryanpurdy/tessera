@@ -9,7 +9,7 @@ mod scatter;
 mod stage;
 mod widen;
 
-pub use collective::{AllGather, AllReduce, GatherRows, ReduceScatter};
+pub use collective::{AllGather, AllReduce, AllToAll, GatherRows, ReduceScatter};
 pub(crate) use map::operands;
 pub use map::{Map, MapStage, add_operand_forms, add_operands, finish, hash_stages, write_stages};
 pub(crate) use scatter::{Scatter, SwaBounds, SwaCopy};

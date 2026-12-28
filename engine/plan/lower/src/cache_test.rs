@@ -37,7 +37,7 @@ pub fn scale_add_device() -> Device {
 mod tests {
     use super::scale_add_device;
     use crate::cache::Cache;
-    use crate::{Limits, Platform, Wants, assign, lower, schedule, select};
+    use crate::{Knobs, Limits, Platform, Wants, assign, lower, schedule, select};
     use std::sync::Arc;
     use tessera_graph::DimName::{Context, Rows, Segments};
     use tessera_steps::assign::scratch_bytes;
@@ -60,6 +60,7 @@ mod tests {
         assert!(Arc::ptr_eq(&a, &get(&mut cache, 1)) && cache.hits == 1);
         let b = get(&mut cache, 2);
         assert_eq!((cache.len(), cache.total_steps()), (2, per_plan * 2));
+        assert!(cache.fits(0) && !cache.fits(1) && Cache::default().fits(1));
         // Touch rows 1 so rows 2 evicts on rows 4.
         assert!(Arc::ptr_eq(&a, &get(&mut cache, 1)));
         let c = get(&mut cache, 4);
@@ -114,6 +115,27 @@ mod tests {
         let ranked = assign(&selected, &order);
         assert!(ranked.layer_live.is_empty());
         assert_eq!(scratch_bytes(&selected, &order), ranked.scratch());
+        // A plan that may pause differs in nothing else.
+        selected.pauses = true;
+        let pausing = assign(&selected, &order);
+        assert_eq!(pausing.layer_live, single.layer_live);
+        assert_eq!(
+            (pausing.steps, pausing.buffers),
+            (ranked.steps, ranked.buffers)
+        );
+    }
+
+    #[test]
+    fn ranks_pause_by_chip() {
+        let at = |text: &[&str], rows, chip| {
+            let mut knobs = Knobs::default();
+            text.iter().for_each(|k| knobs.parse(k).unwrap());
+            crate::ranks_pause(&knobs, crate::module::Target { rows, chip })
+        };
+        assert!(at(&[], 128, "0xe223") && !at(&[], 127, "0xe223"));
+        assert!(!at(&[], 4096, "sm_121") && !at(&[], 4096, "gfx1201"));
+        assert!(at(&["scratch:pause_rows=64"], 64, "sm_121"));
+        assert!(!at(&["scratch:pause_rows=0"], 4096, "0xe223"));
     }
 
     #[test]

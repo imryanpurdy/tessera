@@ -1,10 +1,11 @@
 //! Launch costs on one device, from timed samples.
 
-use crate::form::{BF16_FORM, Load, Pins};
+use crate::form::{BF16_FORM, F32_FORM, Load, Pins};
 use crate::kernel_identity;
+use crate::module::Target;
 use crate::recipe::{Compute, Knobs, Recipe, Scoped};
 use crate::rule::{Rule, rules_with};
-use crate::{Crossing, Kernel, KernelRef, Ring};
+use crate::{Crossing, Kernel, KernelRef, Ring, Site};
 use crate::{Plan, Step};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -18,6 +19,13 @@ use tessera_engine_settings::{Backend, Pick, Settings};
 use tessera_graph::{DimName, Graph, Parts};
 use tessera_platform::{limits::Limits, platform::LowerPlatform};
 use tessera_sim::{Chip, Cluster, Cost, FIXED, Fit, Sample, Timings, ZoneKind, generic, known};
+
+crate::knob_table! {
+    kernel "pick" as PickKnobs;
+    // Floats from a head to its picks stay f32.
+    exact = 0, knob 0..=1;
+    exact = 1, chip "0xe223";
+}
 
 /// Bumped whenever a stored device changes meaning.
 const VERSION: u32 = 1;
@@ -370,12 +378,23 @@ impl Device {
         self.generation
     }
 
+    /// The pins, with exact picks where `pick:exact` asks.
+    fn pick_pins(&self) -> Pins {
+        let mut pins = self.pins.clone();
+        let chip = &self.platform.arch;
+        if PickKnobs::at(&self.knobs, Target { rows: 0, chip }).exact() != 0 {
+            pins.sites.entry(Site::Pick).or_insert(F32_FORM);
+        }
+        pins
+    }
+
     /// Heavy host weights become bf16 in plans when they fit.
     pub fn stored_pins(&self, g: &Graph, sizes: &[(DimName, u64)]) -> Pins {
+        let pins = self.pick_pins();
         if self.platform.backend != LowerPlatform::HOST {
-            return self.pins.clone();
+            return pins;
         }
-        let mut wide = self.pins.clone();
+        let mut wide = pins.clone();
         // Keep `pmul1x-f16` trellis native for fused CPU A8 GEMM.
         let native_cpu = |f: &dyn Load| {
             let base = f.name().strip_suffix("_rot").unwrap_or(f.name());
@@ -399,7 +418,7 @@ impl Device {
         }
         match bytes <= self.platform.host_memory {
             true => wide,
-            false => self.pins.clone(),
+            false => pins,
         }
     }
 

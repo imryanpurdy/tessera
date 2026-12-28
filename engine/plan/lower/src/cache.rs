@@ -278,6 +278,10 @@ impl Cache {
     ) -> CacheKey {
         self.key_for(g, entry, wants, sizes, upto, device).0
     }
+    /// The key of the plan given last.
+    pub fn last_key(&self) -> Option<&CacheKey> {
+        self.order.back()
+    }
     pub fn peek_plan(&self, key: &CacheKey) -> Option<Arc<Plan>> {
         self.plans.get(key).cloned()
     }
@@ -326,6 +330,12 @@ impl Cache {
 
     pub fn len(&self) -> usize {
         self.plans.len()
+    }
+
+    /// Whether `n` more plans of mean length stay in budget.
+    pub fn fits(&self, n: usize) -> bool {
+        let mean = self.steps.div_ceil(self.plans.len().max(1));
+        self.steps.saturating_add(mean.saturating_mul(n)) <= self.max_steps
     }
 
     /// Evicts least-recently-used plans until at most `max_plans` and `max_steps` remain.

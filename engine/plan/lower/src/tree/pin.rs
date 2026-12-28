@@ -1,7 +1,7 @@
 //! Output role pinning and f32 top-k score preservation.
 
 use crate::form::{F32_FORM, Load};
-use crate::tree::{Node as TreeNode, T, Term, Tree, own};
+use crate::tree::{Node as TreeNode, T, Term, Tree, own, pick};
 use crate::{Error, Pins, Site, Size, Unsupported};
 use std::collections::HashMap;
 use tessera_graph::{
@@ -67,7 +67,7 @@ pub(super) fn emits_stage(s: &Stage, ranks: usize) -> bool {
 
 /// Output storage form for `role` under `p`.
 fn role_form(role: Role, p: &Pins) -> &'static dyn Load {
-    if role == Role::Logits {
+    if pick::scores(role) {
         p.site_form(Site::Logits).unwrap_or(p.outputs)
     } else {
         p.outputs
@@ -143,7 +143,7 @@ pub(super) fn output_roles<'l>(
                     matches!(role_form(o.role, ap).name(), "f32" | "bf16")
                 }
                 Op::Row(r)
-                    if o.role == Role::Logits
+                    if pick::scores(o.role)
                         && role_form(o.role, p).name() == "f32"
                         && logit_post(r)
                         && (in_post || head_post(g, id)) =>
@@ -430,8 +430,8 @@ fn carried(n: &Node) -> &[NodeId] {
     }
 }
 
-/// Float nodes carrying integer round-trips that must stay f32.
-pub(super) fn exact_f32(g: &Graph) -> Vec<bool> {
+/// Float nodes kept in f32: integer round-trips and pinned picks.
+pub(super) fn exact_f32(g: &Graph, entry: usize, pins: &Pins) -> Vec<bool> {
     let len = g.nodes.len();
     let mut fwd = vec![false; len];
     for (i, n) in g.nodes.iter().enumerate() {
@@ -483,6 +483,7 @@ pub(super) fn exact_f32(g: &Graph) -> Vec<bool> {
             (out[c], out[s], out[d], out[i]) = (true, true, true, true);
         }
     }
+    pick::keep_exact(g, entry, pins, &mut out);
     out
 }
 
@@ -668,7 +669,7 @@ pub(super) fn lower_row(
             from,
         );
         cur = tree.add(node, None);
-        if masked && matches!(stage, Stage::GatherRows) {
+        if pick::crosses(exact, pins, stage) || (masked && matches!(stage, Stage::GatherRows)) {
             tree.f32_wires.push(cur);
         }
     }
