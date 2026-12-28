@@ -1,0 +1,315 @@
+// One-shot sums that also run the wide-residual step reading them.
+#ifdef P2P_INTEL
+// The separate step contracts nothing either, so bits match.
+#pragma OPENCL FP_CONTRACT OFF
+
+// The served width in columns of four, and its streams.
+#define WIDE_D4 768u
+#define WIDE_STREAMS 3u
+#define WIDE_LANES 256u
+
+// Addresses of the step's reads and outputs, all bf16.
+typedef struct {
+    ulong streams, write, retain, read_a, gain_a, read_b, gain_b;
+    ulong out_a, out_b, streams_out, more_out;
+} WideIo;
+
+// One lane's reads besides the peers' parts.
+typedef struct {
+    uint2 own[3], s[3][WIDE_STREAMS], ga[3], gb[3];
+} WideRow;
+
+static inline float wide_gate(ulong logits, uint i, float sign) {
+    float x = sign * from_bf16_u16(((__global const ushort*)logits)[i]);
+    return 1.0f / (1.0f + exp(-x));
+}
+
+static inline uint2 wide_ld4(ulong p, uint quad) { return ((__global const uint2*)p)[quad]; }
+
+// Rounds as the separate step does. Returns the stored value.
+static inline float4 wide_st4(ulong p, uint quad, float4 v) {
+    uint4 b = as_uint4(v);
+    uint4 h = (b + 0x7fffu + ((b >> 16) & 1u)) >> 16;
+    ((__global uint2*)p)[quad] = (uint2)(h.x | (h.y << 16), h.z | (h.w << 16));
+    return as_float4(h << 16);
+}
+
+static inline float4 wide_fma4(float4 a, float b, float4 c) {
+    return (float4)(fma(a.x, b, c.x), fma(a.y, b, c.y), fma(a.z, b, c.z), fma(a.w, b, c.w));
+}
+
+static inline float wide_dot4(float4 v) {
+    return fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, v.w * v.w)));
+}
+
+static inline float wide_square(const float4* v) {
+    return wide_dot4(v[0]) + wide_dot4(v[1]) + wide_dot4(v[2]);
+}
+
+// The total in rank order, as stored.
+static inline uint2 wide_total(uint me, uint2 own, const uint2* peer) {
+    // Turns (own, next, second, third) by `me` places, without branches.
+    uint2 one = (uint2)(0u - (me & 1u)), two = (uint2)(0u - ((me >> 1u) & 1u));
+    uint2 a = bitselect(own, peer[2], one), b = bitselect(peer[0], own, one);
+    uint2 c = bitselect(peer[1], peer[0], one), d = bitselect(peer[2], peer[1], one);
+    float4 v0 = unpack_bf16x4(bitselect(a, c, two)), v1 = unpack_bf16x4(bitselect(b, d, two));
+    float4 v2 = unpack_bf16x4(bitselect(c, a, two)), v3 = unpack_bf16x4(bitselect(d, b, two));
+    return pack_bf16x4(add4(add4(add4(add4(f4_zero(), v0), v1), v2), v3));
+}
+
+static inline WideRow wide_load(ulong src, WideIo io, uint row, bool two) {
+    WideRow x;
+    __attribute__((opencl_unroll_hint(3)))
+    for (uint k = 0u; k < 3u; k++) {
+        uint q = lane_tid() + k * WIDE_LANES;
+        x.own[k] = wide_ld4(src, row * WIDE_D4 + q);
+        __attribute__((opencl_unroll_hint(3)))
+        for (uint s = 0u; s < WIDE_STREAMS; s++) {
+            x.s[k][s] = wide_ld4(io.streams, (row * WIDE_STREAMS + s) * WIDE_D4 + q);
+        }
+        x.gb[k] = wide_ld4(io.gain_b, q);
+        x.ga[k] = two ? wide_ld4(io.gain_a, q) : x.gb[k];
+    }
+    return x;
+}
+
+// Whether this group came first. `counters` starts at zero.
+static inline bool first_here(__global uint* counters) {
+    uint all = get_num_groups(0);
+    if (all == 1u) return true;
+    __global atomic_uint* came = (__global atomic_uint*)counters;
+    uint before = atomic_fetch_add_explicit(came, 1u, memory_order_relaxed, memory_scope_device);
+    // The last to come leaves zero, whatever happens after.
+    if (before + 1u == all) {
+        atomic_store_explicit(came, 0u, memory_order_relaxed, memory_scope_device);
+    }
+    return before == 0u;
+}
+
+#ifdef P2P_HALVES
+// Groups that move the parts. All others only wait.
+#define WIDE_MOVERS 16u
+
+// One of four parts in whole stores, in 16-byte words.
+static inline uint part_words(uint all) { return (all + 63u) / 64u * 16u; }
+
+// The part of another card, zeros past the end.
+static inline uint4 part_load(ulong src, uint at, uint all) {
+    return at < all ? vload4(at, (__global const uint*)src) : (uint4)(0u);
+}
+
+// Each peer gets only the part that it adds.
+static inline void parts_send(
+    __global const ulong* areas, ulong seq, uint me, ulong src, uint all, uint movers) {
+    uint per = part_words(all), q = group_bid() * WIDE_LANES + lane_tid();
+    ulong out = slot_off(seq, me, 4u);
+    for (; q < per; q += movers * WIDE_LANES) {
+        uint4 v[3];
+        __attribute__((opencl_unroll_hint(3)))
+        for (uint i = 0u; i < 3u; i++) v[i] = part_load(src, ((me + 1u + i) & 3u) * per + q, all);
+        __attribute__((opencl_unroll_hint(3)))
+        for (uint i = 0u; i < 3u; i++) store_u4_at(areas[(me + 1u + i) & 3u] + out, q, v[i]);
+    }
+}
+
+// Adds this card's part. All four get the total.
+static inline void parts_add(
+    __global const ulong* areas, ulong seq, uint me, ulong src, uint all, uint movers) {
+    uint per = part_words(all), q = group_bid() * WIDE_LANES + lane_tid();
+    ulong out = slot_off(seq + (ulong)1, me, 4u);
+    for (; q < per; q += movers * WIDE_LANES) {
+        uint4 own = part_load(src, me * per + q, all);
+        uint2 lo[3], hi[3];
+        __attribute__((opencl_unroll_hint(3)))
+        for (uint i = 0u; i < 3u; i++) {
+            uint4 v = load_u4_at(areas[me] + slot_off(seq, (me + 1u + i) & 3u, 4u), q);
+            lo[i] = v.lo;
+            hi[i] = v.hi;
+        }
+        uint4 total = (uint4)(wide_total(me, own.lo, lo), wide_total(me, own.hi, hi));
+        __attribute__((opencl_unroll_hint(4)))
+        for (uint i = 0u; i < 4u; i++) store_u4_at(areas[(me + i) & 3u] + out, q, total);
+    }
+}
+
+// Two words of a total, from its adder's slot.
+static inline uint2 part_read(__global const ulong* areas, ulong seq, uint me, uint at, uint all) {
+    uint len = part_words(all) * 2u;
+    uint r = (at >= len ? 1u : 0u) + (at >= 2u * len ? 1u : 0u) + (at >= 3u * len ? 1u : 0u);
+    return load_fresh_u2_at(areas[me] + slot_off(seq, r, 4u), at - r * len);
+}
+
+// The last mover raises the flags, its own card's too.
+static inline void parts_flags(
+    __global const ulong* areas, __global uint* counters, ulong seq, uint me, uint movers,
+    __local int* sh_last) {
+    __global uint* cnt = counters + (uint)(seq & (RING - 1u)) * CNT_STRIDE + 3u;
+    if (!last_of(cnt, sh_last, true, movers)) return;
+    if (is_leader_thread()) store_uc_u64(tail_of(areas[me], seq, me, 4u), seq);
+    next_flags(areas, seq, me);
+}
+
+// Once all groups hold the number, it moves by two.
+static inline void pass_twice(__global uint* counters, __global ulong* seq_ptr, ulong seq) {
+    __global atomic_uint* came = (__global atomic_uint*)counters;
+    uint before = atomic_fetch_add_explicit(came, 1u, memory_order_relaxed, memory_scope_device);
+    if (before + 1u != group_blocks()) return;
+    atomic_store_explicit(came, 0u, memory_order_relaxed, memory_scope_device);
+    next_pass(seq_ptr, seq + (ulong)1);
+}
+#endif
+
+// Four ranks, bf16 words, lean fences, one group a row.
+static inline void sum_wide(
+    __global const ulong* areas, __global uint* counters, __global uint* fault,
+    __global ulong* seq_ptr, ulong src, WideIo io, uint rows, uint dim, uint more, float scale,
+    float forget, float eps_a, float eps_b, uint nr, uint me, uint sched,
+    ulong timeout_ticks P2P_BODY_PARAMS, __local int* sends, __local float* lg,
+    __local float* ws, const bool two) {
+    ulong seq = (ulong)0;
+    uint tid = lane_tid(), row = group_bid(), vec4s = rows * ((dim + more) / 4u);
+    // Behind all updates, `more` values a row are only added.
+    bool adds = tid < more / 4u;
+    uint into = row * (more / 4u) + tid, past = rows * WIDE_D4 + into;
+#ifdef P2P_HALVES
+    // Two exchanges. A few groups move the parts.
+    P2P_BEGIN(fault, seq_ptr, timeout_ticks, seq)
+    if (tid == 0u) pass_twice(counters, seq_ptr, seq);
+    uint all = vec4s / 2u, movers = min(group_blocks(), WIDE_MOVERS);
+    if (row < movers) {
+        parts_send(areas, seq, me, src, all, movers);
+        parts_flags(areas, counters, seq, me, movers, sh_last);
+    }
+#elif defined(P2P_NEXT_ACKS)
+    // The first group to come sends, so none waits.
+    nr = 4u;
+    const bool fast_sync = true;
+    ulong max_spins = timeout_ticks;
+    bool first;
+    if (!next_begin(counters, fault, seq_ptr, &seq, &first, sends, stop, sh_seq)) return;
+    if (first) {
+        few_send(areas, seq, me, src, vec4s / 2u);
+        next_flags(areas, seq, me);
+    }
+#else
+    if (tid == 0u) *sends = first_here(counters);
+    // The barrier in here shares `sends`.
+    P2P_BEGIN(fault, seq_ptr, timeout_ticks, seq)
+    bool fast_sync = (sched & SCHED_FAST_SYNC) != 0u;
+    if (*sends != 0) {
+        write_slice_all(areas, seq, me, src, vec4s * 4u, 0u, vec4s);
+        one_shot_gate(true);
+        publish_tails(areas, seq, me, nr, true, true, fast_sync);
+    }
+#endif
+    // These load while the peers' parts travel.
+    if (tid < WIDE_STREAMS) {
+        lg[tid] = wide_gate(io.write, tid, 1.0f) * scale;
+        lg[8u + tid] = 1.0f - forget * wide_gate(io.retain, tid, -1.0f);
+        lg[16u + tid] = two ? wide_gate(io.read_a, tid, 1.0f) : 0.0f;
+        lg[24u + tid] = wide_gate(io.read_b, tid, 1.0f);
+    }
+    WideRow x = wide_load(src, io, row, two);
+#ifdef P2P_HALVES
+    ulong mine = areas[me];
+    if (row < movers) {
+        if (!spin_peers(areas, mine, seq, me, 4u, seq, false, true, true P2P_SYNC_ARGS)) return;
+        parts_add(areas, seq, me, src, all, movers);
+        parts_flags(areas, counters, seq + (ulong)1, me, movers, sh_last);
+    }
+    seq += (ulong)1;
+    if (!P2P_SPIN_GE(tail_of(mine, seq, me, 4u), seq)) return;
+    if (!spin_peers(areas, mine, seq, me, 4u, seq, false, true, true P2P_SYNC_ARGS)) return;
+    uint2 sums[3];
+    __attribute__((opencl_unroll_hint(3)))
+    for (uint k = 0u; k < 3u; k++) {
+        sums[k] = part_read(areas, seq, me, row * WIDE_D4 + tid + k * WIDE_LANES, all);
+    }
+    if (adds) ((__global uint2*)io.more_out)[into] = part_read(areas, seq, me, past, all);
+#define WIDE_SUM(K) sums[K]
+#else
+    uint2 own = (uint2)(0u), rest[3] = {own, own, own};
+    if (adds) own = wide_ld4(src, past);
+    if (!spin_peers(areas, areas[me], seq, me, nr, seq, false, true, fast_sync P2P_SYNC_ARGS)) return;
+    // All peer words at once: one round trip, not twelve.
+    uint2 peer[3][3];
+    __attribute__((opencl_unroll_hint(3)))
+    for (uint i = 0u; i < 3u; i++) {
+        ulong slot = areas[me] + slot_off(seq, (me + 1u + i) & 3u, 4u);
+        __attribute__((opencl_unroll_hint(3)))
+        for (uint k = 0u; k < 3u; k++) {
+            peer[k][i] = load_fresh_u2_at(slot, row * WIDE_D4 + tid + k * WIDE_LANES);
+        }
+        if (adds) rest[i] = load_fresh_u2_at(slot, past);
+    }
+    if (adds) ((__global uint2*)io.more_out)[into] = wide_total(me, own, rest);
+#define WIDE_SUM(K) wide_total(me, x.own[K], peer[K])
+#endif
+    float4 a[3], b[3];
+    __attribute__((opencl_unroll_hint(3)))
+    for (uint k = 0u; k < 3u; k++) {
+        uint q = tid + k * WIDE_LANES;
+        float4 total = unpack_bf16x4(WIDE_SUM(k));
+        a[k] = b[k] = (float4)(0.0f);
+        __attribute__((opencl_unroll_hint(3)))
+        for (uint s = 0u; s < WIDE_STREAMS; s++) {
+            float4 v = wide_fma4(unpack_bf16x4(x.s[k][s]), lg[8u + s], total * lg[s]);
+            v = wide_st4(io.streams_out, (row * WIDE_STREAMS + s) * WIDE_D4 + q, v);
+            if (two) a[k] = wide_fma4(v, lg[16u + s], a[k]);
+            b[k] = wide_fma4(v, lg[24u + s], b[k]);
+        }
+    }
+    uint sg = get_sub_group_id(), lane = get_sub_group_local_id();
+    float sa = two ? sub_group_reduce_add(wide_square(a)) : 0.0f;
+    float sb = sub_group_reduce_add(wide_square(b));
+    if (lane == 0u) {
+        ws[sg] = sa;
+        ws[16u + sg] = sb;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+#if defined(P2P_NEXT_ACKS) && !defined(P2P_HALVES)
+    // Each thread has used the number for its peer words.
+    if (get_num_groups(0) == 1u && tid == 0u) next_pass(seq_ptr, seq);
+#endif
+    float inv_a = two ? rsqrt(sub_group_reduce_add(ws[lane]) / (float)dim + eps_a) : 0.0f;
+    float inv_b = rsqrt(sub_group_reduce_add(ws[16u + lane]) / (float)dim + eps_b);
+    __attribute__((opencl_unroll_hint(3)))
+    for (uint k = 0u; k < 3u; k++) {
+        uint q = row * WIDE_D4 + tid + k * WIDE_LANES;
+        if (two) wide_st4(io.out_a, q, a[k] * inv_a * unpack_bf16x4(x.ga[k]));
+        wide_st4(io.out_b, q, b[k] * inv_b * unpack_bf16x4(x.gb[k]));
+    }
+#ifndef P2P_NEXT_ACKS
+    // Fence, group barrier, one count. The last group acks.
+    __global uint* cnt = counters + (uint)(seq & (RING - 1u)) * CNT_STRIDE + 1u;
+    if (!last_cta(cnt, sh_last, false)) return;
+    barrier(CLK_GLOBAL_MEM_FENCE);
+    publish_acks(areas, seq_ptr, seq, me, nr, true, true);
+#endif
+}
+
+#define P2P_WIDE_ENTRY(NAME, TWO)                                                          \
+    __attribute__((reqd_work_group_size(256, 1, 1)))                                       \
+    __attribute__((intel_reqd_sub_group_size(16)))                                         \
+    __kernel void NAME(                                                                    \
+        __global const ulong* areas, __global uint* counters, __global uint* fault,        \
+        __global ulong* seq_ptr, ulong src, ulong streams, ulong write, ulong retain,      \
+        ulong read_a, ulong gain_a, ulong read_b, ulong gain_b, ulong out_a, ulong out_b,  \
+        ulong streams_out, ulong more_out, uint rows, uint dim, uint more, float scale,    \
+        float forget, float eps_a, float eps_b, uint nr, uint me, uint sched,              \
+        ulong timeout_ticks) {                                                             \
+        __local int stop;                                                                  \
+        __local int sh_last;                                                               \
+        __local ulong sh_seq;                                                              \
+        __local int sends;                                                                 \
+        __local float lg[32];                                                              \
+        __local float ws[32];                                                              \
+        WideIo io = {streams, write, retain, read_a, gain_a, read_b, gain_b,               \
+                     out_a, out_b, streams_out, more_out};                                 \
+        sum_wide(areas, counters, fault, seq_ptr, src, io, rows, dim, more, scale, forget, \
+                 eps_a, eps_b, nr, me, sched, timeout_ticks, &stop, &sh_last, &sh_seq,     \
+                 &sends, lg, ws, (TWO));                                                   \
+    }
+P2P_WIDE_ENTRY(tessera_p2p_sum_wide_bf16, false)
+P2P_WIDE_ENTRY(tessera_p2p_sum_wide2_bf16, true)
+#endif

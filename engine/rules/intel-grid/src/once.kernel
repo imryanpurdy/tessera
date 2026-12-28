@@ -1,0 +1,267 @@
+// Four-rank exchanges in one flag round.
+#ifdef P2P_INTEL
+
+// Stores raw payload bytes to three peers in one loop.
+static inline void write_gather_bytes(
+    __global const ulong* areas, ulong seq, uint me, ulong src, uint bytes) {
+    uint tid = lane_tid(), nt = lane_nt();
+    ulong off = slot_off(seq, me, 4u);
+    ulong r1 = areas[(me + 1u) & 3u] + off;
+    ulong r2 = areas[(me + 2u) & 3u] + off;
+    ulong r3 = areas[(me + 3u) & 3u] + off;
+    // Bytes past the last whole vector go as half words.
+    uint qc = (src & (ulong)15) == (ulong)0 ? bytes >> 4 : 0u;
+    for (uint q = tid; q < qc; q += nt) {
+        uint4 v = ((__global const uint4*)src)[q];
+        store_u4_at(r1, q, v);
+        store_u4_at(r2, q, v);
+        store_u4_at(r3, q, v);
+    }
+    for (uint e = (qc << 3) + tid; e < (bytes >> 1); e += nt) {
+        ushort v = ((__global const ushort*)src)[e];
+        store_u16_at(r1, e, v);
+        store_u16_at(r2, e, v);
+        store_u16_at(r3, e, v);
+    }
+}
+
+#define P2P_ROWS_LOOP(TY, SHIFT, PEER_LD)                                  \
+    do {                                                                   \
+        uint w = row_b >> (SHIFT), ds = stride_b >> (SHIFT);               \
+        for (uint q = tid; q < rows * w; q += nt) {                        \
+            uint row = (rows == 1u) ? 0u : (q / w), c = q - row * w;       \
+            TY v = is_me ? ((__global const TY*)src)[q] : PEER_LD(src, q); \
+            ((__global TY*)dst)[(ulong)row * ds + c] = v;                  \
+        }                                                                  \
+    } while (0)
+
+// Copies one rank's rows at the widest aligned word.
+static inline void copy_rows(
+    ulong src, ulong dst, uint rk_w, uint cols, uint rows, bool is_me, bool io_bf16) {
+    if (rk_w == 0u) return;
+    uint tid = lane_tid(), nt = lane_nt(), eb = io_bf16 ? 2u : 4u;
+    uint row_b = rk_w * eb, stride_b = cols * eb, odd = row_b | stride_b | (uint)(src | dst);
+    if ((odd & 15u) == 0u) {
+        P2P_ROWS_LOOP(uint4, 4u, load_u4_at);
+    } else if ((odd & 7u) == 0u) {
+        P2P_ROWS_LOOP(uint2, 3u, load_fresh_u2_at);
+    } else {
+        P2P_ROWS_LOOP(ushort, 1u, load_u16_at);
+    }
+}
+
+// Payload and row facts, one fence, then the tail flags.
+static inline void gather_out(
+    __global const ulong* areas, ulong seq, uint me, ulong from_ptr, ulong meta, uint bytes) {
+    write_gather_bytes(areas, seq, me, from_ptr, bytes);
+    uint tid = lane_tid();
+    if (tid >= 1u && tid < 4u) store_uc_u64(size_of(areas[(me + tid) & 3u], seq, me, 4u), meta);
+    one_shot_gate(true);
+    publish_tails(areas, seq, me, 4u, true, true, true);
+}
+
+// Waits for every tail flag, copies all rows, then acks.
+static inline void gather_in(
+    __global const ulong* areas, __global ulong* seq_ptr, ulong seq, uint me, ulong from_ptr,
+    ulong to_ptr, ulong meta, uint cols, uint rows, bool io_bf16,
+    __local ulong* sh_meta P2P_SYNC_PARAMS) {
+    ulong mine = areas[me];
+    uint tid = lane_tid();
+    if (!spin_peers(areas, mine, seq, me, 4u, seq, false, true, true P2P_SYNC_ARGS)) return;
+    if (tid < 4u) sh_meta[tid] = (tid == me) ? meta : load_uc_u64(size_of(mine, seq, tid, 4u));
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint r = 0u; r < 4u; r++) {
+        ulong src = (r == me) ? from_ptr : (mine + slot_off(seq, r, 4u));
+        ulong dst = io_off(to_ptr, sh_meta[r] >> 32, io_bf16);
+        copy_rows(src, dst, (uint)sh_meta[r], cols, rows, r == me, io_bf16);
+    }
+    barrier(CLK_GLOBAL_MEM_FENCE);
+    publish_acks(areas, seq_ptr, seq, me, 4u, true, true);
+}
+
+// The shared state of one group's waits.
+#define P2P_LOCALS                                                                            \
+    __local int stop_s;                                                                       \
+    __local int last_s;                                                                       \
+    __local ulong seq_s;                                                                      \
+    __local int* stop = &stop_s;                                                              \
+    __local int* sh_last = &last_s;                                                           \
+    __local ulong* sh_seq = &seq_s;                                                           \
+    ulong seq = (ulong)0;
+
+// Shared locals, this launch's sequence, and the row facts.
+#define P2P_GATHER_BEGIN                                                                      \
+    P2P_LOCALS                                                                                \
+    P2P_BEGIN(fault, seq_ptr, timeout_ticks, seq)                                             \
+    ulong meta = (ulong)(part / rows) | ((ulong)my_off << 32);
+
+#define P2P_GATHER_SEND(NAME, IO_BF16)                                                        \
+    __attribute__((intel_reqd_sub_group_size(32))) __kernel void NAME(                        \
+        __global const ulong* areas, __global uint* fault, __global ulong* seq_ptr,           \
+        ulong from_ptr, uint part, uint rows, uint my_off, uint nr, uint me, uint sched,      \
+        ulong timeout_ticks) {                                                                \
+        P2P_GATHER_BEGIN                                                                      \
+        gather_out(areas, seq, me, from_ptr, meta, part * (IO_BF16 ? 2u : 4u));               \
+    }
+
+// `SEND` runs both phases in one launch.
+#define P2P_GATHER_WAIT(NAME, IO_BF16, SEND)                                                  \
+    __attribute__((intel_reqd_sub_group_size(32))) __kernel void NAME(                        \
+        __global const ulong* areas, __global uint* fault, __global ulong* seq_ptr,           \
+        ulong from_ptr, ulong to_ptr, uint part, uint total, uint rows, uint my_off, uint nr, \
+        uint me, uint sched, ulong timeout_ticks) {                                           \
+        __local ulong sh_meta[4];                                                             \
+        P2P_GATHER_BEGIN                                                                      \
+        if (SEND) gather_out(areas, seq, me, from_ptr, meta, part * (IO_BF16 ? 2u : 4u));     \
+        gather_in(areas, seq_ptr, seq, me, from_ptr, to_ptr, meta, total / rows, rows,        \
+                  IO_BF16, sh_meta P2P_SYNC_ARGS);                                            \
+    }
+
+P2P_GATHER_SEND(tessera_p2p_gather_send, false)
+P2P_GATHER_SEND(tessera_p2p_gather_send_bf16, true)
+P2P_GATHER_WAIT(tessera_p2p_gather_wait, false, false)
+P2P_GATHER_WAIT(tessera_p2p_gather_wait_bf16, true, false)
+P2P_GATHER_WAIT(tessera_p2p_gather_once, false, true)
+P2P_GATHER_WAIT(tessera_p2p_gather_once_bf16, true, true)
+
+// Adds in rank order. `p1` came from rank `me + 1`.
+static inline void add_four(uint me, ulong dst, uint q, uint4 my, uint4 p1, uint4 p2, uint4 p3) {
+    // Two masks turn the four parts by `me` places.
+    uint one = 0u - (me & 1u), two = 0u - ((me >> 1u) & 1u);
+    uint4 odd = (uint4)(one, one, one, one), far = (uint4)(two, two, two, two);
+    uint4 a = bitselect(my, p3, odd), b = bitselect(p1, my, odd);
+    uint4 c = bitselect(p2, p1, odd), d = bitselect(p3, p2, odd);
+    uint4 v0 = bitselect(a, c, far), v1 = bitselect(b, d, far);
+    uint4 v2 = bitselect(c, a, far), v3 = bitselect(d, b, far);
+    float4 lo = add4(f4_zero(), unpack_bf16x4((uint2)(v0.x, v0.y)));
+    float4 hi = add4(f4_zero(), unpack_bf16x4((uint2)(v0.z, v0.w)));
+    lo = add4(lo, unpack_bf16x4((uint2)(v1.x, v1.y)));
+    hi = add4(hi, unpack_bf16x4((uint2)(v1.z, v1.w)));
+    lo = add4(lo, unpack_bf16x4((uint2)(v2.x, v2.y)));
+    hi = add4(hi, unpack_bf16x4((uint2)(v2.z, v2.w)));
+    uint2 x = pack_bf16x4(add4(lo, unpack_bf16x4((uint2)(v3.x, v3.y))));
+    uint2 y = pack_bf16x4(add4(hi, unpack_bf16x4((uint2)(v3.z, v3.w))));
+    vstore4(u4_of(x.x, x.y, y.x, y.y), q, (__global uint*)dst);
+}
+
+#ifdef P2P_BULK
+// Above 1 the kernels take 256 registers, as matmuls do.
+#if P2P_BULK > 1
+#define P2P_BULK_REGS __attribute__((annotate("num-thread-per-eu 4")))
+#else
+#define P2P_BULK_REGS
+#endif
+
+#define STATUS_PROTOCOL 5u
+
+// Every peer has read what this slot held before.
+static inline bool round_acks(
+    __global const ulong* areas, ulong mine, ulong seq, uint me P2P_SYNC_PARAMS) {
+    return spin_peers(areas, mine, seq, me, 4u, seq - (ulong)2, true, false, false P2P_SYNC_ARGS);
+}
+
+// Every group fences, the last one raises all flags.
+static inline bool round_flags(
+    __global const ulong* areas, __global uint* ci, ulong mine, ulong seq, uint me,
+    ulong meta P2P_SYNC_PARAMS) {
+    bool last = last_cta(ci + 3u, sh_last, true);
+    // Local order is enough: every flag store releases by itself.
+    uint tid = lane_tid();
+    if (last && tid >= 1u && tid < 4u) {
+        ulong area = areas[(me + tid) & 3u];
+        if (meta != (ulong)0) store_rel_sys(size_of(area, seq, me, 4u), meta);
+        store_rel_sys(tail_of(area, seq, me, 4u), seq);
+    }
+    return spin_peers(areas, mine, seq, me, 4u, seq, false, false, false P2P_SYNC_ARGS);
+}
+
+// All lengths of an even exchange count 16-byte words.
+
+// Stores one part for each peer, the three in turns.
+static inline void bulk_send(
+    __global const ulong* areas, ulong seq, uint me, ulong from, uint words, uint stride) {
+    // Whole stores a group, so none starts inside a line.
+    uint nt = lane_nt(), per = ((words + group_blocks() - 1u) / group_blocks() + 15u) & ~15u;
+    uint lo = min(group_bid() * per, words), hi = min(lo + per, words);
+    uint a = (me + 1u) & 3u, b = me ^ 2u, c = (me + 3u) & 3u;
+    ulong out = slot_off(seq, me, 4u);
+    ulong to_a = areas[a] + out, to_b = areas[b] + out, to_c = areas[c] + out;
+    __global const uint4* src = (__global const uint4*)from;
+    for (uint q = lo + lane_tid(); q < hi; q += nt) {
+        uint4 x = src[(ulong)a * stride + q], y = x, z = x;
+        // Without a stride every peer gets the same part.
+        if (stride != 0u) {
+            y = src[(ulong)b * stride + q];
+            z = src[(ulong)c * stride + q];
+        }
+        store_u4_at(to_a, q, x);
+        store_u4_at(to_b, q, y);
+        store_u4_at(to_c, q, z);
+    }
+}
+
+// Stops where a peer sent a part of another shape.
+static inline bool bulk_fits(
+    ulong mine, ulong seq, uint me, ulong meta, __global uint* fault, __local int* stop) {
+    if (meta == (ulong)0) return true;
+    // Every lane must have read `stop` before one sets it.
+    barrier(CLK_LOCAL_MEM_FENCE);
+    uint r = lane_tid();
+    // Rows name their own start in the upper half.
+    ulong same = (uint)meta == 0u ? ~(ulong)0 : (ulong)0xffffffffu;
+    if (r < 4u && r != me && ((load_uc_u64(size_of(mine, seq, r, 4u)) ^ meta) & same) != (ulong)0) {
+        cas_fault(fault, STATUS_PROTOCOL);
+        *stop = 1;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    return *stop == 0;
+}
+
+// Adds the parts, or lands their rows side by side.
+static inline void bulk_land(
+    ulong mine, ulong seq, uint me, ulong own, ulong to, uint words, uint piece,
+    const bool add) {
+    uint a = (me + 1u) & 3u, b = me ^ 2u, c = (me + 3u) & 3u, step = lane_nt() * group_blocks();
+    ulong in_a = mine + slot_off(seq, a, 4u), in_b = mine + slot_off(seq, b, 4u);
+    ulong in_c = mine + slot_off(seq, c, 4u), home = to + ((ulong)(me * piece) << 4);
+    for (uint q = group_bid() * lane_nt() + lane_tid(); q < words; q += step) {
+        // Four loads are under way before the first store.
+        uint4 x = load_u4_at(in_a, q), y = load_u4_at(in_b, q), z = load_u4_at(in_c, q);
+        uint4 w = ((__global const uint4*)own)[q];
+        if (add) {
+            add_four(me, to, q, w, x, y, z);
+        } else {
+            // Three more pieces lie between two rows of one rank.
+            uint row = q / piece;
+            __global uint4* at = (__global uint4*)to + (row * 3u * piece + q);
+            at[a * piece] = x;
+            at[b * piece] = y;
+            at[c * piece] = z;
+            // A part that is in its place stays there.
+            if (own != home) at[me * piece] = w;
+        }
+    }
+}
+
+// `stride` parts the sends. Each row has `piece` words.
+#define P2P_BULK_ENTRY(NAME, ADD)                                                             \
+    P2P_BULK_REGS __attribute__((intel_reqd_sub_group_size(16))) __kernel void NAME(          \
+        __global const ulong* areas, __global uint* counters, __global uint* fault,           \
+        __global ulong* seq_ptr, ulong from_ptr, ulong to_ptr, ulong meta, uint words,        \
+        uint piece, uint stride, uint nr, uint me, uint sched, ulong timeout_ticks) {         \
+        P2P_LOCALS                                                                            \
+        P2P_BEGIN(fault, seq_ptr, timeout_ticks, seq)                                         \
+        ulong mine = areas[me], own = from_ptr + (((ulong)me * stride) << 4);                 \
+        __global uint* ci = counters + (uint)(seq & (RING - 1u)) * CNT_STRIDE;                \
+        if (!round_acks(areas, mine, seq, me P2P_SYNC_ARGS)) return;                          \
+        bulk_send(areas, seq, me, from_ptr, words, stride);                                   \
+        if (!round_flags(areas, ci, mine, seq, me, meta P2P_SYNC_ARGS)) return;               \
+        if (!bulk_fits(mine, seq, me, meta, fault, stop)) return;                             \
+        bulk_land(mine, seq, me, own, to_ptr, words, piece, ADD);                             \
+        finish_chunk(areas, ci, seq_ptr, seq, me, 4u, true P2P_LAST_ARG);                     \
+    }
+
+P2P_BULK_ENTRY(tessera_p2p_bulk_copy, false)
+P2P_BULK_ENTRY(tessera_p2p_bulk_add_bf16, true)
+#endif
+#endif

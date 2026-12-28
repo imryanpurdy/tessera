@@ -1,0 +1,110 @@
+// Flags here also free the parts of the exchange before.
+#define P2P_NEXT_ACKS 1
+// Sixteen rows of 3,840 values, in words of 16 bytes.
+#define LONE_WORDS 7680u
+
+// That launch has ended here, so nothing reads them now.
+static inline void next_acks(__global const ulong* areas, ulong seq, uint me) {
+    uint tid = lane_tid();
+    if (tid >= 1u && tid < 4u) {
+        __global ulong* ack = ack_of(areas[(me + tid) & 3u], 4u, me);
+        atomic_store_explicit((__global atomic_ulong*)ack, seq - (ulong)1, memory_order_relaxed,
+                              memory_scope_all_svm_devices);
+    }
+}
+
+// Raises this card's flags once its parts are out.
+static inline void next_flags(__global const ulong* areas, ulong seq, uint me) {
+    publish_tails(areas, seq, me, 4u, true, true, true);
+    next_acks(areas, seq, me);
+}
+
+// Turns the pass number once nobody here still reads it.
+static inline void next_pass(__global ulong* seq_ptr, ulong seq) {
+    atomic_store_explicit((__global atomic_ulong*)seq_ptr, seq + (ulong)1, memory_order_relaxed,
+                          memory_scope_device);
+}
+
+static inline void store_three(ulong a, ulong b, ulong c, uint q, uint4 v) {
+    store_u4_at(a, q, v);
+    store_u4_at(b, q, v);
+    store_u4_at(c, q, v);
+}
+
+// Every part of this group is out before any flag.
+static inline void parts_out(bool many) {
+    // One fence serves a thread. This orders its lanes before.
+    sub_group_barrier(CLK_GLOBAL_MEM_FENCE);
+    fence_rel(true);
+    if (!many) return;
+    barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
+    // The flags need a release behind what others sent.
+    if (get_sub_group_id() == 0u) fence_rel(true);
+}
+
+// One thread sends up to 16 rows, else all.
+static inline void few_send(
+    __global const ulong* areas, ulong seq, uint me, ulong src, uint words) {
+    uint threads = words <= LONE_WORDS ? 1u : get_num_sub_groups();
+    uint step = threads * get_max_sub_group_size();
+    if (get_sub_group_id() < threads) {
+        ulong out = slot_off(seq, me, 4u);
+        ulong to_a = areas[(me + 1u) & 3u] + out, to_b = areas[me ^ 2u] + out;
+        ulong to_c = areas[(me + 3u) & 3u] + out;
+        uint q = lane_tid();
+        __global const uint* own = (__global const uint*)src;
+        // Four loads are under way before their stores.
+        for (; q + 3u * step < words; q += 4u * step) {
+            uint4 v = vload4(q, own), w = vload4(q + step, own);
+            uint4 x = vload4(q + 2u * step, own), y = vload4(q + 3u * step, own);
+            store_three(to_a, to_b, to_c, q, v);
+            store_three(to_a, to_b, to_c, q + step, w);
+            store_three(to_a, to_b, to_c, q + 2u * step, x);
+            store_three(to_a, to_b, to_c, q + 3u * step, y);
+        }
+        for (; q < words; q += step) store_three(to_a, to_b, to_c, q, vload4(q, own));
+        parts_out(threads > 1u);
+    }
+}
+
+// Reads the pass number. The first group here sends.
+static inline bool next_begin(
+    __global uint* counters, __global uint* fault, __global ulong* seq_ptr, ulong* seq, bool* first,
+    __local int* sends, __local int* stop, __local ulong* sh_seq) {
+    uint all = get_num_groups(0), tid = lane_tid();
+    *first = true;
+    if (all == 1u) {
+        // Each thread reads both, so one group skips the barrier.
+        *seq = *(volatile __global const ulong*)seq_ptr;
+        // Only launches set a fault, and this one runs alone.
+        if (load_fault(fault) != 0u) return false;
+        if (tid == 0u) *stop = 0;
+        return true;
+    }
+    if (!p2p_begin(fault, seq_ptr, seq, stop, sh_seq)) return false;
+    if (tid == 0u) {
+        __global atomic_uint* came = (__global atomic_uint*)counters;
+        uint before = atomic_fetch_add_explicit(came, 1u, memory_order_relaxed, memory_scope_device);
+        *sends = before == 0u;
+        // By now every group holds the number.
+        if (before + 1u == all) {
+            atomic_store_explicit(came, 0u, memory_order_relaxed, memory_scope_device);
+            next_pass(seq_ptr, *seq);
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    *first = *sends != 0;
+    return true;
+}
+
+#ifdef P2P_LAST_ACKS
+// Frees the parts of an exchange that no other follows.
+__attribute__((reqd_work_group_size(16, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void tessera_p2p_last_acks(ulong a, ulong b, ulong c, ulong d, ulong seq, uint me) {
+    ulong4 areas = (ulong4)(a, b, c, d);
+    for (uint k = 1u; is_leader_thread() && k < 4u; k++) {
+        store_rel_sys(ack_of(areas[(me + k) & 3u], 4u, me), seq);
+    }
+}
+#endif

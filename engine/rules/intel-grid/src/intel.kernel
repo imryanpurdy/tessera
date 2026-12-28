@@ -437,10 +437,31 @@ static inline ulong spin_delay(ulong spin, uint steps) {
     return acc >> 63u;
 }
 
+// Without the hint a grown wait becomes a call.
+#ifdef P2P_HOST_STOP
+#define P2P_SPIN_FN static inline __attribute__((always_inline))
+
+// Long waits mark a host page. Its address follows `fault`.
+P2P_SPIN_FN bool host_stops(__global uint* fault, ulong want, ulong spin) {
+    __global ulong* page = (__global ulong*)load_uc_u64((__global const ulong*)fault + 1);
+    // Groups may wait apart, so each has a word.
+    store_uc_u64(page + (group_bid() & 255u), (want << 32) | (spin & 0xfffffffful));
+    // The host sets this once a peer is gone.
+    if (load_uc_u64(page + 256) == 0ul) return false;
+    cas_fault(fault, STATUS_TIMEOUT);
+    return true;
+}
+#else
+#define P2P_SPIN_FN static inline
+#define host_stops(fault, want, spin) false
+#endif
+
 // Thread 0 spins to want or the spin cap.
-static inline bool spin_ge(
+P2P_SPIN_FN bool spin_ge(
     __global const ulong* p, ulong want, ulong max_spins,
     __global uint* fault, __local int* stop) {
+    // The next wait may stop before all leave this.
+    int mark = (int)((uint)(ulong)p | 1u);
     if (get_local_id(0) == 0u) {
         ulong spin = 1ul;
         uint steps = 1u;
@@ -450,14 +471,14 @@ static inline bool spin_ge(
         ulong next_check = 256ul;
         while (load_acq_sys(p) < want) {
             if (load_fault(fault) != 0u) {
-                *stop = 1;
+                *stop = mark;
                 break;
             }
             if (spin >= next_check) {
                 next_check += 256ul;
-                if (max_spins != 0ul && spin > max_spins) {
+                if (host_stops(fault, want, spin) || (max_spins != 0ul && spin > max_spins)) {
                     cas_fault(fault, STATUS_TIMEOUT);
-                    *stop = 1;
+                    *stop = mark;
                     break;
                 }
             }
@@ -467,20 +488,21 @@ static inline bool spin_ge(
         }
     }
     work_group_barrier(CLK_LOCAL_MEM_FENCE);
-    if (*stop != 0) return false;
+    if (*stop == mark) return false;
     fence_acq();
     return true;
 }
 
-static inline bool last_cta(__global uint* cnt, __local int* is_last, bool sys) {
+// True for the last of `all` groups to come.
+static inline bool last_of(__global uint* cnt, __local int* is_last, bool sys, uint all) {
     fence_rel(sys);
     work_group_barrier(CLK_GLOBAL_MEM_FENCE);
     // Skip the block counter for a single CTA.
-    if (get_num_groups(0) == 1u) return true;
+    if (all == 1u) return true;
     if (get_local_id(0) == 0u) {
         uint prev = atomic_fetch_add_explicit(
             (__global atomic_uint*)cnt, 1u, memory_order_acq_rel, memory_scope_device);
-        int last = (prev + 1u == (uint)get_num_groups(0)) ? 1 : 0;
+        int last = (prev + 1u == all) ? 1 : 0;
         *is_last = last;
         if (last) {
             atomic_store_explicit(
@@ -492,15 +514,21 @@ static inline bool last_cta(__global uint* cnt, __local int* is_last, bool sys) 
     return *is_last != 0;
 }
 
+static inline bool last_cta(__global uint* cnt, __local int* is_last, bool sys) {
+    return last_of(cnt, is_last, sys, group_blocks());
+}
+
 static inline bool p2p_begin(
     __global uint* fault, __global ulong* seq_ptr, ulong* base_seq,
     __local int* stop, __local ulong* sh_seq) {
     if (get_local_id(0) == 0u) {
-        *stop = (load_fault(fault) != 0u) ? 1 : 0;
-        *sh_seq = load_acq_sys(seq_ptr);
+        uint bad = load_fault(fault);
+        ulong now = load_acq_sys(seq_ptr);
+        *stop = 0;
+        // Zero tells of a fault. `stop` may change too early.
+        *sh_seq = bad != 0u ? (ulong)0 : now;
     }
     work_group_barrier(CLK_LOCAL_MEM_FENCE);
-    if (*stop != 0) return false;
     *base_seq = *sh_seq;
-    return true;
+    return *base_seq != (ulong)0;
 }
