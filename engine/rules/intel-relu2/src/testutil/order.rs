@@ -91,7 +91,7 @@ fn exponent(v: f32) -> Option<i32> {
     (v != 0.0).then(|| stored.max(1) as i32 - 127)
 }
 
-/// A call as the chip does it, in 27 bits.
+/// The chip's result of one call, in 27 bits.
 fn grid(sum: f32, x: &[f32], w: &[f32]) -> f32 {
     let (mut top, mut all) = (None, 0.0);
     for (x, w) in x.chunks(4).zip(w.chunks(4)) {

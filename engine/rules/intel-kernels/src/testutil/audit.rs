@@ -48,7 +48,7 @@ pub(crate) fn owned_ty(sh: Vec<DimExpr>) -> TensorType {
     }
 }
 
-/// BF16 rows of one rank, as a step leaves them.
+/// BF16 rows of one rank after a step.
 fn owned_rows(sh: Vec<DimExpr>) -> TensorType {
     TensorType {
         dtype: DType::Bf16,

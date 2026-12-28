@@ -129,7 +129,7 @@ fn uploads_reach_far() -> Result<(), Error> {
         };
         for bytes in [4, 4096, 64 << 10] {
             let spots = [512, EDGE - bytes as u64, EDGE + 512, EDGE + (1 << 29)];
-            // What a cut place would hit, then the place.
+            // The place cut to 32 bits, then the place itself.
             for at in spots {
                 ctx.zero(far.device_ptr() + at % EDGE, bytes)?;
                 ctx.zero(far.device_ptr() + at, bytes)?;

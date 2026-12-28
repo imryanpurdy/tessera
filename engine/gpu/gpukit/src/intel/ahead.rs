@@ -203,9 +203,7 @@ impl Context {
         }
     }
 
-    /// Queues a copy as a region's one row, without waiting.
-    ///
-    /// With copy offload the driver cuts a region's offset to 32 bits.
+    /// Queues a copy as one row of a region.
     fn copy_row(
         &self,
         list: Handle,
@@ -213,6 +211,7 @@ impl Context {
         from: *const c_void,
         size: usize,
     ) -> Result<(), Error> {
+        // Copy offload cuts a region's offset to 32 bits.
         let (row, copy) = (Region([0, 0, 0, size as u32, 1, 1]), self.0.api.copy_region);
         // SAFETY: both hold `size` bytes. The call reads `row` itself.
         let call = unsafe { copy(list, to, &row, 0, 0, from, &row, 0, 0, NO_EVENT, 0, null()) };

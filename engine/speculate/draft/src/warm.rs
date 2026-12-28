@@ -32,9 +32,7 @@ pub(crate) fn warm_contexts(base_end: usize, max_ctx: usize, deep: bool) -> Vec<
 }
 
 impl DraftCore {
-    /// Lowers and builds the plans of `items`.
-    ///
-    /// `only` selects row counts. Empty selects all.
+    /// Lowers and builds `items`. An empty `only` selects every row.
     pub(crate) fn warm_items(
         &mut self,
         mut items: Vec<WarmItem>,
