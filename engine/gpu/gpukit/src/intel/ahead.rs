@@ -195,14 +195,17 @@ impl Context {
         // SAFETY: `room` gave this many free bytes.
         unsafe { at.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
         let list = queues.list(false)?;
+        let near = queues.memory.near(to, bytes.len());
         let to = to as *mut c_void;
         match bytes.len() {
-            size @ ..=SMALL => self.copy_row(list, to, at.cast(), size),
+            size @ ..=SMALL if near => self.copy_row(list, to, at.cast(), size),
             size => self.copy(list, to, at.cast(), size),
         }
     }
 
     /// Queues a copy as a region's one row, without waiting.
+    ///
+    /// With copy offload the driver cuts a region's offset to 32 bits.
     fn copy_row(
         &self,
         list: Handle,

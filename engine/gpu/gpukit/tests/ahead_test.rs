@@ -116,6 +116,40 @@ fn uploads_keep_turns() -> Result<(), Error> {
     })
 }
 
+/// Small uploads arrive on both sides of 4 GiB.
+#[test]
+fn uploads_reach_far() -> Result<(), Error> {
+    in_turn(|ctx| {
+        const EDGE: u64 = 1 << 32;
+        let far = DeviceBuffer::alloc(ctx, (5 << 30) as usize)?;
+        let word = |at: u64| -> Result<u32, Error> {
+            let mut word = [0; 4];
+            ctx.download(far.device_ptr() + at, &mut word)?;
+            Ok(u32::from_ne_bytes(word))
+        };
+        for bytes in [4, 4096, 64 << 10] {
+            let spots = [512, EDGE - bytes as u64, EDGE + 512, EDGE + (1 << 29)];
+            // What a cut place would hit, then the place.
+            for at in spots {
+                ctx.zero(far.device_ptr() + at % EDGE, bytes)?;
+                ctx.zero(far.device_ptr() + at, bytes)?;
+            }
+            for (i, at) in spots.into_iter().enumerate() {
+                let given = (i as u32 + 1).to_ne_bytes().repeat(bytes / 4);
+                ctx.upload(far.device_ptr() + at, &given)?;
+            }
+            ctx.finish()?;
+            let last = bytes as u64 - 4;
+            for (i, at) in spots.into_iter().enumerate() {
+                let got = [word(at)?, word(at + last)?];
+                assert_eq!(got, [i as u32 + 1; 2], "{bytes} bytes at {at}");
+            }
+            assert_eq!(word((1 << 29) + last)?, 0, "{bytes} bytes hit a low place");
+        }
+        Ok(())
+    })
+}
+
 /// The host goes on while uploads wait behind running work.
 #[test]
 fn uploads_never_wait() -> Result<(), Error> {
