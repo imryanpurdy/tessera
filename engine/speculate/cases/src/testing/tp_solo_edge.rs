@@ -394,8 +394,14 @@ fn tree_verify(
         )
     };
     let run = |te: &mut Engine| {
-        te.step_tree_verify(&ONE_ROW, &[0], &[0, 1, 0], &[pick], taps)
-            .map(drop)
+        te.step_tree_verify(
+            &ONE_ROW,
+            &[0],
+            &[0, 1, 0],
+            std::slice::from_ref(&pick),
+            taps,
+        )
+        .map(drop)
     };
     let lead = |te: &mut Engine| {
         if clear_lead {

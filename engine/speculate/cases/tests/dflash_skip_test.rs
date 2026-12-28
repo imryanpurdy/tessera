@@ -122,7 +122,10 @@ fn dflash_batch_skip() {
             run_checked(&mut batch, &prompts[..count], &wants[..count]);
             let m = win.finish();
             assert!(
-                m["tessera:spec_draft_us_total"] > 0 && m["tessera:spec_verify_us_total"] > 0,
+                ["draft", "verify"]
+                    .iter()
+                    .all(|p| m[&format!("tessera:spec_{p}_us_total")[..]] > 0
+                        && m[&format!("tessera:spec_{p}_passes_total")[..]] > 0),
                 "{m:?}"
             );
             if allow_zero {
@@ -203,6 +206,21 @@ check_tests! {
     dflash_staged_d2d_parity => d2d::dflash_staged_d2d_parity;
     dflash_online_ttt => run_ttt_checks;
     sampling_think_phase => sampling::run_sampling_checks;
+    cut_verifies_alike => sampling::cut_verifies_alike;
+    cut_picks_alike => sampling::cut_picks_alike;
+    cut_parts_alike => sampling::cut_parts_alike;
+    cut_plans_alike => sampling::cut_plans_alike;
+    cut_batches_alike => sampling::cut_batches_alike;
+    cut_grammars_alike => sampling::cut_grammars_alike;
+    split_heads_alike => sampling::split_heads_alike;
+    own_checks_alike => sampling::own_checks_alike;
+    ranks_hold_same_pages => sampling::ranks_hold_same_pages;
+    short_heads_alike => sampling::short_heads_alike;
+    scored_drafts_alike => sampling::scored_drafts_alike;
+    ranks_match_tails => sampling::ranks_match_tails;
+    tails_match_plain => sampling::tails_match_plain;
+    wrong_drafts_greedy => sampling::wrong_drafts_greedy;
+    wrong_drafts_sampled => sampling::wrong_drafts_sampled;
     dflash_beam_tree => run_beam_checks;
     spec_len_dual => run_spec_len_checks;
     host_embed_tp_dual => ple::host_embed_tp_dual;
@@ -216,10 +234,16 @@ check_tests! {
     mla_tree_parity => mla_tree_parity;
     stateful_tree_verify => stateful_tree_verify;
     ple_mtp_reuses => mtp_reuse::ple_mtp_reuses;
+    ranks_draft_alone => mtp_reuse::ranks_draft_alone;
+    late_rows_alike => mtp_reuse::late_rows_alike;
+    ranks_keep_tool_slot => mtp_reuse::ranks_keep_tool_slot;
+    ranks_lose_clients => mtp_reuse::ranks_lose_clients;
+    ranks_begin_together => mtp_reuse::ranks_begin_together;
     short_mtp_keeps => mtp_reuse::short_mtp_keeps;
     mixed_mtp_keeps => mtp_reuse::mixed_mtp_keeps;
     paged_mismatch_err => mtp_reuse::paged_mismatch_err;
     ds41_yoco_dspark_parity => guided_head::ds41_yoco_dspark_parity;
+    undrafted_rounds_store => mtp_store::undrafted_rounds_store;
 }
 
 #[test]

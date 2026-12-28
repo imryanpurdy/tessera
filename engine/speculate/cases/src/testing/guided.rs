@@ -20,11 +20,11 @@ use tessera_trace::Norm;
 
 /// Guide that alternates allowed sets with a mid-stream forced span.
 #[derive(Clone)]
-struct SpanGuide {
-    stage: usize,
-    span: Vec<u32>,
-    picks: Vec<Allowed>,
-    forkable: bool,
+pub(super) struct SpanGuide {
+    pub(super) stage: usize,
+    pub(super) span: Vec<u32>,
+    pub(super) picks: Vec<Allowed>,
+    pub(super) forkable: bool,
 }
 
 impl Guide for SpanGuide {

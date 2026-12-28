@@ -1,8 +1,21 @@
 //! Sampling, thinking-limit, and think-phase checks.
 
-mod seeded;
+pub(super) mod cut;
+mod cut_ranks;
+mod page_ranks;
+mod planned;
+pub(super) mod seeded;
 pub(super) mod shaped;
+mod tails;
 
+pub use cut::{cut_parts_alike, cut_picks_alike, cut_plans_alike, cut_verifies_alike};
+pub use cut_ranks::{
+    cut_batches_alike, cut_grammars_alike, own_checks_alike, scored_drafts_alike,
+    short_heads_alike, split_heads_alike,
+};
+pub use page_ranks::ranks_hold_same_pages;
+pub use planned::{wrong_drafts_greedy, wrong_drafts_sampled};
+pub use tails::{ranks_match_tails, tails_match_plain};
 use tessera_engine_hooks::gumbel::{GumbelKey, decode_lattice, decode_logits};
 use tessera_engine_hooks::sample::{Sampler, Sampling, Target, accept, top_above};
 use tessera_engine_hooks::{Allowed, Edit, Pick, Request, ThinkLimit, ThinkPhase, TokenSeq};

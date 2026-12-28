@@ -1,6 +1,9 @@
 //! TP host-tier KV move replay regression tests.
 
+pub(super) mod cuts;
+
 use super::ranks;
+use cuts::{HostCut, RowCounts};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -19,7 +22,8 @@ use tessera_gpukit::Platform;
 use tessera_lower::{Launching, Plan, Precision, kept as layout};
 use tessera_models::decoder;
 use tessera_models::shared::Swiglu;
-use tessera_run::{Base, Error as RunError, Run, SavedKv, TapStageOp, TapStageOut};
+use tessera_run::{Base, Best, Error as RunError, RowCut, Run, SavedKv};
+use tessera_run::{TapStageOp, TapStageOut};
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 
@@ -40,6 +44,7 @@ enum Fault {
     Err(Move),
 }
 
+#[derive(Default)]
 struct SharedState {
     trace: Mutex<Vec<Trace>>,
     opened: Mutex<Vec<(u32, bool, String)>>,
@@ -47,19 +52,14 @@ struct SharedState {
     host_live: Mutex<HashSet<u32>>,
 }
 
-impl SharedState {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            trace: Mutex::new(Vec::new()),
-            opened: Mutex::new(Vec::new()),
-            done: AtomicUsize::new(0),
-            host_live: Mutex::new(HashSet::new()),
-        })
-    }
-}
-
 struct SpyRun {
     inner: Box<dyn Run>,
+    cut: HostCut,
+    cuts: RowCounts,
+    /// Rows of the queued cut.
+    started: Vec<Option<Best>>,
+    /// Whether nobody waited for the last launch.
+    queued: bool,
     rank: u32,
     vram_pages: u32,
     seen: usize,
@@ -70,6 +70,23 @@ struct SpyRun {
 }
 
 impl SpyRun {
+    fn new(inner: Box<dyn Run>, rank: u32, vram_pages: u32, shared: Arc<SharedState>) -> Self {
+        Self {
+            inner,
+            cut: HostCut::Off,
+            cuts: RowCounts::default(),
+            started: Vec::new(),
+            queued: false,
+            rank,
+            vram_pages,
+            seen: 0,
+            flying: Vec::new(),
+            fault: Fault::None,
+            wait_pass: false,
+            shared,
+        }
+    }
+
     fn wrap(
         eng: &mut Engine,
         rank: u32,
@@ -79,15 +96,11 @@ impl SpyRun {
         shared: Arc<SharedState>,
     ) {
         wrap_runner(eng, |inner| {
+            let spy = Self::new(inner, rank, vram, shared);
             Box::new(Self {
-                inner,
-                rank,
-                vram_pages: vram,
-                seen: 0,
-                flying: Vec::new(),
                 fault,
                 wait_pass,
-                shared,
+                ..spy
             })
         });
     }
@@ -103,11 +116,16 @@ macro_rules! fwd_spy {
 }
 
 impl Run for SpyRun {
+    fn row_cut(&mut self) -> Option<&mut dyn RowCut> {
+        (self.cut != HostCut::Off).then_some(self as _)
+    }
+
     fwd_spy!(ref base() -> &Base);
     fwd_spy!(mut base_mut() -> &mut Base);
     fwd_spy!(ref validate_plan(plan: &Plan) -> Result<(), RunError>);
     fwd_spy!(mut replan(plan: &Plan) -> Result<(), RunError>);
     fwd_spy!(mut replan_shared(plan: Arc<Plan>) -> Result<(), RunError>);
+    fwd_spy!(mut ahead() -> Option<&mut dyn tessera_run::Ahead>);
     fwd_spy!(mut gather(plan: &Plan, jobs: &mut Vec<tessera_run::kernels::Pending>) -> ());
     fwd_spy!(mut build(jobs: Vec<tessera_run::kernels::Pending>) -> Result<(), RunError>);
     fwd_spy!(mut stage_weights(plan: &Plan) -> Result<(), RunError>);
@@ -261,7 +279,14 @@ impl Run for SpyRun {
         self.inner.copy_kept_pages(page, copies, sparse)
     }
 
+    fn queue(&mut self, steps: Range<usize>) -> Result<(), RunError> {
+        let ran = self.submit(steps);
+        self.queued = ran.is_ok();
+        ran
+    }
+
     fn submit(&mut self, steps: Range<usize>) -> Result<(), RunError> {
+        self.queued = false;
         self.shared
             .trace
             .lock()
@@ -295,10 +320,6 @@ impl Run for SpyRun {
             buf.copy_from_slice(&raw);
         }
         res
-    }
-
-    fn queue(&mut self, steps: Range<usize>) -> Result<(), RunError> {
-        self.submit(steps)
     }
 }
 
@@ -355,7 +376,7 @@ fn spy_ranks<A, B: Send>(
     lead: impl FnOnce(&mut Engine) -> A,
     follow: impl FnOnce(&mut Engine) -> B + Send,
 ) -> (A, B, Vec<Trace>) {
-    let shared = SharedState::new();
+    let shared = Arc::<SharedState>::default();
     let open = |rank: u32, s, c| {
         let spy = (faults[rank as usize], false);
         open_spy(&m(), [s, c], rank, spy, shared.clone())
@@ -591,7 +612,7 @@ fn tp_host_kv_wire() {
 }
 
 fn tp_hooks_grow_kept() {
-    let shared = SharedState::new();
+    let shared = Arc::<SharedState>::default();
     let [[s0, s1], [c0, c1]] = loopback_links();
     let run_side = |e: &mut Engine| {
         let (mut kept, vram) = kept_of(e);
@@ -868,7 +889,7 @@ fn tp_host_pool_share() {
         (1, true, "lead", "follow:spy-shared-offer"),
     ];
     for (kv_heads, want_repl, want0, want1) in cases {
-        let shared = SharedState::new();
+        let shared = Arc::<SharedState>::default();
         let spy = (Fault::None, false);
         let open = |rank, s, c| open_spy(&kv_model(kv_heads), [s, c], rank, spy, shared.clone());
         let ((), res) = ranks(open, |e| e.dismiss().unwrap(), |e| e.follow());

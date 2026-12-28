@@ -11,15 +11,18 @@ pub mod guided_head;
 mod gumbel;
 mod helpers;
 pub mod mtp_reuse;
+pub mod mtp_store;
 pub mod ple;
 pub mod ranks_state;
 pub mod sampling;
 mod spec_len;
+pub mod step_rows;
 mod suffix;
 pub mod tp_dfly_edge;
 pub mod tp_host_kv;
 pub mod tp_kv_grow;
 pub mod tp_kv_proto;
+pub mod tp_page_vote;
 pub mod tp_rank_abort;
 pub mod tp_solo_edge;
 mod tree;
@@ -34,7 +37,8 @@ pub use helpers::{
     greedy_answers, open_dflash, open_drafter, open_mtp, open_mtp_on, open_mtp_pair,
     open_tp_dflash, open_tp_pair, ple_file, ranks, ssd_stores, tight_paged,
 };
-pub use sampling::shaped::{knob_off_answers, solo_sampled_launches};
+pub use sampling::seeded::card;
+pub use sampling::shaped::{Launches, Pair, Shaped, knob_off_answers, solo_sampled_launches};
 pub use spec_len::run_spec_len_checks;
 pub use suffix::run_suffix_checks;
 pub use tree::{
@@ -72,6 +76,13 @@ macro_rules! fwd_hooks_common {
         }
     };
     (@no_copy) => {
+        $crate::fwd_hooks_common!(@no_pick);
+        $crate::fwd_hooks_common! { @m
+            fn pick_hidden_ext(&mut self, a: Option<u64>, h: Option<&[f32]>, r: usize, v: Option<usize>, lp: bool) -> Result<(Vec<u32>, Option<Vec<f32>>), tessera_engine_hooks::Error>;
+            fn pick_hidden_rows(&mut self, a: &[u64], v: Option<usize>, lp: bool) -> Result<(Vec<u32>, Option<Vec<f32>>), tessera_engine_hooks::Error>;
+        }
+    };
+    (@no_pick) => {
         $crate::fwd_hooks_common! { @m
             fn context(&self) -> usize;
             fn slots(&self) -> usize;
@@ -83,10 +94,9 @@ macro_rules! fwd_hooks_common {
             fn tap_width(&self) -> Option<usize>;
             fn draft_taps(&self) -> Result<usize, tessera_engine_hooks::Error>;
             fn draft_vocab_cap(&self) -> Option<usize>;
+            fn draft_ids(&self) -> Option<&std::sync::Arc<[u32]>>;
             fn vocab_width(&self) -> Option<usize>;
             fn fill_ple_tokens(&mut self, t: &[u32], f: usize) -> Result<Option<tessera_interp::Tensor>, tessera_engine_hooks::Error>;
-            fn pick_hidden_ext(&mut self, a: Option<u64>, h: Option<&[f32]>, r: usize, v: Option<usize>, lp: bool) -> Result<(Vec<u32>, Option<Vec<f32>>), tessera_engine_hooks::Error>;
-            fn pick_hidden_rows(&mut self, a: &[u64], v: Option<usize>, lp: bool) -> Result<(Vec<u32>, Option<Vec<f32>>), tessera_engine_hooks::Error>;
             fn moe_shape(&self) -> Option<(usize, usize)>;
             fn has_ple(&self) -> bool;
             fn has_tree_verify(&self) -> bool;

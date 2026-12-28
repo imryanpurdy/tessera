@@ -6,8 +6,9 @@ use super::tp_kv_grow::{
     greedy, mtp_rank, over_budget, paged_recipe, ramp, ranked_dflash, run_dfly_tp,
 };
 use crate::testing::{ids_of, run_all};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tessera_engine::kv::{Aged, Error as KvError, PageCopy};
 use tessera_engine::testing::{host_settings, image, req, two_place};
@@ -23,19 +24,25 @@ use tessera_speculate::{
     MtpDrafter, SpecLen, check_ranked_pool, dual_grow_kv_pool, dual_shrink_pool, finish_admit_grow,
     grow_admit_pool,
 };
-type ResizeFn = Box<dyn FnMut(usize) -> Result<usize, Error> + Send>;
-struct Link(Sender<usize>, Receiver<usize>);
+pub(super) type ResizeFn = Box<dyn FnMut(usize) -> Result<usize, Error> + Send>;
+pub(super) struct Link(Sender<usize>, Receiver<usize>);
 fn pair_links() -> [Link; 2] {
     let ((tx0, rx1), (tx1, rx0)) = (channel(), channel());
     [Link(tx0, rx0), Link(tx1, rx1)]
 }
-struct StubHooks {
+pub(super) struct StubHooks {
     rank: Option<u32>,
     link: Link,
     lanes: Option<Lanes>,
     min: usize,
-    max: usize,
+    pub(super) max: usize,
     on_resize: Option<ResizeFn>,
+    /// Launches of page copies so far.
+    pub(super) copies: Arc<AtomicUsize>,
+    /// The copy launch that fails, counted from one.
+    pub(super) bad_copy: usize,
+    /// This rank's word in each vote.
+    pub(super) votes: Arc<Mutex<Vec<usize>>>,
 }
 macro_rules! stub_todo {
     ($($sig:tt)*) => { $($sig)* { unimplemented!() } };
@@ -72,7 +79,12 @@ impl Hooks for StubHooks {
         }
         Ok(got)
     }
+    fn copy_kept_pages(&mut self, _: usize, _: &[PageCopy], _: Option<bool>) -> Result<(), Error> {
+        let at = self.copies.fetch_add(1, Ordering::Relaxed) + 1;
+        (at != self.bad_copy).then_some(()).ok_or(Error::Wire)
+    }
     fn sync_min(&mut self, v: usize) -> Result<usize, Error> {
+        self.votes.lock().unwrap().push(v);
         self.link.0.send(v).map_err(|_| Error::Wire)?;
         let other = self
             .link
@@ -90,7 +102,6 @@ impl Hooks for StubHooks {
     stub_todo!(fn sync(&mut self, _: bool, _: u32) -> Result<bool, Error>);
     stub_todo!(fn commit(&mut self, _: usize) -> Result<(), Error>);
     stub_todo!(fn grow_kept(&mut self, _: &mut Kept, _: &[Row]) -> Result<(), Error>);
-    stub_todo!(fn copy_kept_pages(&mut self, _: usize, _: &[PageCopy], _: Option<bool>) -> Result<(), Error>);
     stub_todo!(fn restore_kv(&mut self, _: Option<&mut Kept>, _: u32, _: &[u32], _: usize, _: bool) -> Result<usize, Error>);
     stub_todo!(fn spill_kv(&mut self, _: Option<&Kept>, _: u32, _: &[u32], _: bool));
     stub_todo!(fn fill_local(&mut self, _: &[Row]) -> Result<(), Error>);
@@ -100,11 +111,11 @@ impl Hooks for StubHooks {
     stub_todo!(fn logits_local(&mut self, _: &[Row], _: &[u32], _: bool, _: bool) -> Result<(Vec<f32>, usize, Option<TapsBuf>), Error>);
     stub_todo!(fn launch_local(&mut self, _: &[Row], _: &[u32], _: Head, _: bool, _: bool) -> Result<(Vec<u32>, Option<TapsBuf>), Error>);
 }
-struct StubPeer {
-    lanes: Lanes,
-    min: usize,
-    max: usize,
-    on_resize: Option<ResizeFn>,
+pub(super) struct StubPeer {
+    pub(super) lanes: Lanes,
+    pub(super) min: usize,
+    pub(super) max: usize,
+    pub(super) on_resize: Option<ResizeFn>,
 }
 impl KeptPeer for StubPeer {
     stub_fns! {
@@ -127,14 +138,16 @@ impl KeptPeer for StubPeer {
         Ok(())
     }
 }
-fn two_ranks<T: Send + 'static>(run: impl Fn(u32, Link) -> T + Send + Sync + 'static) -> (T, T) {
+pub(super) fn two_ranks<T: Send + 'static>(
+    run: impl Fn(u32, Link) -> T + Send + Sync + 'static,
+) -> (T, T) {
     let [l0, l1] = pair_links();
     let run = std::sync::Arc::new(run);
     let r1 = std::sync::Arc::clone(&run);
     let f = std::thread::spawn(move || r1(1, l1));
     (run(0, l0), f.join().unwrap())
 }
-fn hooks(rank: u32, link: Link, lanes: Lanes, on_resize: Option<ResizeFn>) -> StubHooks {
+pub(super) fn hooks(rank: u32, link: Link, lanes: Lanes, on_resize: Option<ResizeFn>) -> StubHooks {
     StubHooks {
         rank: Some(rank),
         link,
@@ -142,6 +155,9 @@ fn hooks(rank: u32, link: Link, lanes: Lanes, on_resize: Option<ResizeFn>) -> St
         min: 1,
         max: 8,
         on_resize,
+        copies: Arc::default(),
+        bad_copy: 0,
+        votes: Arc::default(),
     }
 }
 /// Mixed paged/split layouts agree before branching without deadlock.
@@ -291,6 +307,9 @@ pub fn tp_unranked_required_cap() {
         min: 1,
         max: 8,
         on_resize: Some(Box::new(|_| Err(over_budget(1)))),
+        copies: Arc::default(),
+        bad_copy: 0,
+        votes: Arc::default(),
     };
     let mut c = BatchCore::new(&mut h, 2, 64, true);
     assert!(!grow_admit_pool(&mut c, &mut (), 3, false).unwrap());

@@ -1,6 +1,6 @@
 //! 2-rank collective speculative KV growth tests.
 use tessera_speculate_cases::testing::{
-    tp_dfly_edge, tp_kv_grow, tp_kv_proto, tp_rank_abort, tp_solo_edge,
+    tp_dfly_edge, tp_kv_grow, tp_kv_proto, tp_page_vote, tp_rank_abort, tp_solo_edge,
 };
 macro_rules! kv_cases {
     ($($m:ident => [$($n:ident),* $(,)?]);* $(;)?) => {
@@ -33,6 +33,10 @@ kv_cases! {
         tp_solo_anchor_diverge, tp_batch_vocab_mismatch, tp_tree_missing_role,
         tp_tree_unsynced_lead, tp_tree_width_mismatch, tp_dflash_anchor_diverge,
         tp_tree_ple_port, tp_slot_split_diverge, tp_sliced_ple_port,
+    ];
+    tp_page_vote => [
+        short_rank_undoes_all, failed_copy_undoes_all, late_failure_undoes_all,
+        fewer_rows_kept, shared_page_copies, late_growth_alike,
     ];
     tp_rank_abort => [
         tp_drafter_sums_first, tp_agree_bytes_fit, tp_dfly_short_ids,
