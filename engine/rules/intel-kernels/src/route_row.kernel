@@ -1,0 +1,138 @@
+// One SIMD32 thread routes one row, all in registers.
+
+#ifndef INTEL_KERNELS_ROUTE_ROW
+#define INTEL_KERNELS_ROUTE_ROW
+
+// Four slots of 32 lanes make a set.
+#define RR_SETS (RR_WIDTH / 128u)
+
+// Below every key, so a picked expert never wins again.
+#define RR_USED INT_MIN
+
+// Four BF16 slots, widened to FP32.
+static inline float4 rr_wide(ushort4 h) {
+    return (float4)(ik_bf2f(h.s0), ik_bf2f(h.s1), ik_bf2f(h.s2), ik_bf2f(h.s3));
+}
+
+#ifdef RR_IN_BF16
+#define RR_IN global const ushort
+#define RR_RAW4(p) rr_wide(intel_sub_group_block_read_us4(p))
+#else
+#define RR_IN global const uint
+#define RR_RAW4(p) as_float4(intel_sub_group_block_read4(p))
+#endif
+
+#ifdef RR_BIAS_BF16
+#define RR_BIAS global const ushort
+#define RR_BIAS4(p) rr_wide(intel_sub_group_block_read_us4(p))
+#else
+#define RR_BIAS global const uint
+#define RR_BIAS4(p) as_float4(intel_sub_group_block_read4(p))
+#endif
+
+#ifdef RR_OUT_BF16
+#define RR_OUT global ushort
+#define RR_STORE(v) ik_f2bf(v)
+#else
+#define RR_OUT global float
+#define RR_STORE(v) (v)
+#endif
+
+#ifdef RR_UNIT_BF16
+#define RR_ROUND(v) ik_bf2f(ik_f2bf(v))
+#else
+#define RR_ROUND(v) (v)
+#endif
+
+// A tag holds the expert above its BF16 score.
+typedef struct {
+    int key;
+    uint tag;
+} rr_best;
+
+// Integers in the order of the floats, -inf included.
+static inline int rr_order(float x) {
+    int i = as_int(x);
+    return i ^ (int)((uint)(i >> 31) >> 1u);
+}
+
+// `a` holds the lower experts and wins ties.
+static inline rr_best rr_max(rr_best a, rr_best b) {
+    a.tag = (b.key > a.key) ? b.tag : a.tag;
+    a.key = max(a.key, b.key);
+    return a;
+}
+
+// Best expert of one set, per lane.
+static inline rr_best rr_set(private const rr_best *s) {
+    return rr_max(rr_max(s[0], s[1]), rr_max(s[2], s[3]));
+}
+
+// Four pointers fill the free argument bytes; numbers are macros.
+__attribute__((intel_reqd_sub_group_size(32)))
+__attribute__((reqd_work_group_size(32, 1, 1)))
+kernel void intel_route_row(RR_IN *inp, RR_BIAS *bias, RR_OUT *out_gates, global uint *out_ids) {
+    uint row = (uint)get_group_id(0);
+    uint me = get_sub_group_local_id();
+    inp += (ulong)row * RR_WIDTH;
+
+    // All loads leave before the first wait.
+    float4 raw[RR_SETS];
+    float4 add[RR_SETS];
+    #pragma unroll
+    for (uint g = 0u; g < RR_SETS; g++) {
+        raw[g] = RR_RAW4(inp + g * 128u);
+        add[g] = RR_BIAS4(bias + g * 128u);
+    }
+
+    rr_best all[RR_SETS][4];
+    rr_best best[RR_SETS];
+    #pragma unroll
+    for (uint g = 0u; g < RR_SETS; g++) {
+        #pragma unroll
+        for (uint i = 0u; i < 4u; i++) {
+            ushort sc = ik_f2bf(ik_sigmoid(raw[g][i]));
+            all[g][i].key = rr_order(ik_bf2f(sc) + add[g][i]);
+            all[g][i].tag = (((g * 4u + i) * 32u + me) << 16u) | sc;
+        }
+        best[g] = rr_set(all[g]);
+    }
+
+    // Pick `j` stays in lane `j`.
+    uint pick = 0u;
+    float sum = 0.0f;
+    __attribute__((opencl_unroll_hint(1)))
+    for (uint j = 0u; j < RR_K; j++) {
+        rr_best m = best[0];
+        #pragma unroll
+        for (uint g = 1u; g < RR_SETS; g++) {
+            m = rr_max(m, best[g]);
+        }
+        // The smallest tag is the lowest of equal experts.
+        int top = sub_group_reduce_max(m.key);
+        uint win = sub_group_reduce_min((m.key == top) ? m.tag : UINT_MAX);
+        pick = (me == j) ? win : pick;
+        sum += ik_bf2f((ushort)win);
+        // Only the winner's set changes.
+        #pragma unroll
+        for (uint g = 0u; g < RR_SETS; g++) {
+            if ((win >> 23u) == g) {
+                #pragma unroll
+                for (uint i = 0u; i < 4u; i++) {
+                    all[g][i].key = (all[g][i].tag == win) ? RR_USED : all[g][i].key;
+                }
+                best[g] = rr_set(all[g]);
+            }
+        }
+    }
+
+    float inv = (sum != 0.0f) ? (1.0f / sum) : 0.0f;
+    float v = RR_ROUND(ik_bf2f((ushort)pick) * inv);
+    if (me < RR_K) {
+        ulong at = (ulong)row * RR_K + me;
+        out_gates[at] = RR_STORE(v * RR_SCALE);
+        out_ids[at] = RR_FIRST + (pick >> 16u);
+    }
+}
+
+#endif

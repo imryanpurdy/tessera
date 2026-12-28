@@ -1,0 +1,184 @@
+// Intel Xe2 SIMD16 MoE router kernel.
+
+#ifndef INTEL_KERNELS_ROUTE
+#define INTEL_KERNELS_ROUTE
+
+#ifdef IK_IN_BF16
+#define IK_IN_PTR global const ushort *
+#define IK_LD_IN(p, i) ik_ld1_bf16((p), (i))
+#else
+#define IK_IN_PTR global const float *
+#define IK_LD_IN(p, i) ik_ld1_f32((p), (i))
+#endif
+
+#ifdef IK_BIAS_BF16
+#define IK_BIAS_PTR global const ushort *
+#define IK_LD_BIAS(p, i) ik_ld1_bf16((p), (i))
+#else
+#define IK_BIAS_PTR global const float *
+#define IK_LD_BIAS(p, i) ik_ld1_f32((p), (i))
+#endif
+
+#ifdef IK_OUT_BF16
+#define IK_OUT_PTR global ushort *
+#define IK_ST_OUT(p, i, v) ik_st1_bf16((p), (i), (v))
+#else
+#define IK_OUT_PTR global float *
+#define IK_ST_OUT(p, i, v) ik_st1_f32((p), (i), (v))
+#endif
+
+#define RT_WG_SIZE 64
+#define RT_NSG 4u
+#define RT_SLOTS 8u
+
+// Minimum unsigned value across 16 subgroup lanes via shuffles.
+static inline uint ik_sg_min_u32(uint v, uint lane) {
+    v = min(v, sub_group_shuffle(v, lane ^ 8u));
+    v = min(v, sub_group_shuffle(v, lane ^ 4u));
+    v = min(v, sub_group_shuffle(v, lane ^ 2u));
+    v = min(v, sub_group_shuffle(v, lane ^ 1u));
+    return v;
+}
+
+// Register-resident SIMD16 router supporting up to 512 experts.
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(RT_WG_SIZE, 1, 1)))
+kernel void intel_route_512(
+    IK_IN_PTR inp,
+    IK_BIAS_PTR bias,
+    IK_OUT_PTR out_gates,
+    global uint *out_ids,
+    float route_scale,
+    uint rows,
+    uint width,
+    uint k,
+    uint first,
+    uint flags) {
+    local float s_key[RT_NSG];
+    local uint s_idx[RT_NSG];
+    local float s_sc[RT_NSG];
+    local uint s_win_idx[32];
+    local float s_win_sc[32];
+
+    uint row = get_group_id(0);
+    if (row >= rows) {
+        return;
+    }
+
+    uint tid = get_local_id(0);
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+
+    uint mid_bf16 = flags & 1u;
+    uint unit_bf16 = (flags >> 1u) & 1u;
+
+    ulong row_in = (ulong)row * (ulong)width;
+    float s_reg[RT_SLOTS];
+    float k_reg[RT_SLOTS];
+
+    // Stage row elements in registers, score, and add the bias.
+    #pragma unroll
+    for (uint s = 0u; s < RT_SLOTS; s++) {
+        uint c = tid + s * (uint)RT_WG_SIZE;
+        s_reg[s] = (c < width) ? IK_LD_IN(inp, row_in + (ulong)c) : 0.0f;
+        k_reg[s] = 0.0f;
+    }
+    #pragma unroll
+    for (uint s = 0u; s < RT_SLOTS; s++) {
+        uint c = tid + s * (uint)RT_WG_SIZE;
+        if (c < width) {
+            float sc = ik_sigmoid(s_reg[s]);
+            if (mid_bf16) {
+                sc = ik_bf2f(ik_f2bf(sc));
+            }
+            s_reg[s] = sc;
+            k_reg[s] = sc + IK_LD_BIAS(bias, (ulong)c);
+        }
+    }
+
+    // Iterative top-k selection with ascending-index tie break.
+    uint used_mask = 0u;
+    for (uint step = 0u; step < k; step++) {
+        float bk = -INFINITY;
+        uint bi = 0xffffffffu;
+        float bs = 0.0f;
+        #pragma unroll
+        for (uint s = 0u; s < RT_SLOTS; s++) {
+            uint c = tid + s * (uint)RT_WG_SIZE;
+            if (c < width && ((used_mask & (1u << s)) == 0u)) {
+                if (bi == 0xffffffffu || k_reg[s] > bk) {
+                    bk = k_reg[s];
+                    bi = c;
+                    bs = s_reg[s];
+                }
+            }
+        }
+        float sg_max = sub_group_reduce_max(bk);
+        uint packed = (bi != 0xffffffffu && bk == sg_max)
+            ? ((bi << 4u) | lane)
+            : 0xffffffffu;
+        uint win_p = ik_sg_min_u32(packed, lane);
+        uint win_lane = (win_p == 0xffffffffu) ? 0u : (win_p & 15u);
+        float win_sc = sub_group_broadcast(bs, win_lane);
+        if (lane == 0u) {
+            s_key[sg] = sg_max;
+            s_idx[sg] = (win_p == 0xffffffffu) ? 0xffffffffu : (win_p >> 4u);
+            s_sc[sg] = win_sc;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (tid == 0u) {
+            float gk = -INFINITY;
+            uint gi = 0xffffffffu;
+            float gs = 0.0f;
+            for (uint w = 0u; w < RT_NSG; w++) {
+                uint wi = s_idx[w];
+                if (wi == 0xffffffffu) {
+                    continue;
+                }
+                float wk = s_key[w];
+                if (gi == 0xffffffffu || wk > gk || (wk == gk && wi < gi)) {
+                    gk = wk;
+                    gi = wi;
+                    gs = s_sc[w];
+                }
+            }
+            s_win_idx[step] = gi;
+            s_win_sc[step] = gs;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        uint chosen = s_win_idx[step];
+        #pragma unroll
+        for (uint s = 0u; s < RT_SLOTS; s++) {
+            if (tid + s * (uint)RT_WG_SIZE == chosen) {
+                used_mask |= (1u << s);
+            }
+        }
+    }
+
+    // Normalize picked gates in SLM before final stores.
+    if (tid == 0u) {
+        float sum = 0.0f;
+        for (uint j = 0u; j < k; j++) {
+            sum += s_win_sc[j];
+        }
+        float inv = (sum != 0.0f) ? (1.0f / sum) : 0.0f;
+        for (uint j = 0u; j < k; j++) {
+            float v = s_win_sc[j] * inv;
+            if (unit_bf16) {
+                v = ik_bf2f(ik_f2bf(v));
+            }
+            s_win_sc[j] = v * route_scale;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    ulong row_out = (ulong)row * (ulong)k;
+    if (tid < k) {
+        IK_ST_OUT(out_gates, row_out + (ulong)tid, s_win_sc[tid]);
+        out_ids[row_out + (ulong)tid] = first + s_win_idx[tid];
+    }
+}
+
+#endif
