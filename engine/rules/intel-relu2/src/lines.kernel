@@ -1,0 +1,15 @@
+// Helpers for experts stored with a line for each input.
+
+// Asks for a cache line in all levels.
+void __builtin_IB_lsc_prefetch_global_uint(const global uint *, int, int);
+#define L_ASK(P) __builtin_IB_lsc_prefetch_global_uint((global const uint *)(P), 0, 4)
+
+// One bit an input, from even and odd ones' bits.
+static inline uint line_weave(uint even, uint odd) {
+    uint v = (even & 0xffffu) | (odd << 16u);
+    v = (v & 0xff0000ffu) | ((v & 0x0000ff00u) << 8u) | ((v >> 8u) & 0x0000ff00u);
+    v = (v & 0xf00ff00fu) | ((v & 0x00f000f0u) << 4u) | ((v >> 4u) & 0x00f000f0u);
+    v = (v & 0xc3c3c3c3u) | ((v & 0x0c0c0c0cu) << 2u) | ((v >> 2u) & 0x0c0c0c0cu);
+    return (v & 0x99999999u) | ((v & 0x22222222u) << 1u) | ((v >> 1u) & 0x22222222u);
+}
+

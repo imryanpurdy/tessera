@@ -1,0 +1,403 @@
+// Picked MXFP4 down products over the inputs that live.
+
+// A block of 32 inputs is two matrix calls, always.
+
+#define V_ALL __attribute__((opencl_unroll_hint))
+#define V_LOOP __attribute__((opencl_unroll_hint(1)))
+
+// Experts have a line for every input, then scales.
+#define V_BYTES (17ul * (V_K / 32u) * V_N)
+#define V_LINE (V_N / 2u)
+
+// Chunks of 256 inputs that a thread adds.
+#define V_CHUNKS (V_K / 256u / V_SPLIT)
+
+// A thread's outputs, 16 of them a register.
+#define V_REGS (V_WIDE / 16u)
+#define V_EACH V_ALL for (uint g = 0u; g < V_REGS; g++)
+
+// A thread's piece of a scale line.
+#if V_WIDE == 256
+#define V_PIECE uint4
+#define V_READ(P) intel_sub_group_block_read4((global const uint *)(P))
+#elif V_WIDE == 128
+#define V_PIECE uint2
+#define V_READ(P) intel_sub_group_block_read2((global const uint *)(P))
+#else
+#define V_PIECE uint
+#define V_READ(P) intel_sub_group_block_read((global const uint *)(P))
+#endif
+
+// Whether this card holds expert `raw`.
+#define V_HELD(raw) ((raw) - V_FIRST < V_COUNT)
+
+// Codes as BF16 numbers, small by 2^126.
+
+// `ONE` unpacks nibble `S` of piece `R` of `q[P]`.
+#ifdef EMULATED
+#define V_LOW(P, S) \
+    V_TOP_OF(P, as_int(as_short2(q[P]) << (short)(S)))
+#define V_HIGH(P, S) V_TOP_OF(P, (int)q[P])
+#define V_TOP_OF(P, D) \
+    ((int *)&b)[P] = as_int((as_short2(D) >> (short)6) & (short2)((short)0x81c0));
+#define V_UNPACK(PAIRS) do { PAIRS } while (0)
+#define V_PUT(I, J) do { \
+    short value = as_short2(sub_group_broadcast(xr, (J) >> 1u))[(J) & 1u]; \
+    uint lane = get_sub_group_local_id(); \
+    xs.x = lane == 2u * (I) ? value : xs.x; \
+    xs.y = lane == 2u * (I) + 1u ? value : xs.y; \
+} while (0);
+#define V_CALL(AT) do { \
+    uint lane = get_sub_group_local_id(); \
+    V_ALL for (uint j = 0u; j < 16u; j++) { \
+        short value = as_short2(sub_group_broadcast(xr, ((AT) + j) >> 1u))[j & 1u]; \
+        rows = lane == j ? value : rows; \
+    } \
+} while (0);
+#else
+#define V_LOW(P, S) \
+    "shl (M1_NM, 32) B(" #P ",0)<1> Q" #P "(0,0)<1;1,0> " #S ":w\n" \
+    "asr (M1_NM, 32) B(" #P ",0)<1> B(" #P ",0)<1;1,0> 0x6:w\n" V_MASK(P)
+#define V_HIGH(P, S) \
+    "asr (M1_NM, 32) B(" #P ",0)<1> Q" #P "(0,0)<1;1,0> 0x6:w\n" V_MASK(P)
+#define V_MASK(P) "and (M1_NM, 32) B(" #P ",0)<1> B(" #P ",0)<1;1,0> 0x81c0:w\n"
+#define V_FROM(P, N) \
+    ".decl Q" #P " v_type=G type=w num_elts=32 align=GRF alias=<%" #N ", 0>\n"
+#define V_UNPACK(PAIRS) __asm__("{\n" \
+    ".decl B v_type=G type=w num_elts=256 align=GRF alias=<%0, 0>\n" \
+    V_FROM(0, 1) V_FROM(1, 2) V_FROM(2, 3) V_FROM(3, 4) \
+    V_FROM(4, 5) V_FROM(5, 6) V_FROM(6, 7) V_FROM(7, 8) PAIRS "}\n" \
+    : "+rw"(b) : "rw"(q[0]), "rw"(q[1]), "rw"(q[2]), "rw"(q[3]), \
+    "rw"(q[4]), "rw"(q[5]), "rw"(q[6]), "rw"(q[7]))
+#define V_EVEN_0 "0"
+#define V_ODD_0 "17"
+#define V_EVEN_1 "2"
+#define V_ODD_1 "19"
+#define V_EVEN_2 "4"
+#define V_ODD_2 "21"
+#define V_EVEN_3 "6"
+#define V_ODD_3 "23"
+#define V_EVEN_4 "8"
+#define V_ODD_4 "25"
+#define V_EVEN_5 "10"
+#define V_ODD_5 "27"
+#define V_EVEN_6 "12"
+#define V_ODD_6 "29"
+#define V_EVEN_7 "14"
+#define V_ODD_7 "31"
+// Input `J` of the block becomes pair `I` alone.
+#define V_PUT(I, J) __asm__("{\n" \
+    ".decl TO v_type=G type=w num_elts=32 align=GRF alias=<%0, 0>\n" \
+    ".decl X v_type=G type=w num_elts=32 align=GRF alias=<%1, 0>\n" \
+    ".decl AT v_type=G type=uw num_elts=2 align=dword alias=<%2, 0>\n" \
+    ".decl A v_type=A num_elts=1\n" \
+    "addr_add (M1_NM, 1) A(0)<1> &X AT(0,0)<0;1,0>\n" \
+    "mov (M1_NM, 1) TO(0," V_EVEN_##I ")<1> r[A(0),0]<0;1,0>:w\n" \
+    "mov (M1_NM, 1) TO(0," V_ODD_##I ")<1> r[A(0),0]<0;1,0>:w\n" \
+    "}\n" : "+rw"(xs) : "rw"(xr), "rw"(2u * (J)));
+// The 16 inputs of a call as they are.
+#define V_CALL(AT) __asm__("{\n" \
+    ".decl X v_type=G type=w num_elts=32 align=GRF alias=<%1, 0>\n" \
+    ".decl AT v_type=G type=uw num_elts=2 align=dword alias=<%2, 0>\n" \
+    ".decl A v_type=A num_elts=1\n" \
+    "addr_add (M1_NM, 1) A(0)<1> &X AT(0,0)<0;1,0>\n" \
+    "mov (M1_NM, 16) %0(0,0)<1> r[A(0),0]<1;1,0>:w\n" \
+    "}\n" : "=rw"(rows) : "rw"(xr), "rw"(2u * (AT)));
+#endif
+
+// A sum in local memory.
+#ifdef EMULATED
+#define V_SUM(P) (P)[get_sub_group_local_id()]
+#else
+#define V_SUM(P) as_float(intel_sub_group_block_read((local uint *)(P)))
+#endif
+
+// The first of two pairs, or both.
+#define V_ONE_1(ONE, S) ONE(0, S)
+#define V_ONE_2(ONE, S) V_ONE_1(ONE, S) ONE(2, S)
+#define V_ONE_3(ONE, S) V_ONE_2(ONE, S) ONE(4, S)
+#define V_ONE_4(ONE, S) V_ONE_3(ONE, S) ONE(6, S)
+#define V_TWO_1(ONE, S) ONE(0, S) ONE(1, S)
+#define V_TWO_2(ONE, S) V_TWO_1(ONE, S) ONE(2, S) ONE(3, S)
+#define V_TWO_3(ONE, S) V_TWO_2(ONE, S) ONE(4, S) ONE(5, S)
+#define V_TWO_4(ONE, S) V_TWO_3(ONE, S) ONE(6, S) ONE(7, S)
+
+// A word pair has two outputs' codes, rows of inputs.
+#if V_WIDE >= 128
+#define V_HALVES 2u
+#define V_SUMS float2
+#define V_INPUTS short2
+#define V_XS xs
+#else
+#define V_HALVES 1u
+#define V_SUMS float
+#define V_INPUTS short
+#define V_XS (upper != 0u ? xs.y : xs.x)
+#endif
+#define V_MAD(TO, G, PAIRS) V_UNPACK(PAIRS); \
+    TO[G] = intel_sub_group_bf16_bf16_matrix_mad_k16(rows, b, TO[G]);
+#define V_FOUR(TO, SOME) \
+    V_MAD(TO, 0u, SOME(V_LOW, 12)) V_MAD(TO, 1u, SOME(V_LOW, 8)) \
+    V_MAD(TO, 2u, SOME(V_LOW, 4)) V_MAD(TO, 3u, SOME(V_HIGH, 0))
+
+// The codes of an input, 64 bytes for 128 outputs.
+#define V_PIECES ((V_WIDE + 127u) / 128u)
+#define V_LINE_AT(INPUT) \
+    intel_sub_group_block_read((global const uint *)(line + (INPUT) * V_LINE))
+#define V_ADD(SOME) rows = V_XS; V_FOUR(s, SOME)
+
+// Reads the next live input into pair `I`.
+#define V_NEXT_ONE(I) \
+    one = ctz(left); \
+    left &= left - 1u; \
+    q[I] = V_LINE_AT(one); \
+    V_PUT(I, at + one)
+
+// Reads one or two live inputs of the next four.
+#define V_NEXT_TWO(I, J) \
+    one = ctz(left); \
+    four = left & (15u << (one & 28u)); \
+    left ^= four; \
+    four &= four - 1u; \
+    q[I] = V_LINE_AT(one); \
+    V_PUT(I, at + one) \
+    one = four != 0u ? ctz(four) : one; \
+    q[J] = V_LINE_AT(one); \
+    if (four != 0u) { \
+        V_PUT(J, at + one) \
+    }
+
+#define V_UP_TO_FOUR(FIRST, SECOND, THIRD, FOURTH, SOME) \
+    FIRST \
+    if (left == 0u) { \
+        V_ADD(SOME##_1) \
+        return; \
+    } \
+    SECOND \
+    if (left == 0u) { \
+        V_ADD(SOME##_2) \
+        return; \
+    } \
+    THIRD \
+    if (left == 0u) { \
+        V_ADD(SOME##_3) \
+        return; \
+    } \
+    FOURTH \
+    V_ADD(SOME##_4) \
+    return;
+
+// Two BF16 numbers times a power of two.
+static inline uint live_lift(uint raw, float lift) {
+    uint low = as_uint(as_float(raw << 16u) * lift);
+    return as_uint(as_float(raw & 0xffff0000u) * lift) | (low >> 16u);
+}
+
+// Reads 256 inputs, asks for their lines, and lifts them.
+static inline float live_read(
+    global const uint *x, global const uchar *lines, uint2 *alive, uint8 *lifted) {
+    uint lane = get_sub_group_local_id();
+    uint8 raw = intel_sub_group_block_read8(x);
+    uint top = 0u;
+    V_ALL for (uint r = 0u; r < 8u; r++) {
+        uint v = ((const uint *)&raw)[r];
+        top = max(top, max(v & 0x7fffu, (v >> 16u) & 0x7fffu));
+    }
+    V_ALL for (uint r = 0u; r < 8u; r++) {
+        uint v = ((const uint *)&raw)[r];
+        bool low = (v & 0xffffu) != 0u;
+        bool high = (v >> 16u) != 0u;
+        V_ALL for (uint p = 0u; p < V_PIECES; p++) {
+            if (low) {
+                L_ASK(lines + (32u * r + 2u * lane) * V_LINE + 64u * p);
+            }
+            if (high) {
+                L_ASK(lines + (32u * r + 2u * lane + 1u) * V_LINE + 64u * p);
+            }
+        }
+        uint2 votes = (uint2)(sub_group_ballot(low).x, sub_group_ballot(high).x);
+        *alive = lane == r ? votes : *alive;
+    }
+    // The largest input becomes a number below 2^120.
+    uint e = max((uint)sub_group_reduce_max(top) >> 7u, 127u);
+    float lift = as_float((372u - e) << 23u);
+    V_ALL for (uint r = 0u; r < 8u; r++) {
+        ((uint *)lifted)[r] = live_lift(((const uint *)&raw)[r], lift);
+    }
+    return as_float((e + 8u) << 23u);
+}
+
+// Adds a call with three or four live inputs.
+static inline void live_full(
+    global const uchar *line, uint upper, uint xr, uint at, uint left, V_SUMS *s) {
+    uint first = ctz(left);
+    uint both[16];
+    V_ALL for (uint j = 0u; j < 16u; j++) {
+        both[j] = V_LINE_AT(((left >> j) & 1u) != 0u ? j : first);
+    }
+    short rows = 0;
+    V_CALL(at)
+    int8 b = (int8)(0);
+    V_ALL for (uint h = 0u; h < V_HALVES; h++) {
+        uint by = V_HALVES == 2u ? 16u * h : upper;
+        uint q[8];
+        V_ALL for (uint p = 0u; p < 8u; p++) {
+            q[p] = ((both[2u * p] >> by) & 0xffffu) | ((both[2u * p + 1u] >> by) << 16u);
+        }
+        float t[4];
+        V_ALL for (uint g = 0u; g < 4u; g++) {
+            t[g] = ((const float *)&s[g])[h];
+        }
+        V_FOUR(t, V_TWO_4)
+        V_ALL for (uint g = 0u; g < 4u; g++) {
+            ((float *)&s[g])[h] = t[g];
+        }
+    }
+}
+
+// Adds what lives in one call.
+static inline void live_call(
+    global const uchar *line, uint upper, uint xr, uint at, uint left, uint many,
+    V_SUMS *s) {
+    int8 b = (int8)(0);
+    short2 xs = (short2)(0);
+    V_INPUTS rows;
+    uint q[8];
+    uint one, four;
+    if (many == 0u) {
+        V_UP_TO_FOUR(V_NEXT_ONE(0), V_NEXT_ONE(2), V_NEXT_ONE(4), V_NEXT_ONE(6), V_ONE)
+    }
+    V_UP_TO_FOUR(V_NEXT_TWO(0, 1), V_NEXT_TWO(2, 3), V_NEXT_TWO(4, 5), V_NEXT_TWO(6, 7), V_TWO)
+}
+
+// The other 128 outputs come first, if there are any.
+static inline void live_swap(V_SUMS *s) {
+#if V_WIDE == 256
+    V_ALL for (uint g = 0u; g < 4u; g++) {
+        V_SUMS other = s[g + 4u];
+        s[g + 4u] = s[g];
+        s[g] = other;
+    }
+#endif
+}
+
+// The products of 256 inputs of one row.
+static inline void live_chunk(
+    A_PTR x, global const uchar *lines, uint upper, global const uchar *scales, float *all) {
+    uint lane = get_sub_group_local_id();
+    V_ALL for (uint piece = 0u; piece < V_WIDE / 64u; piece++) {
+        L_ASK(scales + lane % 8u * V_N + 64u * piece);
+    }
+    uint2 votes = (uint2)(0u);
+    uint8 lifted;
+    float drop = live_read((global const uint *)x, lines, &votes, &lifted);
+    uint alive = line_weave(votes.x, votes.y);
+    // A bit for four inputs with two or three live.
+    uint both = alive & (alive >> 1u) & 0x55555555u;
+    uint any = (alive | (alive >> 1u)) & 0x55555555u;
+    uint twos = (both | (both >> 2u) | (any & (any >> 2u))) & 0x11111111u;
+    uint threes = ((both & (any >> 2u)) | (any & (both >> 2u))) & 0x11111111u;
+    V_EACH {
+        all[g] = 0.0f;
+    }
+    V_LOOP for (uint r = 0u; r < 8u; r++) {
+        uint live = sub_group_broadcast(alive, r);
+        if (live == 0u) {
+            continue;
+        }
+        uint two = sub_group_broadcast(twos, r);
+        uint three = sub_group_broadcast(threes, r);
+        V_PIECE scale = V_READ(scales + r * V_N);
+        uint xr = ((const uint *)&lifted)[r];
+        V_SUMS s[4u * V_PIECES];
+        V_ALL for (uint g = 0u; g < 4u * V_PIECES; g++) {
+            s[g] = (V_SUMS)(0.0f);
+        }
+        V_LOOP for (uint at = 0u; at < 32u; at += 16u) {
+            uint some = (live >> at) & 0xffffu;
+            global const uchar *line = lines + (32u * r + at) * V_LINE;
+            if (some == 0u) {
+                continue;
+            }
+            if (((three >> at) & 0xffffu) == 0u) {
+                uint many = (two >> at) & 0xffffu;
+                V_ALL for (uint u = 0u; u < V_PIECES; u++) {
+                    live_call(line + 64u * u, upper, xr, at, some, many, s + 4u * u);
+                }
+                continue;
+            }
+            // One after the other, 32 lines do not fit.
+            V_LOOP for (uint u = 0u; u < V_PIECES; u++) {
+                live_full(line + 64u * u, upper, xr, at, some, s);
+                live_swap(s);
+            }
+        }
+        V_EACH {
+            uint four = ((const uint *)&scale)[g / 4u];
+            uint u = g / (4u * V_HALVES);
+            float sum = ((const float *)&s[4u * u + g % 4u])[g / 4u % V_HALVES];
+            all[g] = fma(sum, mx4_e8m0(four >> (g % 4u * 8u)), all[g]);
+        }
+    }
+    V_EACH {
+        all[g] *= drop;
+    }
+}
+
+// Mixes the picks of one row for some outputs.
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(16 * V_TOP * V_SPLIT, 1, 1)))
+kernel void intel_mxfp4_mix_live(
+    A_PTR x, global const uchar *w, global const uint *ids, G_PTR gates, O_PTR out) {
+    local float sums[V_TOP][V_SPLIT][V_WIDE];
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    uint pick = sg / V_SPLIT;
+    uint part = sg % V_SPLIT;
+    ulong row = (ulong)get_group_id(0) * V_TOP;
+    uint from = (uint)get_group_id(1) * V_WIDE;
+    uint own = 0u;
+    float gate = 0.0f;
+    if (lane < V_TOP) {
+        own = ids[row + lane];
+        gate = G_AT(gates, row + lane);
+    }
+    uint expert = sub_group_broadcast(own, pick);
+    if (V_HELD(expert)) {
+        global const uchar *lines = w + (ulong)(expert - V_FIRST) * V_BYTES;
+        global const uchar *scales = lines + (ulong)V_K * V_LINE + from;
+        lines += from / 128u * 64u;
+        uint upper = from / 64u % 2u * 16u;
+        V_LOOP for (uint c = part * V_CHUNKS; c < (part + 1u) * V_CHUNKS; c++) {
+            float all[V_REGS];
+            live_chunk(
+                x + (row + pick) * V_K + c * 256u, lines + c * 256u * V_LINE, upper,
+                scales + c * 8u * V_N, all);
+            V_EACH {
+                local float *sum = sums[pick][part] + 16u * g;
+                if (c % V_CHUNKS != 0u) {
+                    all[g] = V_SUM(sum) + all[g];
+                }
+                intel_sub_group_block_write((local uint *)sum, as_uint(all[g]));
+            }
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg >= V_REGS) {
+        return;
+    }
+    uint at = 16u * sg + lane;
+    float all = 0.0f;
+    V_ALL for (uint p = 0u; p < V_TOP; p++) {
+        float val = sums[p][0][at] + sums[p][1][at];
+#if V_SPLIT == 4
+        val += sums[p][2][at] + sums[p][3][at];
+#endif
+#ifdef MID_BF16
+        val = bf2f(f2bf(val));
+#endif
+        float next = fma(sub_group_broadcast(gate, p), val, all);
+        all = V_HELD(sub_group_broadcast(own, p)) ? next : all;
+    }
+    O_ST1(out, row / V_TOP * V_N + from + at, all);
+}
