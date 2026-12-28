@@ -35,6 +35,31 @@ pub(crate) struct Cut {
     pub spans: Vec<(u32, usize, usize)>,
 }
 
+/// How many slices, each to take equally long.
+#[derive(Clone, Copy, Debug)]
+pub struct Slices {
+    pub count: usize,
+    /// Time before and behind the layers, in 1,024ths of theirs.
+    pub around: [u16; 2],
+}
+
+impl From<usize> for Slices {
+    fn from(count: usize) -> Self {
+        let around = [0; 2];
+        Self { count, around }
+    }
+}
+
+impl Slices {
+    /// How much of `all` runs before cut `m`.
+    fn before(&self, m: usize, all: u64) -> u64 {
+        let [front, back] = self.around.map(u128::from);
+        let count = self.count as u128;
+        let part = ((1024 + front + back) * m as u128).saturating_sub(front * count);
+        (all as u128 * part / (1024 * count)).min(all.into()) as u64
+    }
+}
+
 /// Suspended plan waiting to run its remaining slices.
 #[derive(Debug)]
 pub struct SlicedPlan {
@@ -45,6 +70,7 @@ pub struct SlicedPlan {
     cursor: usize,
     token: Option<u64>,
     epoch: u64,
+    secs: f64,
     done: bool,
 }
 
@@ -62,6 +88,22 @@ impl SlicedPlan {
     /// Records the caller's pool generation on this continuation.
     pub fn set_epoch(&mut self, epoch: u64) {
         self.epoch = epoch;
+    }
+
+    /// Slices started so far.
+    pub fn slices(&self) -> usize {
+        self.cursor + 1
+    }
+
+    /// Whether it ended before its last planned pause.
+    pub fn ran_on(&self) -> bool {
+        self.done && self.cursor < self.cuts.len()
+    }
+
+    /// Adds `secs` of running. Gives the sum so far.
+    pub fn ran(&mut self, secs: f64) -> f64 {
+        self.secs += secs;
+        self.secs
     }
 }
 
@@ -139,9 +181,9 @@ fn transient_bufs(plan: &Plan) -> Vec<bool> {
 
 /// Whether `plan` supports lossless layer-boundary slicing.
 fn can_slice(plan: &Plan, slices: usize) -> bool {
-    let fwd = plan.forward();
+    let (fwd, alone) = (plan.forward(), plan.ranks <= 1);
     slices > 1
-        && plan.ranks <= 1
+        && (alone || !plan.layer_live.is_empty())
         && plan.commits == 0
         && plan.promotes == 0
         && plan.staged.is_empty()
@@ -149,7 +191,7 @@ fn can_slice(plan: &Plan, slices: usize) -> bool {
         && slices <= fwd.len() / 2
         && !plan.steps[fwd]
             .iter()
-            .any(|s| s.kernel.crosses() || s.kernel.resident().is_some())
+            .any(|s| (alone && s.kernel.crosses()) || s.kernel.resident().is_some())
 }
 
 fn slot_span(plan: &Plan, s: Slot) -> Option<(usize, usize, usize)> {
@@ -162,7 +204,8 @@ fn slot_span(plan: &Plan, s: Slot) -> Option<(usize, usize, usize)> {
     Some((b, s.offset, s.offset.saturating_add(len).min(cap)))
 }
 
-fn layer_cuts(steps: &[Step]) -> Vec<bool> {
+/// Where a new layer begins, but not behind a sum.
+pub(crate) fn layer_cuts(steps: &[Step]) -> Vec<bool> {
     let mut cuts = vec![false; steps.len()];
     let mut prev: Option<&str> = None;
     for (i, step) in steps.iter().enumerate() {
@@ -170,7 +213,8 @@ fn layer_cuts(steps: &[Step]) -> Vec<bool> {
         if let (Some(a), Some(b)) = (prev, cur)
             && a != b
         {
-            cuts[i] = true;
+            // A sum may run the step behind it, too.
+            cuts[i] = !steps[i - 1].kernel.crosses();
         }
         if cur.is_some() {
             prev = cur;
@@ -196,7 +240,9 @@ fn live_spans(
 }
 
 /// Computes up to `slices - 1` sound layer-boundary cut points.
-pub(crate) fn plan_slices(plan: &Plan, slices: usize) -> Option<Vec<Cut>> {
+pub(crate) fn plan_slices(plan: &Plan, slices: impl Into<Slices>) -> Option<Vec<Cut>> {
+    let by = slices.into();
+    let slices = by.count;
     if !can_slice(plan, slices) {
         return None;
     }
@@ -214,16 +260,14 @@ pub(crate) fn plan_slices(plan: &Plan, slices: usize) -> Option<Vec<Cut>> {
     }
     let total_bytes = *prefix.last().unwrap_or(&0);
     let win = (end / slices / 2).max(1);
-    let targets: Vec<usize> = (1..slices)
-        .map(|m| {
-            if total_bytes == 0 {
-                end * m / slices
-            } else {
-                let want = (total_bytes as u128 * m as u128 / slices as u128) as u64;
-                prefix.partition_point(|&b| b < want).clamp(1, end - 1)
-            }
-        })
-        .collect();
+    let at = |m| match total_bytes {
+        0 => by.before(m, end as u64) as usize,
+        all => {
+            let want = by.before(m, all);
+            prefix.partition_point(|&b| b < want)
+        }
+    };
+    let targets: Vec<usize> = (1..slices).map(|m| at(m).clamp(1, end - 1)).collect();
     let in_win = |idx: usize| is_cut[idx] && targets.iter().any(|&t| idx.abs_diff(t) <= win);
 
     let mut bytes_at = vec![usize::MAX; end];
@@ -236,7 +280,8 @@ pub(crate) fn plan_slices(plan: &Plan, slices: usize) -> Option<Vec<Cut>> {
         && plan.layer_live.windows(2).all(|w| w[0].0 < w[1].0);
     if ssa_valid {
         for (idx, spans) in &plan.layer_live {
-            if !targets.iter().any(|&t| idx.abs_diff(t) <= win) {
+            let summed = steps[*idx - 1].kernel.crosses();
+            if summed || !targets.iter().any(|&t| idx.abs_diff(t) <= win) {
                 continue;
             }
             let mut clean = Vec::with_capacity(spans.len());
@@ -316,7 +361,9 @@ pub(crate) fn plan_slices(plan: &Plan, slices: usize) -> Option<Vec<Cut>> {
             if spans_at[c].is_none() {
                 continue;
             }
-            let key = (bytes_at[c], c.abs_diff(target), c);
+            // Ranks take the nearest border, for slices of one length.
+            let bytes = if plan.ranks > 1 { 0 } else { bytes_at[c] };
+            let key = (bytes, c.abs_diff(target), c);
             if best.is_none_or(|b| key < b) {
                 best = Some(key);
             }
@@ -332,9 +379,25 @@ pub(crate) fn plan_slices(plan: &Plan, slices: usize) -> Option<Vec<Cut>> {
     (!cuts.is_empty()).then_some(cuts)
 }
 
-/// Whether `plan` has at least one valid layer cut.
-pub fn can_plan(plan: &Plan, slices: usize) -> bool {
-    plan_slices(plan, slices).is_some()
+/// Slices to ask of `plan`, at most `slices`, else one.
+pub fn fit_slices(plan: &Plan, slices: impl Into<Slices>) -> usize {
+    let mut by = slices.into();
+    let steps = &plan.steps[plan.forward()];
+    let layers = 1 + layer_cuts(steps).iter().filter(|&&cut| cut).count();
+    by.count = by.count.min(layers).min(steps.len() / 2);
+    plan_slices(plan, by).map_or(1, |_| by.count)
+}
+
+/// Cuts of the active plan that every rank makes.
+fn agreed_cuts(runner: &mut dyn Run, by: Slices) -> Result<Option<Vec<Cut>>, Error> {
+    let cuts = plan_slices(runner.plan(), by);
+    if by.count <= 1 || runner.plan().ranks <= 1 {
+        return Ok(cuts);
+    }
+    let steps = cuts.iter().flatten().map(|c| c.step as u32);
+    let steps: Vec<u8> = steps.flat_map(u32::to_le_bytes).collect();
+    let same = runner.agree_bytes(&steps)?;
+    Ok(cuts.filter(|_| same))
 }
 
 /// Runs slice 0 of the active plan, or all steps.
@@ -342,10 +405,10 @@ pub fn start_slice(
     runner: &mut dyn Run,
     bound: Vec<(DimName, u32)>,
     outputs: Vec<Slot>,
-    slices: usize,
+    slices: impl Into<Slices>,
 ) -> Result<SliceOut, Error> {
     let fwd = runner.plan().forward();
-    let Some(cuts) = plan_slices(runner.plan(), slices) else {
+    let Some(cuts) = agreed_cuts(runner, slices.into())? else {
         runner.submit(fwd)?;
         return Ok(SliceOut::Done(outputs));
     };
@@ -362,6 +425,7 @@ pub fn start_slice(
         cursor: 0,
         token: Some(token),
         epoch: 0,
+        secs: 0.0,
         done: false,
     })))
 }

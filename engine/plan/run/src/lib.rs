@@ -1,5 +1,8 @@
 //! Runs lowered plans on the host or a GPU.
 
+mod ahead;
+#[cfg(test)]
+mod ahead_test;
 pub mod batch;
 pub mod check;
 mod cpu;
@@ -12,9 +15,15 @@ mod held_var;
 pub mod host_layout;
 #[cfg(test)]
 mod host_layout_test;
+pub mod lend;
+#[cfg(test)]
+mod lend_test;
 mod loopback;
 pub mod open;
 pub mod rank;
+mod row_cut;
+#[cfg(test)]
+mod row_cut_test;
 pub mod run;
 pub mod sample;
 pub mod shelf;
@@ -28,13 +37,15 @@ pub mod tap_stage;
 pub mod testing;
 mod weights;
 
+pub use ahead::{Ahead, run_ahead};
 pub use batch::{PlanSpec, wanting_batch};
 pub use grid::{FormMeta, Grid, Item, ItemKind, KeptDesc, Layout};
 pub use held::Held;
 pub use loopback::Loopback;
 pub use overrides::{set_flattener, text as kernel_text};
 pub use rank::{
-    AddNorm, GatherOp, HcPostSum, Rank, RankRun, SharedSum, SharedTransport, SliceOp, Sum, sum_wire,
+    AddNorm, GatherOp, HcPostSum, Rank, RankRun, SharedSum, SharedTransport, SliceOp, Sum, WideSum,
+    sum_wire,
 };
 pub use tessera_jit::ops::{dot_f32, mix_f32};
 pub use tessera_profile::{cache, fuse, kernels, marks, overrides};
@@ -55,6 +66,18 @@ pub struct SplitSum {
     pub to: u64,
     pub len: usize,
     pub wire: tessera_mem::DType,
+    pub bf16: bool,
+}
+
+/// One rank's part of a column gather, or own rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SplitGather {
+    pub from: u64,
+    pub to: u64,
+    pub part: usize,
+    pub total: usize,
+    pub rows: usize,
+    pub my_off: usize,
     pub bf16: bool,
 }
 /// Hot working-set caps retained under moderate pressure.
@@ -82,6 +105,7 @@ impl SavedKv {
         self.0.downcast::<T>().ok().map(|b| *b)
     }
 }
+pub use row_cut::{Best, CutRow, RowCut, join_bars, join_cuts, pack_bars, pack_cuts};
 pub use sample::{DeviceSampler, Drawn, NO_DRAFT, SampleRow, VerifyRow};
 pub use tessera_gpukit::Error as GpuError;
 pub use tessera_gpukit::Platform;
@@ -128,6 +152,8 @@ pub enum Error {
     RankOrder,
     #[error("ranks disagree on an output")]
     OutputsDisagree,
+    #[error("rank {} plans other exchanges for {} rows than the rest for {}", .0.rank, .0.rows, .0.rest)]
+    PlansDiffer(tessera_profile::vote::Unlike),
     #[error("rank {plan} of {plans} on rank {rank} of {ranks}")]
     RankMismatch {
         plan: u32,

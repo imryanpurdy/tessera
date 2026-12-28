@@ -290,12 +290,12 @@ fn agree_replan_normalizes_oom() {
     };
     let h = std::thread::spawn(move || {
         let (mut r1, _) = mk_rank(d1, Arc::new(AtomicU8::new(0)), t1, None);
-        r1.require_replan_vote();
+        r1.base_mut().votes_replans = true;
         let p = p2(1);
         [0; 5].map(|_| r1.replan(&p))
     });
     let (mut r0, _) = mk_rank(disc, f0.clone(), t0, None);
-    r0.require_replan_vote();
+    r0.base_mut().votes_replans = true;
     let p = p2(0);
     let oom0 = r0.replan(&p);
     f0.store(FAIL_FATAL, SeqCst);

@@ -331,3 +331,31 @@ fn shared_budget_ledger() {
         Err(OverBudget { .. })
     ));
 }
+
+#[test]
+fn experts_turn_on_the_way_in() {
+    use tessera_lower::{Weight, form::named};
+    use tessera_mem::mxfp4_lines::repack_tensor;
+    let shape = [2, 128, 96];
+    let raw: Vec<u8> = (0..2 * 128 * 3 * 17)
+        .map(|i| ((i * 31) >> 3) as u8)
+        .collect();
+    let (dims, axes) = tessera_steps::pack_shape(&shape, 2 * 128 * 96);
+    let slot = Slot {
+        form: named("mxfp4_lines").unwrap(),
+        dims,
+        shape: axes,
+        ..Slot::floats(0, 2 * 128 * 96)
+    };
+    let plan = Plan {
+        buffers: vec![raw.len()],
+        weights: vec![loaded(0, slot)],
+        ..Plan::default()
+    };
+    let mut run = crate::open(plan, &tessera_engine_settings::Settings::default()).unwrap();
+    let whole = Weight::Packed(named("mxfp4").unwrap(), raw.clone());
+    run.load_weight(0, &whole).unwrap();
+    assert_eq!(run.held().bytes(slot).unwrap(), repack_tensor(&raw, shape));
+    let short = Weight::Packed(named("mxfp4").unwrap(), raw[17..].to_vec());
+    assert!(run.load_weight(0, &short).is_err());
+}

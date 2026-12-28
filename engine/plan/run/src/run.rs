@@ -1,9 +1,11 @@
 //! Work every backend's plan runner does.
-use crate::weights::{fits_slot, fits_whole, load_extra_packed, parts};
-use crate::{
-    Backed, CacheTrim, Error, HostPool, SavedKv, TapStageOp, TapStageOut, held::Held,
-    kernels::Pending, slice::filed,
+use crate::held::Held;
+use crate::kernels::Pending;
+use crate::slice::filed;
+use crate::weights::{
+    fits_slot, fits_whole, load_extra_packed, loaded_of, pack_checked, parts, plain, split_floats,
 };
+use crate::{Backed, CacheTrim, Error, HostPool, SavedKv, TapStageOp, TapStageOut};
 use std::collections::HashMap;
 use std::{ops::Range, path::PathBuf, sync::Arc, sync::OnceLock};
 use tessera_engine_settings::{Lease, Reads, progress::Progress};
@@ -12,10 +14,9 @@ mod budget;
 pub use budget::{device_budget, device_reserve, reserve_charge};
 use tessera_graph::DimName;
 use tessera_kv::{Move, PageCopy};
-use tessera_lower::{
-    Arg, Extent, Knobs, Launch, Launching, Loaded, Plan, Precision, Shape, Slot, Weight,
-};
-use tessera_mem::{DType, Tensor, View, copy};
+use tessera_lower::Precision;
+use tessera_lower::{Arg, Extent, Knobs, Launch, Launching, Loaded, Plan, Shape, Slot, Weight};
+use tessera_mem::{Tensor, View, copy};
 use tessera_profile::Profile;
 pub use tessera_profile::overrides::{Outcome, Reload};
 /// State every runner keeps: a plan, its buffers and sizes.
@@ -55,6 +56,8 @@ pub struct Base {
     pub stages: bool,
     /// Set once a sum transport shares the host bus.
     pub shared_bus: bool,
+    /// Whether each replan asks the other ranks.
+    pub votes_replans: bool,
     /// Seconds per step kernel, while profiling.
     pub profile: Option<Profile>,
     pub reads: Reads,
@@ -70,6 +73,8 @@ pub struct Base {
     pub cold_events: u64,
     /// Shared live reservation slot, absent on passive sizers.
     lease: Option<Lease>,
+    /// Flushes deferred host work right after device submit.
+    pub after_submit: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 pub use crate::held::{STATE_SNAPS, recurrent_slices, stage_bytes};
 impl Base {
@@ -242,32 +247,12 @@ impl Base {
         dims.dedup();
         dims
     }
-}
-/// The slots of `weight` among `weights`.
-fn loaded_of(weights: &[Loaded], weight: u32) -> Vec<Loaded> {
-    weights
-        .iter()
-        .filter(|l| l.weight == weight)
-        .copied()
-        .collect()
-}
-/// Whether `slot` holds `dtype` values as they are.
-fn plain(slot: Slot, dtype: DType) -> bool {
-    slot.form.block() == 1 && dtype == slot.form.dtype() && slot.form.bytes(1) == dtype.bytes()
-}
-/// `data` packed into `l`'s slot, failing past its bytes.
-fn pack_checked(weight: u32, l: &Loaded, data: &View) -> Result<Vec<u8>, Error> {
-    let (axes, dims) = l.slot.axes();
-    let packed = l.slot.form.pack_shape(&axes[..dims], &data.to_f32()?);
-    let form = l.slot.form.name();
-    (packed.len() <= l.bytes())
-        .then_some(packed)
-        .ok_or(Error::WeightSize { weight, form })
-}
-/// Float data for a weight split into file parts.
-fn split_floats(weight: u32) -> Error {
-    let (form, why) = ("floats", "a split weight takes its file");
-    Error::WeightParts { weight, form, why }
+    /// Runs the post-submit flush hook when attached.
+    pub fn notify_submitted(&self) {
+        if let Some(cb) = &self.after_submit {
+            cb();
+        }
+    }
 }
 /// Groups and threads for a line of `count` threads.
 pub fn line(count: usize) -> (usize, usize) {
@@ -435,6 +420,18 @@ pub trait Run {
     ) -> Result<Option<Vec<crate::Drawn>>, Error> {
         Ok(None)
     }
+    /// Reads logits rows as far as asked, where it can.
+    fn row_cut(&mut self) -> Option<&mut dyn crate::RowCut> {
+        None
+    }
+    /// Lets the host run before the device, where it can.
+    fn ahead(&mut self) -> Option<&mut dyn crate::Ahead> {
+        None
+    }
+    /// Fails where a queued sum failed. Call after a wait.
+    fn check_sums(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
     /// Saves (`save`) or restores `slot`'s `snap` recurrent kept state.
     fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
         if !save {
@@ -486,10 +483,8 @@ pub trait Run {
     }
     /// Whether `src`'s `snap` snapshot matches `dst`'s active state.
     fn has_state_snap(&self, dst: u32, src: u32, snap: u32) -> bool {
-        let (buf, total) = (
-            self.base().snap(src, snap),
-            recurrent_slices(self.plan(), dst).1,
-        );
+        let total = recurrent_slices(self.plan(), dst).1;
+        let buf = self.base().snap(src, snap);
         snap != u32::MAX && (total == 0 || buf.is_some_and(|v| v.len() == total))
     }
     /// Drops `slot`'s host-backed landmark snapshots but `keep`.
@@ -565,11 +560,8 @@ pub trait Run {
     /// Charges host-pool bytes against the budget on unified memory.
     fn set_host_pool(&mut self, bytes: u64) -> Result<(), Error> {
         let p = self.platform();
-        let charge = if p.integrated || p.backend == "host" {
-            bytes
-        } else {
-            0
-        };
+        let shared = p.integrated || p.backend == "host";
+        let charge = if shared { bytes } else { 0 };
         let attic = self.attic_bytes();
         self.make_room(charge)?;
         self.base_mut().set_host_pool_net(charge, attic)
@@ -588,8 +580,6 @@ pub trait Run {
     fn abort_replan(&mut self) -> Result<(), Error> {
         Ok(())
     }
-    /// Enables unconditional rank replan agreement on this runner.
-    fn require_replan_vote(&mut self) {}
     /// Adds the uncached kernels of `plan` to `jobs`.
     fn gather(&mut self, _plan: &Plan, _jobs: &mut Vec<Pending>) {}
     /// Builds `jobs` at once, for later plans to take up.
@@ -820,8 +810,8 @@ pub trait Run {
             for l in &loaded {
                 let slot = l.slot;
                 let same = slot.form.name() == form.name();
-                let planar = crate::weights::is_mxfp4p_upload(*form, slot);
-                if !same && !planar && !crate::weights::can_pack_slot(slot) {
+                let turned = crate::weights::expert_turn(*form, slot).is_some();
+                if !same && !turned && !crate::weights::can_pack_slot(slot) {
                     let (form, into) = (form.name(), slot.form.name());
                     return Err(Error::WeightInto { weight, form, into });
                 }
@@ -840,8 +830,8 @@ pub trait Run {
                     self.upload_weight(weight, slot, slice_bytes)?;
                     continue;
                 }
-                if crate::weights::is_mxfp4p_upload(*form, slot) {
-                    crate::weights::upload_mxfp4p(self, weight, slot, slice_bytes)?;
+                if let Some(turn) = crate::weights::expert_turn(*form, slot) {
+                    crate::weights::upload_turned(self, weight, slot, slice_bytes, turn)?;
                     continue;
                 }
                 if crate::held::is_var_weight(slot.form.name()) {
@@ -893,6 +883,10 @@ pub trait Run {
             return self.upload_weight(l.weight, slot, &packed);
         }
         self.held_mut().upload(slot, &packed)
+    }
+    /// Floats to fill whole. `write` sends them in place.
+    fn lend(&mut self, _shape: &[usize]) -> Option<Tensor> {
+        None
     }
     /// Uploads raw `bytes` into `slot` at byte `offset`.
     fn write_at(&mut self, slot: Slot, offset: usize, bytes: &[u8]) -> Result<(), Error> {

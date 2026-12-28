@@ -1,8 +1,8 @@
 //! Collective device-sum trait and parameter structs for ranked execution.
 
-use crate::{Error, SplitSum};
+use crate::{Error, SplitGather, SplitSum};
 use tessera_mem::DType;
-use tessera_profile::fuse::{AddNorm, HcPostSum};
+use tessera_profile::fuse::{AddNorm, HcPostSum, WideSum};
 
 /// Parameters for a reduce-scatter or contiguous row gather.
 #[derive(Clone, Copy, Debug)]
@@ -63,6 +63,10 @@ pub trait Sum {
     }
     /// Queues a fused all-reduce and hyper-connection post-mix.
     fn sum_hc_post(&mut self, _args: HcPostSum) -> Result<bool, Error> {
+        Ok(false)
+    }
+    /// Queues a fused all-reduce and wide-residual step.
+    fn sum_wide(&mut self, _args: WideSum) -> Result<bool, Error> {
         Ok(false)
     }
     /// Whether split-phase send and wait handles this sum.
@@ -161,6 +165,10 @@ pub trait Sum {
     }
     /// Queues a contiguous row gather landing at `op.start`.
     fn gather_rows(&mut self, _op: SliceOp) -> Result<bool, Error> {
+        Ok(false)
+    }
+    /// Queues a gather of all columns for `op.rows` own rows.
+    fn all_to_all(&mut self, _op: SplitGather) -> Result<bool, Error> {
         Ok(false)
     }
     /// Whether launches capture into a device graph.

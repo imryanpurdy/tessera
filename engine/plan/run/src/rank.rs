@@ -1,8 +1,9 @@
 //! One process's rank of a plan, over a transport.
 mod run_impl;
 mod sum;
-use crate::{DirectStage, Error, Run, SplitSum};
+use crate::{DirectStage, Error, Run, SplitGather, SplitSum};
 use std::cell::{Cell, Ref, RefCell, RefMut};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -10,10 +11,11 @@ use std::time::Instant;
 pub use sum::{GatherOp, SliceOp, Sum};
 use tessera_engine_comm::{Transport, gathered, gathered_rows, summed, summed_slice};
 use tessera_engine_settings::Settings;
-use tessera_lower::kernels::{AllGather, AllReduce, GatherRows, ReduceScatter};
+use tessera_lower::kernels::{AllGather, AllReduce, AllToAll, GatherRows, ReduceScatter};
 use tessera_lower::{Launching, Plan, Step};
 use tessera_mem::DType;
-pub use tessera_profile::fuse::{AddNorm, HcPostSum, wire};
+pub use tessera_profile::fuse::{AddNorm, HcPostSum, WideSum, wire};
+use tessera_profile::vote::{Bound, Claim, Outcome, Verdict, vote};
 /// Aborts a capture cleanly on error or host-fallback gather.
 pub enum Capture {
     Err(Error),
@@ -263,6 +265,15 @@ pub fn grid_cross(step: &Step, from: u64, to: u64, grid: &mut dyn Sum) -> Result
                 grid.gather_rows(op)
             }
         }
+        AllToAll::NAME => grid.all_to_all(SplitGather {
+            from,
+            to,
+            part: src.len,
+            total: dst.len,
+            rows: step.kernel.sizes()[0],
+            my_off: 0,
+            bf16: src.form.name() == "bf16",
+        }),
         _ => Ok(false),
     }
 }
@@ -302,20 +313,27 @@ fn check_rank<T: Transport>(plan: &Plan, transport: &T) -> Result<(), Error> {
     }
     Ok(())
 }
+/// Plans remembered as carried before all are forgotten.
+const MOST_CARRIED: usize = 1024;
+const OVER_BUDGET: Error = Error::OverBudget {
+    planned: 0,
+    budget: 0,
+};
+
 /// One rank: its runner and its way to the others.
 pub struct Rank<T: Transport> {
     runner: Inner,
     transport: T,
     /// A persistent grid that runs the sums, if given.
     grid: Option<RefCell<Box<dyn Sum>>>,
+    /// Claims of the plans whose wires `grid` carries, by id.
+    carries: HashMap<u64, Claim>,
+    /// The bound plan's exchanges, to compare with other ranks.
+    bound: Bound,
     /// Host-fallback gather steps cached for one `plan.id`.
     host_gathers: (u64, Vec<usize>),
     /// Whether an async `queue` launched grid sums not yet checked.
     queued_sums: bool,
-    /// Whether any device tap stage allocation succeeded across ranks.
-    ever_staged: bool,
-    /// Whether every replan must vote across ranks.
-    vote_replan: bool,
     /// Whether crossing sums may request programmatic dependent launch.
     pdl: bool,
     /// Cached cluster check for whether any rank is integrated.
@@ -383,10 +401,10 @@ impl<T: Transport> Rank<T> {
             runner,
             transport,
             grid: None,
+            carries: HashMap::new(),
+            bound: Bound::default(),
             host_gathers: (0, Vec::new()),
             queued_sums: false,
-            ever_staged: false,
-            vote_replan: false,
             pdl: Launching::default().pdl,
             any_integrated: None,
         }
@@ -406,7 +424,23 @@ impl<T: Transport> Rank<T> {
             g.set_pdl(self.pdl);
         }
         self.grid = grid.map(RefCell::new);
+        self.carries.clear();
         Ok(self)
+    }
+    /// The exchanges of `plan`, unless the grid lacks them.
+    fn check_wires(&mut self, plan: &Plan) -> Result<Claim, Error> {
+        if let Some(claim) = self.carries.get(&plan.id) {
+            return Ok(*claim);
+        }
+        carried(plan, grid_mut(&mut self.grid).as_deref())?;
+        if self.carries.len() >= MOST_CARRIED {
+            self.carries.clear();
+        }
+        let claim = Claim::of(plan);
+        if plan.id != 0 {
+            self.carries.insert(plan.id, claim);
+        }
+        Ok(claim)
     }
     /// Whether sums run on the device.
     pub fn on_device(&self) -> bool {
@@ -527,6 +561,7 @@ impl<T: Transport> Rank<T> {
     }
     /// Runs `steps`, omitting the trailing sync when `wait` is false.
     fn run_steps(&mut self, steps: Range<usize>, wait: bool) -> Result<(), Error> {
+        self.bound.launch().map_err(Error::PlansDiffer)?;
         let timed = self.base().profile.is_some();
         if let Some(grid) = grid_mut(&mut self.grid) {
             grid.timing(timed);
@@ -633,51 +668,33 @@ impl<T: Transport> Rank<T> {
         }
         Ok(())
     }
-    pub(super) fn agree_replan(&mut self, res: Result<(), Error>) -> Result<(), Error> {
-        if !(self.ever_staged || self.vote_replan) {
+    /// Notes what a bound plan exchanges, for the next vote.
+    pub(super) fn agree_replan(&mut self, res: Result<Claim, Error>) -> Result<(), Error> {
+        self.bound = Bound::default();
+        let res = res.map(|claim| self.bound = Bound::to(claim));
+        if !self.base().votes_replans {
             return res;
         }
         self.agree_outcome(res)
     }
+    /// Agrees an outcome, and compares a new plan's exchanges.
     pub(super) fn agree_outcome(&mut self, res: Result<(), Error>) -> Result<(), Error> {
         if self.transport.ranks() <= 1 {
             return res;
         }
-        let tag = match &res {
-            Ok(()) => 0u8,
-            Err(e) if e.is_oom() => 1,
-            Err(_) => 2,
+        let mine = match &res {
+            Ok(()) => Outcome::Ready,
+            Err(e) if e.is_oom() => Outcome::OverBudget,
+            Err(_) => Outcome::Failed,
         };
-        let mut msg = run_impl::vote_frame(tag);
-        let mut votes = self.transport.exchange(&msg)?;
-        let mut drained = false;
-        for _ in 0..4 {
-            if votes.iter().all(|v| run_impl::is_vote(v)) {
-                break;
-            }
-            drained = true;
-            msg = run_impl::vote_frame(2);
-            votes = self.transport.exchange(&msg)?;
-        }
-        if !votes.iter().all(|v| run_impl::is_vote(v)) {
-            return Err(Error::RankOrder);
-        }
-        let last = msg.len() - 1;
-        if !drained && votes.iter().all(|v| v[last] == 0) {
-            return res;
-        }
-        if drained || votes.iter().any(|v| v[last] == 2) {
-            return match res {
-                Err(e) if !e.is_oom() => Err(e),
-                _ => Err(Error::RankOrder),
-            };
-        }
-        match res {
-            Err(e @ Error::OverBudget { .. }) => Err(e),
-            _ => Err(Error::OverBudget {
-                planned: 0,
-                budget: 0,
-            }),
+        let votes = |ballot: &[u8]| self.transport.exchange(ballot);
+        match (vote(votes, mine, &mut self.bound)?, res) {
+            (Verdict::Ready, res) => res,
+            (Verdict::Unlike(unlike), _) => Err(Error::PlansDiffer(unlike)),
+            (Verdict::OverBudget, Err(e @ Error::OverBudget { .. })) => Err(e),
+            (Verdict::OverBudget, _) => Err(OVER_BUDGET),
+            (Verdict::Failed, Err(e)) if !e.is_oom() => Err(e),
+            (Verdict::Failed, _) => Err(Error::RankOrder),
         }
     }
     pub(super) fn agree_range(&mut self, v: u64) -> Result<(u64, u64), Error> {
@@ -784,6 +801,7 @@ impl Sum for SharedSum {
     fwd_sum!(inner; pdl sum(from: u64, to: u64, len: usize, wire: DType) -> Result<(), Error>);
     fwd_sum!(inner; pdl sum_bf16(from: u64, to: u64, len: usize, wire: DType) -> Result<bool, Error>);
     fwd_sum!(inner; pdl sum_add_norm(args: AddNorm) -> Result<bool, Error>);
+    fwd_sum!(inner; pdl sum_wide(args: WideSum) -> Result<bool, Error>);
     fwd_sum!(inner; pdl reduce_scatter_add_norm(args: AddNorm) -> Result<bool, Error>);
     fwd_sum!(inner; ref supports_rs_add_norm(rows: usize, width: usize, wire: DType) -> bool);
     fwd_sum!(inner; mut prep_rs_scratch(bytes: usize) -> Result<(), Error>);
@@ -809,6 +827,7 @@ impl Sum for SharedSum {
     fwd_sum!(inner; pdl gather_parts(op: GatherOp<'_>) -> Result<bool, Error>);
     fwd_sum!(inner; pdl reduce_scatter(op: SliceOp) -> Result<bool, Error>);
     fwd_sum!(inner; pdl gather_rows(op: SliceOp) -> Result<bool, Error>);
+    fwd_sum!(inner; pdl all_to_all(op: SplitGather) -> Result<bool, Error>);
     fwd_sum!(inner; ref capturable() -> bool);
     fwd_sum!(inner; mut pause() -> Result<(), Error>);
     fwd_sum!(inner; mut check() -> Result<(), Error>);

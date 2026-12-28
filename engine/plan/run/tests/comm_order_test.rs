@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use tessera_graph::NodeId;
 use tessera_interp::Tensor;
-use tessera_lower::kernels::{AllGather, GatherRows, Map, ReduceScatter};
+use tessera_lower::kernels::{AllGather, AllReduce, AllToAll, GatherRows, Map, ReduceScatter};
 use tessera_lower::{
-    Home, KernelRef, Op, Plan, Selected, Slot, Val, Value, assign, schedule, schedule_waves,
+    Home, Kernel, KernelRef, Op, Plan, Selected, Slot, Val, Value, assign, schedule, schedule_waves,
 };
 use tessera_mem::DType;
 use tessera_run::testing::{
@@ -16,6 +16,7 @@ use tessera_run::testing::{
 use tessera_run::{
     Base, Drawn, Error as RunError, Loopback, Rank, RankRun, Run, SampleRow, Sum, VerifyRow,
 };
+use tessera_steps::{join_sums, keep_own};
 
 /// `ops` in order on rank `rank`, writing the last value.
 fn ranked(rank: u32, ranks: u32, inputs: u32, values: Vec<Value>, ops: Vec<Op>) -> Plan {
@@ -266,6 +267,104 @@ fn scatter_checks_bounds() {
     assert_eq!(looped(q, &[input]).unwrap(), [2.0, 4.0, 6.0, 8.0]);
 }
 
+/// Two ranks' own rows of `len` floats each.
+fn own_rows(len: usize, rows: usize) -> KernelRef {
+    let (wire, bf16) = (DType::F32, false);
+    KernelRef::new(AllToAll {
+        len,
+        rows,
+        wire,
+        bf16,
+    })
+}
+
+/// Each rank gets the rows it cuts from the whole.
+#[test]
+fn own_rows_cross_alone() {
+    let floats = |from: u8| -> Vec<f32> { (from..from + 8).map(f32::from).collect() };
+    let (a, b) = (floats(0), floats(10));
+    let whole = [0, 1].map(|rank| single_cross(rank, 2, &[8, 8], rank, 16, ag(16, 4), 5));
+    let whole = looped(whole, &[&a, &b]).unwrap();
+    let kept = [0, 1].map(|rank| {
+        let mut values: Vec<Value> = (0..2).map(|i| value(8, Home::Input(i))).collect();
+        let (own, all) = (
+            push(&mut values, 8, Home::Temp),
+            push(&mut values, 16, Home::Temp),
+        );
+        let back = KernelRef::new(GatherRows {
+            start: 8 * rank as usize,
+            len: 16,
+            wire: DType::F32,
+            bf16: false,
+        });
+        let ops = vec![
+            op(own_rows(8, 2), vec![Val(rank)], own, 5),
+            op(back, vec![own], all, 6),
+        ];
+        ranked(rank, 2, 2, values, ops)
+    });
+    assert_eq!(looped(kept, &[&a, &b]).unwrap(), whole);
+    // Over a transport the host cuts the same rows.
+    let peer = Scripted {
+        packets: vec![Vec::new(), b.iter().flat_map(|x| x.to_le_bytes()).collect()],
+    };
+    let plan = single_cross(0, 2, &[8], 0, 8, own_rows(8, 2), 5);
+    let mut rank = Rank::open(plan, &host(), peer).unwrap();
+    let got = rank.run(&[Tensor::f32(vec![8], a).view()]).unwrap();
+    assert_eq!(got[0].floats().unwrap(), &whole[..8]);
+}
+
+/// A gather goes only if one cut alone reads it.
+#[test]
+fn cut_gathers_pair() {
+    let gather = |outputs: &[u32], readers: &[u32]| {
+        let mut values = fed(FLOATS, &[FLOATS, 2 * FLOATS]);
+        let mut ops = vec![
+            op(map(), vec![Val(0)], Val(1), 1),
+            op(ag(2 * FLOATS, 4), vec![Val(1)], Val(2), 2),
+        ];
+        for &cover in readers {
+            let cut = push(&mut values, FLOATS, Home::Temp);
+            ops.push(Op {
+                counters: 3,
+                ..op(map(), vec![Val(2)], cut, cover)
+            });
+        }
+        let outputs = outputs.iter().map(|&v| (Val(v), vec![FLOATS])).collect();
+        let s = Selected {
+            values,
+            ops,
+            inputs: vec![Val(0)],
+            outputs,
+            ranks: 2,
+            ..Selected::default()
+        };
+        keep_own(&s, |gather, cut| {
+            assert!(gather.kernel.crosses() && !cut.kernel.crosses());
+            (cut.covers != [NodeId(9)]).then(|| own_rows(FLOATS, 2))
+        })
+    };
+    let paired = gather(&[3], &[3]).unwrap();
+    assert_eq!(paired.ops.len(), 2);
+    let Op {
+        kernel,
+        reads,
+        write,
+        covers,
+        counters,
+        ..
+    } = &paired.ops[1];
+    assert_eq!(
+        (kernel.name(), &reads[..], *write),
+        (AllToAll::NAME, &[Val(1)][..], Val(3))
+    );
+    assert_eq!((&covers[..], *counters), (&[NodeId(2), NodeId(3)][..], 3));
+    // Two readers, an output, an unfit cut.
+    for (outputs, readers) in [(&[3, 4][..], &[3, 4][..]), (&[2, 3], &[3]), (&[3], &[9])] {
+        assert!(gather(outputs, readers).is_none());
+    }
+}
+
 type Log = Arc<Mutex<Vec<(bool, bool)>>>;
 struct FailRun(Box<dyn Run>, [bool; 4], Option<usize>, Option<Log>);
 
@@ -370,6 +469,18 @@ impl Sum for DeclineGrid {
     }
 }
 
+/// Counts the wires a rank asks its grid about.
+struct Asked(Arc<AtomicUsize>);
+impl Sum for Asked {
+    fn sum(&mut self, _: u64, _: u64, _: usize, _: DType) -> Result<(), RunError> {
+        Ok(())
+    }
+    fn carries(&self, _: DType) -> bool {
+        self.0.fetch_add(1, Relaxed);
+        true
+    }
+}
+
 fn two_step_cross(rank: u32, in_n: usize, out_n: usize, cross: KernelRef) -> Plan {
     let mk = |k, r, w, c| Op {
         rule: "t",
@@ -445,6 +556,66 @@ fn tp_grid_abort() {
 }
 
 #[test]
+fn wires_checked_once() {
+    let plan = |id| Plan {
+        id,
+        ..two_step_cross(0, 8, 8, all_reduce(8))
+    };
+    let run = tessera_run::open(plan(1), &host()).unwrap();
+    let run = FailRun(run, [false; 4], None, None);
+    let rank = Rank::with_runner(Box::new(run), Scripted::quiet(2)).unwrap();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let grid = Box::new(Asked(Arc::clone(&asked)));
+    let mut rank = rank.with_grid(Some(grid)).unwrap();
+    // Opening the grid asks once, plans without an id always.
+    for (id, want) in [(1, 2), (2, 3), (1, 3), (2, 3), (0, 4), (0, 5)] {
+        rank.replan(&plan(id)).unwrap();
+        assert_eq!(asked.load(Relaxed), want, "plan {id}");
+    }
+}
+
+#[test]
+fn unlike_plans_stop() {
+    let plan = |rank, [read, write]: [usize; 2], cross| Plan {
+        batch_rows: Some(51 + u64::from(rank)),
+        ..two_step_cross(rank, read, write, cross)
+    };
+    let sum = |rank, len| plan(rank, [len; 2], all_reduce(len));
+    let parts = [plan(0, [9, 5], rs(0, 9)), plan(1, [9, 4], rs(5, 9))];
+    let sums = [sum(0, 8), sum(1, 9)];
+    // Rank 1 alone keeps only its own rows.
+    let rows = [plan(0, [8, 16], ag(16, 4)), plan(1, [8, 8], own_rows(8, 2))];
+    // Uneven parts of one scatter agree, unlike sums do not.
+    let cases = [(&parts, true), (&sums, false), (&rows, false)];
+    for ((plans, alike), queued) in cases.iter().flat_map(|c| [(c, false), (c, true)]) {
+        let (l0, l1, sent) = pair();
+        let run = |plan: &Plan, link: Pair| {
+            let mut r = Rank::open(plan.clone(), &host(), link).unwrap();
+            r.replan(plan).unwrap();
+            // A drafter queues its launch before the ranks vote.
+            let launch = |r: &mut Rank<Pair>| r.queue(0..0);
+            let ran = match queued {
+                true => launch(&mut r).and_then(|()| r.agree_prep(Ok(()))),
+                false => r.agree_prep(Ok(())).and_then(|()| launch(&mut r)),
+            };
+            assert!(match ran {
+                Ok(()) => *alike,
+                Err(RunError::PlansDiffer(u)) => !alike && [u.rows, u.rest] == [52, 51],
+                Err(e) => panic!("{e}"),
+            });
+            // The next vote has no new plan to compare.
+            r.agree_prep(Ok(())).unwrap();
+        };
+        let [p0, p1] = plans;
+        std::thread::scope(|s| {
+            s.spawn(|| run(p1, l1));
+            run(p0, l0);
+        });
+        assert_eq!(sent.load(Relaxed), 4);
+    }
+}
+
+#[test]
 fn rank_pager_settles() {
     let (ps, fl): (Arc<AtomicUsize>, Arc<AtomicBool>) = Default::default();
     let mk = |cm, cg, sp, cap: Option<bool>| {
@@ -495,4 +666,188 @@ fn rank_pager_settles() {
     );
     fl.store(true, Relaxed);
     assert!(ng(r.verify_rows(s, 4, &[vr]).map(|_| ())) && ps.load(Relaxed) == b + 5);
+    // Queued sums are checked once, after any other wait.
+    assert!(r.check_sums().is_ok() && r.queue(0..2).is_ok());
+    assert!(ng(r.check_sums()) && r.check_sums().is_ok());
+    assert_eq!(ps.load(Relaxed), b + 6);
+}
+
+/// Floats that fill whole aligned slots.
+const FLOATS: usize = 128;
+const F32: Option<DType> = Some(DType::F32);
+const BF16: Option<DType> = Some(DType::Bf16);
+
+/// A sum over a wire, or a plain copy.
+type Link = (Option<DType>, u32);
+
+fn sum_over(len: usize, wire: DType) -> KernelRef {
+    let bf16 = false;
+    KernelRef::new(AllReduce { len, wire, bf16 })
+}
+
+fn resized(of: &dyn Kernel, len: usize) -> Option<KernelRef> {
+    let wire = of.wire().filter(|_| of.name() == AllReduce::NAME)?;
+    Some(sum_over(len, wire))
+}
+
+/// Four inputs, then a value per link, the last outputs.
+fn linked(links: &[Link], outputs: usize) -> Selected {
+    let mut values: Vec<Value> = (0..4).map(|i| value(FLOATS, Home::Input(i))).collect();
+    values.extend(links.iter().map(|_| value(FLOATS, Home::Temp)));
+    let link = |(at, &(wire, from)): (usize, &Link)| {
+        let kernel = wire.map_or_else(map, |wire| sum_over(FLOATS, wire));
+        op(kernel, vec![Val(from)], Val(4 + at as u32), at as u32)
+    };
+    let last = (values.len() - outputs..values.len()).map(|v| Val(v as u32));
+    Selected {
+        ops: links.iter().enumerate().map(link).collect(),
+        inputs: (0..4).map(Val).collect(),
+        outputs: last.map(|v| (v, vec![FLOATS])).collect(),
+        values,
+        ..Selected::default()
+    }
+}
+
+/// How many sums `ranks` ranks run, and their outputs.
+fn summed(s: &Selected, ranks: u32) -> (usize, Vec<Tensor>) {
+    let order = schedule(s);
+    let on = |rank| Selected {
+        ranks,
+        rank,
+        ..s.clone()
+    };
+    let plans: Vec<Plan> = (0..ranks).map(|r| assign(&on(r), &order)).collect();
+    let sums = plans[0].steps.iter().filter(|s| s.kernel.crosses()).count();
+    let floats = |i: usize| (0..FLOATS).map(|k| (i * FLOATS + k + 1) as f32).collect();
+    let inputs = [0, 1, 2, 3].map(|i| Tensor::f32(vec![FLOATS], floats(i)));
+    let mut ranks = Loopback::open(&plans, &host()).unwrap();
+    let out = ranks.run(&inputs.each_ref().map(Tensor::view));
+    (sums, out.unwrap())
+}
+
+/// Sums before and after joining, with outputs that must agree.
+fn joined(links: &[Link], outputs: usize) -> [usize; 2] {
+    let apart = linked(links, outputs);
+    let joined = join_sums(&apart, usize::MAX, resized).expect("a joined sum");
+    let counts = [2, 3, 4].map(|ranks| {
+        let ((all, want), (fewer, got)) = (summed(&apart, ranks), summed(&joined, ranks));
+        assert_eq!(got, want, "{ranks} ranks");
+        [all, fewer]
+    });
+    assert!(counts.iter().all(|c| *c == counts[0]));
+    counts[0]
+}
+
+#[test]
+fn free_sums_join() {
+    let links = [
+        (None, 0),
+        (None, 1),
+        (F32, 4),
+        (F32, 5),
+        (None, 6),
+        (None, 7),
+    ];
+    assert_eq!(joined(&links, 2), [2, 1]);
+}
+
+/// The second pair reads what the first one writes.
+#[test]
+fn sums_of_joined_sums() {
+    let two = [(None, 0), (None, 1), (F32, 4), (F32, 5)];
+    let more = [(None, 7), (F32, 6), (F32, 8)];
+    let outs = [(None, 6), (None, 9), (None, 10)];
+    assert_eq!(joined(&[&two[..], &more, &outs].concat(), 3), [4, 3]);
+}
+
+/// Both pairs read the same values.
+#[test]
+fn values_summed_twice() {
+    let two = [(None, 0), (None, 1), (F32, 4), (F32, 5)];
+    let more = [(F32, 4), (F32, 5)];
+    let outs = [6, 7, 8, 9].map(|v| (None, v));
+    assert_eq!(joined(&[&two[..], &more, &outs].concat(), 4), [4, 3]);
+}
+
+/// One value crosses on two wires, each with partners.
+#[test]
+fn value_on_two_wires() {
+    let ins = [0, 1, 2, 3].map(|v| (None, v));
+    let sums = [(F32, 4), (F32, 5), (BF16, 4), (BF16, 6), (BF16, 7)];
+    let outs = [8, 9, 10, 11, 12].map(|v| (None, v));
+    // The shared value stays alone, the others join.
+    assert_eq!(joined(&[&ins[..], &sums, &outs].concat(), 5), [5, 3]);
+}
+
+/// A `GatherRows` on one branch still lets parallel sums join.
+#[test]
+fn gather_beside_sums() {
+    use tessera_lower::kernels::GatherRows;
+
+    const TOTAL: usize = 192;
+    let build = |ranks: u32, rank: u32, join: bool| -> Plan {
+        let part = TOTAL / ranks as usize;
+        let start = rank as usize * part;
+        let gather = KernelRef::new(GatherRows {
+            len: TOTAL,
+            start,
+            wire: DType::F32,
+            bf16: false,
+        });
+        let values = vec![
+            value(part, Home::Input(0)),
+            value(TOTAL, Home::Input(1)),
+            value(TOTAL, Home::Temp),
+            value(TOTAL, Home::Temp),
+            value(TOTAL, Home::Temp),
+            value(TOTAL, Home::Temp),
+            value(TOTAL, Home::Temp),
+            value(TOTAL, Home::Temp),
+            value(TOTAL, Home::Temp),
+        ];
+        // Branch A gathers then sums beside branch B.
+        let ops = vec![
+            op(gather, vec![Val(0)], Val(2), 0),
+            op(map(), vec![Val(2)], Val(3), 1),
+            op(sum_over(TOTAL, DType::F32), vec![Val(3)], Val(4), 2),
+            op(map(), vec![Val(1)], Val(5), 3),
+            op(sum_over(TOTAL, DType::F32), vec![Val(5)], Val(6), 4),
+            op(map(), vec![Val(4)], Val(7), 5),
+            op(map(), vec![Val(6)], Val(8), 6),
+        ];
+        let sel = Selected {
+            ops,
+            inputs: vec![Val(0), Val(1)],
+            outputs: vec![(Val(7), vec![TOTAL]), (Val(8), vec![TOTAL])],
+            values,
+            ranks,
+            rank,
+            ..Selected::default()
+        };
+        let sel = if join {
+            join_sums(&sel, usize::MAX, resized).expect("parallel sums join")
+        } else {
+            sel
+        };
+        assign(&sel, &schedule(&sel))
+    };
+
+    for ranks in [2u32, 3, 4] {
+        let apart: Vec<Plan> = (0..ranks).map(|r| build(ranks, r, false)).collect();
+        let merged: Vec<Plan> = (0..ranks).map(|r| build(ranks, r, true)).collect();
+        let crosses = |p: &Plan| p.steps.iter().filter(|s| s.kernel.crosses()).count();
+        assert_eq!((crosses(&apart[0]), crosses(&merged[0])), (3, 2));
+        let part = TOTAL / ranks as usize;
+        let in0 = Tensor::f32(vec![part], (0..part).map(|i| (i + 1) as f32).collect());
+        let in1 = Tensor::f32(vec![TOTAL], (0..TOTAL).map(|i| (i + 10) as f32).collect());
+        let want = Loopback::open(&apart, &host())
+            .unwrap()
+            .run(&[in0.view(), in1.view()])
+            .unwrap();
+        let got = Loopback::open(&merged, &host())
+            .unwrap()
+            .run(&[in0.view(), in1.view()])
+            .unwrap();
+        assert_eq!(got, want, "{ranks} ranks bit-exact");
+    }
 }

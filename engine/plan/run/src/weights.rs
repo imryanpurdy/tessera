@@ -5,19 +5,67 @@ use crate::run::Run;
 use std::borrow::Cow;
 use tessera_lower::form::Load;
 use tessera_lower::{Loaded, Share, Slot};
+use tessera_mem::{DType, View};
 
-/// Whether `slot` accepts a 1-expert-at-a-time `mxfp4 -> mxfp4p` upload.
-pub(crate) fn is_mxfp4p_upload(src: &dyn Load, slot: Slot) -> bool {
-    let (axes, dims) = slot.axes();
-    src.name() == "mxfp4" && slot.form.name() == "mxfp4p" && dims == 3 && axes[2].is_multiple_of(32)
+/// The slots of `weight` among `weights`.
+pub(crate) fn loaded_of(weights: &[Loaded], weight: u32) -> Vec<Loaded> {
+    weights
+        .iter()
+        .filter(|l| l.weight == weight)
+        .copied()
+        .collect()
 }
 
-/// Repacks and uploads 3D `mxfp4` weights as `mxfp4p`.
-pub(crate) fn upload_mxfp4p<R: Run + ?Sized>(
+/// Whether `slot` holds `dtype` values as they are.
+pub(crate) fn plain(slot: Slot, dtype: DType) -> bool {
+    let form = slot.form;
+    form.block() == 1 && dtype == form.dtype() && form.bytes(1) == dtype.bytes()
+}
+
+/// `data` packed into `l`'s slot, failing past its bytes.
+pub(crate) fn pack_checked(weight: u32, l: &Loaded, data: &View) -> Result<Vec<u8>, Error> {
+    let (axes, dims) = l.slot.axes();
+    let packed = l.slot.form.pack_shape(&axes[..dims], &data.to_f32()?);
+    match packed.len() > l.bytes() {
+        true => Err(Error::WeightSize {
+            weight,
+            form: l.slot.form.name(),
+        }),
+        false => Ok(packed),
+    }
+}
+
+/// Float data for a weight split into file parts.
+pub(crate) fn split_floats(weight: u32) -> Error {
+    let (form, why) = ("floats", "a split weight takes its file");
+    Error::WeightParts { weight, form, why }
+}
+
+/// Turns one expert of some rows and columns.
+pub(crate) type Turn = fn(&[u8], &mut [u8], usize, usize);
+
+/// How `slot` takes `mxfp4` experts, one at a time.
+pub(crate) fn expert_turn(src: &dyn Load, slot: Slot) -> Option<Turn> {
+    let (axes, dims) = slot.axes();
+    if src.name() != "mxfp4" || dims != 3 {
+        return None;
+    }
+    match slot.form.name() {
+        "mxfp4p" if axes[2].is_multiple_of(32) => Some(tessera_mem::mxfp4p::repack_expert),
+        "mxfp4_lines" if tessera_mem::mxfp4_lines::has_lines(axes[1], axes[2]) => {
+            Some(tessera_mem::mxfp4_lines::repack_expert)
+        }
+        _ => None,
+    }
+}
+
+/// Turns and uploads 3D `mxfp4` weights.
+pub(crate) fn upload_turned<R: Run + ?Sized>(
     r: &mut R,
     weight: u32,
     slot: Slot,
     bytes: &[u8],
+    turn: Turn,
 ) -> Result<(), Error> {
     let (axes, _) = slot.axes();
     let (experts, rows, cols) = (axes[0], axes[1], axes[2]);
@@ -25,14 +73,26 @@ pub(crate) fn upload_mxfp4p<R: Run + ?Sized>(
     if bytes.len() != experts * eb {
         return Err(Error::WeightSize {
             weight,
-            form: "mxfp4p",
+            form: slot.form.name(),
         });
     }
-    let mut scratch = vec![0u8; eb];
-    for e in 0..experts {
-        let off = e * eb;
-        tessera_mem::mxfp4p::repack_expert(&bytes[off..off + eb], &mut scratch, rows, cols);
-        r.held_mut().upload_at(slot, off, &scratch)?;
+    // Lines take longer to make, so four go together.
+    let share = if slot.form.name() == "mxfp4_lines" {
+        4
+    } else {
+        1
+    };
+    let mut scratch = vec![0u8; share * eb];
+    for (at, some) in bytes.chunks(share * eb).enumerate() {
+        let (first, rest) = some.split_at(eb);
+        let (to, others) = scratch.split_at_mut(eb);
+        std::thread::scope(|s| {
+            for (from, to) in rest.chunks(eb).zip(others.chunks_mut(eb)) {
+                s.spawn(move || turn(from, to, rows, cols));
+            }
+            turn(first, to, rows, cols);
+        });
+        (r.held_mut()).upload_at(slot, at * share * eb, &scratch[..some.len()])?;
     }
     Ok(())
 }

@@ -58,8 +58,11 @@ fn target_platform(target: &str) -> Result<Platform, Error> {
 struct Captured {
     id: u64,
     closed: bool,
+    backend: Backend,
     platform: Platform,
     entries: BTreeMap<(String, String), Collected>,
+    /// Plans runners adopt while a listing records them.
+    recorded: Option<Vec<Plan>>,
 }
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
@@ -147,6 +150,10 @@ impl Session {
             )
             .into());
         }
+        if captured.backend != Backend::Cuda {
+            let why = "offline kernel compiles need a CUDA session";
+            return Err(GpuError::Cuda(why.into()).into());
+        }
         let entries: Vec<Collected> = std::mem::take(&mut captured.entries)
             .into_values()
             .collect();
@@ -169,7 +176,15 @@ impl Drop for Session {
 
 /// Starts offline kernel collection for CUDA `target`.
 pub fn start(target: &str) -> Result<Session, Error> {
-    let platform = target_platform(target)?;
+    start_on(target_platform(target)?)
+}
+
+/// Starts an offline session that lowers for `platform`.
+fn start_on(platform: Platform) -> Result<Session, Error> {
+    let Some(backend) = Backend::named(&platform.backend) else {
+        let why = format!("no offline backend `{}`", platform.backend);
+        return Err(GpuError::Cuda(why).into());
+    };
     if active() {
         return Err(
             GpuError::Cuda("an offline kernel check session is already active".into()).into(),
@@ -181,8 +196,10 @@ pub fn start(target: &str) -> Result<Session, Error> {
         let handle = Arc::new(Mutex::new(Captured {
             id,
             closed: false,
+            backend,
             platform,
             entries: BTreeMap::new(),
+            recorded: None,
         }));
         *slot = Some(handle.clone());
         Ok(Session {
@@ -193,14 +210,54 @@ pub fn start(target: &str) -> Result<Session, Error> {
     })
 }
 
+/// Starts an offline session on the `backend` `arch` preset.
+pub fn start_preset(backend: &str, arch: &str) -> Result<(Session, Platform), Error> {
+    let Some(platform) = Platform::preset(backend, arch) else {
+        let why = format!("no offline preset for {backend} {arch}");
+        return Err(GpuError::Cuda(why).into());
+    };
+    Ok((start_on(platform.clone())?, platform))
+}
+
+/// Starts or stops keeping each plan a runner adopts.
+pub fn record(on: bool) {
+    if let Some(session) = open_session()
+        && let Ok(mut guard) = session.lock()
+    {
+        guard.recorded = on.then(Vec::new);
+    }
+}
+
+/// Plans kept since `record(true)`, oldest first.
+pub fn recorded() -> Vec<Plan> {
+    let Some(session) = open_session() else {
+        return Vec::new();
+    };
+    let Ok(mut guard) = session.lock() else {
+        return Vec::new();
+    };
+    guard
+        .recorded
+        .as_mut()
+        .map(std::mem::take)
+        .unwrap_or_default()
+}
+
 /// Whether offline kernel verification mode is active on this thread.
 pub fn active() -> bool {
     open_session().is_some()
 }
 
+/// The text `step`'s kernel compiles from in this session.
+pub fn text(step: &Step) -> Option<String> {
+    Some(overrides::text(step, backend()?))
+}
+
 /// Active synthetic GPU backend while checking offline.
 pub(crate) fn backend() -> Option<Backend> {
-    active().then_some(Backend::Cuda)
+    let session = open_session()?;
+    let guard = session.lock().ok()?;
+    Some(guard.backend)
 }
 
 /// Active synthetic GPU platform while checking offline.
@@ -220,8 +277,14 @@ pub(crate) fn open(plan: &Plan) -> Option<Box<dyn Run>> {
         "offline check",
         move |p| {
             let mut guard = arc.lock().expect("check session");
-            if !guard.closed {
+            if guard.closed {
+                return;
+            }
+            if guard.backend == Backend::Cuda {
                 collect_plan(p, &mut guard.entries);
+            }
+            if let Some(kept) = guard.recorded.as_mut() {
+                kept.push(p.clone());
             }
         },
     ))

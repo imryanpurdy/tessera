@@ -1,5 +1,6 @@
 //! `Run` trait implementation forwarding through `Rank`.
-use super::{Inner, Rank, carried, gathered, gathered_rows, grid_mut, summed, summed_slice, wire};
+use super::{Inner, OVER_BUDGET, Rank, wire};
+use super::{gathered, gathered_rows, grid_mut, summed, summed_slice};
 use crate::{Backed, Base, Error, HostPool, Run, SavedKv, TapStageOp, TapStageOut};
 use std::{ops::Range, sync::Arc, time::Instant};
 use tessera_engine_comm::Transport;
@@ -8,17 +9,10 @@ use tessera_kv::Move;
 use tessera_lower::Precision;
 use tessera_lower::{
     Launching, Plan, Step,
-    kernels::{AllGather, GatherRows, ReduceScatter},
+    kernels::{AllGather, AllToAll, GatherRows, ReduceScatter},
 };
 use tessera_mem::{DType, Tensor};
-const VOTE_HEAD: [u8; 6] = [0xFE, 0x54, 0x53, 0x56, 0x4F, 0x54];
-pub(super) fn vote_frame(tag: u8) -> [u8; 7] {
-    let [a, b, c, d, e, f] = VOTE_HEAD;
-    [a, b, c, d, e, f, tag]
-}
-pub(super) fn is_vote(v: &[u8]) -> bool {
-    v.len() == 7 && v[..6] == VOTE_HEAD && v[6] <= 2
-}
+use tessera_profile::vote::is_vote;
 impl<T: Transport> Rank<T> {
     fn sum_wait_barrier(&self, step: &Step) -> bool {
         self.base().profile.is_some()
@@ -55,7 +49,7 @@ impl<T: Transport> Rank<T> {
     /// Runs one crossing step over host transport.
     pub(super) fn host_cross(&mut self, step: &Step) -> Result<(), Error> {
         match step.kernel.name() {
-            AllGather::NAME => self.exchange_gather(step, false),
+            AllGather::NAME | AllToAll::NAME => self.exchange_gather(step, false),
             GatherRows::NAME => self.exchange_gather(step, true),
             ReduceScatter::NAME => {
                 let start = step.kernel.sizes()[0];
@@ -143,12 +137,16 @@ impl<T: Transport> Rank<T> {
             return Err(Error::RankOrder);
         }
         let elem = part.dtype().bytes();
+        // Own rows are cut out of the whole gather here.
+        let own = step.kernel.name() == AllToAll::NAME;
+        let cuts = if own { parts.len() } else { 1 };
+        let rows = step.kernel.sizes()[0] * cuts;
         let unit = if by_rows {
             (elem > 0).then_some(elem)
         } else {
-            step.kernel.sizes()[0].checked_mul(elem).filter(|&u| u > 0)
+            rows.checked_mul(elem).filter(|&u| u > 0)
         };
-        let Some((unit, want)) = unit.zip(step.write.len.checked_mul(elem)) else {
+        let Some((unit, want)) = unit.zip(step.write.len.checked_mul(elem * cuts)) else {
             return Err(Error::RankOrder);
         };
         if parts.iter().map(Vec::len).sum::<usize>() != want
@@ -156,11 +154,14 @@ impl<T: Transport> Rank<T> {
         {
             return Err(Error::RankOrder);
         }
-        let bytes = if by_rows {
+        let mut bytes = if by_rows {
             gathered_rows(&parts)
         } else {
-            gathered(&parts, step.kernel.sizes()[0])
+            gathered(&parts, rows)
         };
+        if own {
+            bytes = bytes[want / cuts * self.transport.rank() as usize..][..want / cuts].to_vec();
+        }
         self.write(
             step.write,
             Tensor::from_bytes(vec![step.write.len], part.dtype(), &bytes).view(),
@@ -188,29 +189,29 @@ impl<T: Transport> Run for Rank<T> {
     fwd_run!(pause page_weight(w: u32, file: &Arc<dyn tessera_lower::Filed>) -> Result<bool, Error>);
     fwd_run!(ref validate_plan(plan: &Plan) -> Result<(), Error>);
     fn replan(&mut self, plan: &Plan) -> Result<(), Error> {
-        let res = carried(plan, grid_mut(&mut self.grid).as_deref()).and_then(|()| match &mut self
-            .runner
-        {
-            Inner::Device(dev) => dev.replan_with(plan, grid_mut(&mut self.grid)),
-            Inner::Plain(r) => r.replan(plan),
+        let claim = self.check_wires(plan);
+        let res = claim.and_then(|claim| {
+            let done = match &mut self.runner {
+                Inner::Device(dev) => dev.replan_with(plan, grid_mut(&mut self.grid)),
+                Inner::Plain(r) => r.replan(plan),
+            };
+            done.map(|()| claim)
         });
         self.agree_replan(res)
     }
     fn replan_shared(&mut self, plan: Arc<Plan>) -> Result<(), Error> {
-        let res =
-            carried(&plan, grid_mut(&mut self.grid).as_deref()).and_then(|()| {
-                match &mut self.runner {
-                    Inner::Device(dev) => dev.replan_shared_with(plan, grid_mut(&mut self.grid)),
-                    Inner::Plain(r) => r.replan_shared(plan),
-                }
-            });
+        let claim = self.check_wires(&plan);
+        let res = claim.and_then(|claim| {
+            let done = match &mut self.runner {
+                Inner::Device(dev) => dev.replan_shared_with(plan, grid_mut(&mut self.grid)),
+                Inner::Plain(r) => r.replan_shared(plan),
+            };
+            done.map(|()| claim)
+        });
         self.agree_replan(res)
     }
     fn abort_replan(&mut self) -> Result<(), Error> {
         self.agree_replan(Err(Error::RankOrder))
-    }
-    fn require_replan_vote(&mut self) {
-        self.vote_replan = true;
     }
     fwd_run!(mut gather(plan: &Plan, jobs: &mut Vec<crate::kernels::Pending>) -> ());
     fwd_run!(pause build(jobs: Vec<crate::kernels::Pending>) -> Result<(), Error>);
@@ -264,6 +265,17 @@ impl<T: Transport> Run for Rank<T> {
     fwd_run!(mut stash_host_kv(pool: Option<SavedKv>) -> ());
     fwd_run!(mut move_kv_pages(kind: Move, pairs: &[(u32, u32)]) -> Result<bool, Error>);
     fwd_run!(ref can_sample_rows() -> bool);
+    fwd_run!(mut row_cut() -> Option<&mut dyn crate::RowCut>);
+    fwd_run!(mut ahead() -> Option<&mut dyn crate::Ahead>);
+    fwd_run!(mut lend(shape: &[usize]) -> Option<Tensor>);
+    fn check_sums(&mut self) -> Result<(), Error> {
+        finish_sync(
+            &mut self.queued_sums,
+            grid_mut(&mut self.grid),
+            Ok(Some(())),
+        )
+        .map(drop)
+    }
 
     fn sample_rows(
         &mut self,
@@ -310,6 +322,39 @@ impl<T: Transport> Run for Rank<T> {
     fwd_run!(mut clear_state_snaps(slot: u32, keep: &[u32]) -> ());
     fwd_run!(mut download_state(slot: u32, snap: Option<u32>, dst: &mut [u8]) -> Result<bool, Error>);
     fwd_run!(mut upload_state(slot: u32, src: &[u8]) -> Result<bool, Error>);
+    /// Saves the spans on every rank, or on none.
+    fn stash_spans(&mut self, spans: &[(u32, usize, usize)]) -> Result<Option<u64>, Error> {
+        let saved = self.runner.run_mut().stash_spans(spans);
+        let vote = match &saved {
+            Err(_) => 0,
+            Ok(None) => 1,
+            Ok(Some(_)) => 2,
+        };
+        let least = self.agree_range(vote)?.0;
+        if least < 2 {
+            self.runner.run_mut().clear_stash();
+        }
+        match least {
+            0 => saved.and(Err(Error::RankOrder)),
+            1 => Ok(None),
+            _ => saved,
+        }
+    }
+    /// A save lost on one rank is lost on all.
+    fn restore_spans(&mut self, token: u64, spans: &[(u32, usize, usize)]) -> Result<(), Error> {
+        let back = self.runner.run_mut().restore_spans(token, spans);
+        let vote = match &back {
+            Err(Error::Sizing) => 1,
+            Err(_) => 0,
+            Ok(()) => 2,
+        };
+        match self.agree_range(vote)?.0 {
+            0 => back.and(Err(Error::RankOrder)),
+            1 => Err(Error::Sizing),
+            _ => back,
+        }
+    }
+    fwd_run!(mut clear_stash() -> ());
     fn write(&mut self, slot: tessera_lower::Slot, src: tessera_mem::View) -> Result<(), Error> {
         match &mut self.runner {
             Inner::Device(dev) => dev.write_with(slot, src, grid_mut(&mut self.grid)),
@@ -491,7 +536,7 @@ impl<T: Transport> Run for Rank<T> {
                 };
                 let votes = self.transport.exchange(&[tag])?;
                 if votes.iter().all(|v| v.as_slice() == [1]) {
-                    self.ever_staged = true;
+                    self.base_mut().votes_replans = true;
                     return local;
                 }
                 if tag == 1 {
@@ -521,10 +566,7 @@ impl<T: Transport> Run for Rank<T> {
                         let (planned, budget) = (*planned, *budget);
                         Err(Error::OverBudget { planned, budget })
                     }
-                    Err(e) if e.is_oom() => Err(Error::OverBudget {
-                        planned: 0,
-                        budget: 0,
-                    }),
+                    Err(e) if e.is_oom() => Err(OVER_BUDGET),
                     Err(_) => Err(Error::RankOrder),
                 };
                 return match self.agree_outcome(vote) {

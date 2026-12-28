@@ -61,6 +61,20 @@ pub enum TapsIn<'a> {
     Host(&'a [f32]),
 }
 
+impl TapsIn<'_> {
+    /// `rows` rows from `from`, each `width` floats.
+    pub fn slice(self, from: usize, rows: usize, width: usize) -> Self {
+        match self {
+            TapsIn::Device { addr, stride, .. } => TapsIn::Device {
+                addr: addr + (from * stride.max(width) * 4) as u64,
+                rows,
+                stride,
+            },
+            TapsIn::Host(v) => TapsIn::Host(&v[from * width..(from + rows) * width]),
+        }
+    }
+}
+
 impl TapsBuf {
     pub fn as_in(&self) -> TapsIn<'_> {
         self.as_in_from(0, 0)

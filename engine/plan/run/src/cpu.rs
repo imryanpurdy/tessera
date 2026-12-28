@@ -2,6 +2,7 @@
 
 use crate::Error;
 use crate::held::Holds;
+use crate::lend::{Loans, lends};
 use crate::run::{Base, Run, line};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -14,8 +15,8 @@ use tessera_jit::exec::{self, ArgVal, Grid};
 use tessera_jit::{Buf, Ctx, Entry, THREADS};
 use tessera_lower::Precision;
 use tessera_lower::ir::{Body, Param, Ty};
-use tessera_lower::{Arg, Extent, Launch, Plan, Shape, Source};
-use tessera_mem::{Buffer, Host};
+use tessera_lower::{Arg, Extent, Knobs, Launch, Plan, Shape, Source};
+use tessera_mem::{Buffer, Host, Tensor};
 
 pub(crate) struct Runner {
     pub(crate) base: Base,
@@ -34,6 +35,9 @@ pub(crate) struct Runner {
     /// Stashed transient buffer bytes for suspended plan slices.
     stash: Vec<u8>,
     stash_token: Option<u64>,
+    pub(crate) marks: u64,
+    /// Memory for inputs, once a knob asks for it.
+    loans: Option<Loans<Host>>,
     /// Per-worker reusable scratch banks for concurrent wave execution.
     pub(crate) wave_scratch: Vec<Vec<Vec<u64>>>,
 }
@@ -120,6 +124,8 @@ impl Runner {
             compiles,
             stash: Vec::new(),
             stash_token: None,
+            marks: 0,
+            loans: None,
             wave_scratch: Vec::new(),
         };
         runner.replan(&plan)?;
@@ -293,6 +299,19 @@ fn budgeted(base: &Base) -> impl FnMut(u32, usize, Holds) -> Result<Buffer, Erro
 }
 
 impl Run for Runner {
+    fn ahead(&mut self) -> Option<&mut dyn crate::Ahead> {
+        Some(self)
+    }
+
+    fn knobs(&mut self, knobs: &Knobs, chip: &str) {
+        self.loans = lends(knobs, chip).then(Loans::default);
+    }
+
+    fn lend(&mut self, shape: &[usize]) -> Option<Tensor> {
+        let loans = self.loans.as_ref()?;
+        loans.lend(shape, |bytes| Some(Host::new(bytes)))
+    }
+
     fn base(&self) -> &Base {
         &self.base
     }
@@ -417,6 +436,7 @@ impl Run for Runner {
     }
 
     fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> {
+        self.base.notify_submitted();
         for i in steps {
             let start = Instant::now();
             for launch in self.base.launches(i)? {

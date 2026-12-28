@@ -731,6 +731,62 @@ fn comm_overlaps_compute() {
     assert!(cp.steps.iter().all(|s| s.lane == 0) && cp.buffers[b0] <= 1024);
 }
 
+/// One input and temporaries of `lens`, with a sum second.
+fn summed(lens: &[usize], ops: &[(&[u32], u32)]) -> tessera_lower::Selected {
+    use tessera_lower::Val;
+
+    let kernel = |k| match k {
+        1 => all_reduce(16),
+        _ => KernelRef::new(Map::plain(Vec::new())),
+    };
+    let op = |(k, &(from, to)): (usize, &(&[u32], u32))| {
+        base_op(kernel(k), from.iter().map(|&v| Val(v)).collect(), Val(to))
+    };
+    let temps = lens.iter().map(|&len| value(len, Home::Temp));
+    tessera_lower::Selected {
+        values: std::iter::once(value(16, Home::Input(0)))
+            .chain(temps)
+            .collect(),
+        ops: ops.iter().enumerate().map(op).collect(),
+        inputs: vec![Val(0)],
+        outputs: vec![(Val(lens.len() as u32), vec![16])],
+        ranks: 2,
+        ..tessera_lower::Selected::default()
+    }
+}
+
+/// A joined step runs before cheaper ones that are ready.
+#[test]
+fn joined_steps_follow() {
+    let ops: [(&[u32], u32); 5] = [(&[0], 1), (&[1], 2), (&[2], 3), (&[0], 4), (&[3, 4], 5)];
+    let s = summed(&[16, 16, 64, 16, 16], &ops);
+    let order = |joins: &[&str]| tessera_steps::schedule_phased(&s, 0, joins);
+    assert_eq!(order(&[]), [0, 1, 3, 2, 4]);
+    assert_eq!(order(&["map"]), [0, 1, 2, 3, 4]);
+}
+
+/// A joined step's output never lies on the sum's input.
+#[test]
+fn joined_inputs_stay() {
+    use tessera_steps::assign::{Packing, assign};
+
+    let s = summed(&[16; 4], &[(&[0], 1), (&[1], 2), (&[2], 3), (&[3], 4)]);
+    // Whether later outputs take the memory of the input.
+    let reuses = |joins| {
+        let how = Packing {
+            joins,
+            ..Packing::default()
+        };
+        let plan = assign(&s, &[0, 1, 2, 3], how, |_, _| unreachable!());
+        let steps = &plan.steps;
+        assert!(plan.joins == joins && steps.iter().all(|s| s.lane == 0));
+        let at = |s: Slot| (s.buffer, s.offset);
+        [2, 3].map(|k: usize| at(steps[k].write) == at(steps[1].reads[0]))
+    };
+    assert_eq!(reuses(&[]), [true, false]);
+    assert_eq!(reuses(&["map"]), [false, true]);
+}
+
 /// One slot of kept rows, 16 deep and `width` wide.
 fn kept(index: u32, room: usize, width: u32, page_rows: u32) -> Home {
     let info = kept_info(1, 16, width, page_rows);

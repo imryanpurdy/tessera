@@ -5,7 +5,7 @@ use crate::Run;
 use crate::open;
 use tessera_engine_comm::{gathered, gathered_rows, summed};
 use tessera_engine_settings::Settings;
-use tessera_lower::kernels::{AllGather, GatherRows, ReduceScatter};
+use tessera_lower::kernels::{AllGather, AllToAll, GatherRows, ReduceScatter};
 use tessera_lower::{Plan, Weight};
 use tessera_mem::{DType, Tensor, View};
 
@@ -96,18 +96,25 @@ impl Loopback {
             }
             let first = step(0);
             let whole = match first.kernel.name() {
-                AllGather::NAME | GatherRows::NAME => {
-                    let all = first.kernel.name() == AllGather::NAME;
-                    let rows = if all { first.kernel.sizes()[0] } else { 1 };
+                name @ (AllGather::NAME | GatherRows::NAME | AllToAll::NAME) => {
+                    let all = name != GatherRows::NAME;
+                    // Own rows are cut out of the whole gather here.
+                    let own = name == AllToAll::NAME;
+                    let cuts = if own { self.ranks.len() } else { 1 };
+                    let rows = if all {
+                        first.kernel.sizes()[0] * cuts
+                    } else {
+                        1
+                    };
                     let dtype = parts[0].dtype();
                     let elem = dtype.bytes();
                     let unit = rows.checked_mul(elem).filter(|&u| u > 0);
-                    let want = first.write.len.checked_mul(elem);
+                    let want = first.write.len.checked_mul(elem * cuts);
                     let bytes: Vec<&[u8]> = parts.iter().map(Tensor::bytes).collect();
                     let total: usize = bytes.iter().map(|b| b.len()).sum();
                     let same_shape = (0..self.ranks.len()).all(|r| {
                         let s = step(r);
-                        (!all || s.kernel.sizes()[0] == rows)
+                        (!all || s.kernel.sizes()[0] * cuts == rows)
                             && s.write.len == first.write.len
                             && parts[r].dtype() == dtype
                     });
@@ -121,6 +128,15 @@ impl Loopback {
                         true => gathered(&bytes, rows),
                         false => gathered_rows(&bytes),
                     };
+                    if own {
+                        let parts = joined.chunks_exact(joined.len() / cuts);
+                        for ((rank, sums), part) in self.ranks.iter_mut().zip(&sums).zip(parts) {
+                            let write = rank.plan().steps[sums[at]].write;
+                            let part = Tensor::from_bytes(vec![write.len], dtype, part);
+                            rank.write(write, part.view())?;
+                        }
+                        continue;
+                    }
                     Tensor::from_bytes(vec![first.write.len], dtype, &joined)
                 }
                 ReduceScatter::NAME => {

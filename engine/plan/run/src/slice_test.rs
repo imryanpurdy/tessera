@@ -1,5 +1,7 @@
 use crate::Error;
-use crate::slice::{SliceOut, layer_tag, next_slice, plan_slices, start_slice, validate_spans};
+use crate::slice::{
+    SliceOut, Slices, layer_tag, next_slice, plan_slices, start_slice, validate_spans,
+};
 use crate::testing::{host, layered_plan, lockstep, sited, slice_parity};
 use tessera_lower::{Output, Plan, Slot};
 use tessera_mem::Tensor;
@@ -32,6 +34,25 @@ fn cuts_hit_layers() {
         s.site = Some(format!("layer.0:w{i}@n{i}"));
     }
     assert!(plan_slices(&single, 3).is_none());
+}
+
+/// Work around the layers shortens the outer slices.
+#[test]
+fn outer_slices_shorten() {
+    let plan = layered_plan(16, 4, 0.5);
+    let steps = |around| {
+        let cuts = plan_slices(&plan, Slices { count: 4, around }).unwrap();
+        cuts.iter().map(|cut| cut.step).collect::<Vec<_>>()
+    };
+    for (around, want) in [
+        ([0, 0], [8, 16, 24]),
+        ([256, 256], [4, 16, 28]),
+        // Half as long as all layers, more than one slice.
+        ([512, 0], [2, 8, 20]),
+        ([0, 512], [12, 24, 30]),
+    ] {
+        assert_eq!(steps(around), want, "{around:?}");
+    }
 }
 
 #[test]
