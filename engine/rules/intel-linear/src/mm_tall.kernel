@@ -1,0 +1,463 @@
+// Matmul for prompts: a thread does 64 x 16 outputs.
+
+// Low tiles do 8 * TALL_OCTETS rows and finish sooner.
+
+// One chain ascending in K.
+
+// MXFP8 loads weights 128 inputs early, `x` just in time.
+
+#define UNROLL __attribute__((opencl_unroll_hint))
+#define ROLLED __attribute__((opencl_unroll_hint(1)))
+#ifndef TALL_OCTETS
+#define TALL_OCTETS 8
+#endif
+#define OCTETS TALL_OCTETS
+#define BLOCKS (OCTETS / 2u)
+#define TALL_ROWS (8u * OCTETS)
+#define AT2(X, Y) (int2)((int)(X), (int)(Y))
+
+// Weights `i` and `i + 1` as one DPAS pair.
+static inline int tall_pair(uint d, uint i, float c) {
+    char4 v = as_char4(d);
+    float lo = as_float((uint)((int)v[i] << 20) & 0x87f00000u) * c;
+    float hi = as_float((uint)((int)v[i + 1u] << 20) & 0x87f00000u) * c;
+    return (int)((as_uint(lo) >> 16u) | (as_uint(hi) & 0xffff0000u));
+}
+
+// The last weight of `d` and the first of `e`.
+static inline int tall_seam(uint d, uint e, float c) {
+    float lo = as_float((uint)((int)as_char4(d).s3 << 20) & 0x87f00000u) * c;
+    float hi = as_float((uint)((int)as_char4(e).s0 << 20) & 0x87f00000u) * c;
+    return (int)((as_uint(lo) >> 16u) | (as_uint(hi) & 0xffff0000u));
+}
+
+// A step's operands: 33 bytes a block, scale first.
+#if TALL_MOVES
+#define SCALE_OF(V, J) (((V) >> (8u * (J))) & 255u)
+#define TALL_LO(CODES, M, NEXT) \
+    MOVED(lo, CODES, RAW(0), RAW(1), RAW(2), RAW(3), RAW(4), M, NEXT, c)
+#define TALL_HI(CODES, M, NEXT) \
+    MOVED(hi, CODES, RAW(4), RAW(5), RAW(6), RAW(7), SEAM(0), M, NEXT, c)
+#define TALL_W00 TALL_LO(CODES_1, m0, m1)
+#define TALL_W01 TALL_HI(CODES_1, m0, m1)
+#define TALL_W10 TALL_LO(CODES_2, m1, m2)
+#define TALL_W11 TALL_HI(CODES_2, m1, m2)
+#define TALL_W20 TALL_LO(CODES_3, m2, m3)
+#define TALL_W21 TALL_HI(CODES_3, m2, m3)
+#define TALL_W30 MOVED(lo, CODES_0, RAW(1), RAW(2), RAW(3), RAW(4), RAW(4), m3, tail, c)
+#define TALL_W31 MOVED(hi, CODES_0, RAW(5), RAW(6), RAW(7), SEAM(0), SEAM(0), m3, tail, c)
+#else
+#define SCALE_OF(V, J) as_uchar4(V)[J]
+#define TALL_W00 lo = (int8)( \
+    tall_pair(m0.s0, 1u, c), tall_seam(m0.s0, m0.s1, c), \
+    tall_pair(m0.s1, 1u, c), tall_seam(m0.s1, m0.s2, c), \
+    tall_pair(m0.s2, 1u, c), tall_seam(m0.s2, m0.s3, c), \
+    tall_pair(m0.s3, 1u, c), tall_seam(m0.s3, m0.s4, c))
+#define TALL_W01 hi = (int8)( \
+    tall_pair(m0.s4, 1u, c), tall_seam(m0.s4, m0.s5, c), \
+    tall_pair(m0.s5, 1u, c), tall_seam(m0.s5, m0.s6, c), \
+    tall_pair(m0.s6, 1u, c), tall_seam(m0.s6, m0.s7, c), \
+    tall_pair(m0.s7, 1u, c), tall_seam(m0.s7, m1.s0, c))
+#define TALL_W10 lo = (int8)( \
+    tall_pair(m1.s0, 2u, c), tall_pair(m1.s1, 0u, c), \
+    tall_pair(m1.s1, 2u, c), tall_pair(m1.s2, 0u, c), \
+    tall_pair(m1.s2, 2u, c), tall_pair(m1.s3, 0u, c), \
+    tall_pair(m1.s3, 2u, c), tall_pair(m1.s4, 0u, c))
+#define TALL_W11 hi = (int8)( \
+    tall_pair(m1.s4, 2u, c), tall_pair(m1.s5, 0u, c), \
+    tall_pair(m1.s5, 2u, c), tall_pair(m1.s6, 0u, c), \
+    tall_pair(m1.s6, 2u, c), tall_pair(m1.s7, 0u, c), \
+    tall_pair(m1.s7, 2u, c), tall_pair(m2.s0, 0u, c))
+#define TALL_W20 lo = (int8)( \
+    tall_seam(m2.s0, m2.s1, c), tall_pair(m2.s1, 1u, c), \
+    tall_seam(m2.s1, m2.s2, c), tall_pair(m2.s2, 1u, c), \
+    tall_seam(m2.s2, m2.s3, c), tall_pair(m2.s3, 1u, c), \
+    tall_seam(m2.s3, m2.s4, c), tall_pair(m2.s4, 1u, c))
+#define TALL_W21 hi = (int8)( \
+    tall_seam(m2.s4, m2.s5, c), tall_pair(m2.s5, 1u, c), \
+    tall_seam(m2.s5, m2.s6, c), tall_pair(m2.s6, 1u, c), \
+    tall_seam(m2.s6, m2.s7, c), tall_pair(m2.s7, 1u, c), \
+    tall_seam(m2.s7, m3.s0, c), tall_pair(m3.s0, 1u, c))
+#define TALL_W30 lo = (int8)( \
+    tall_pair(m3.s1, 0u, c), tall_pair(m3.s1, 2u, c), \
+    tall_pair(m3.s2, 0u, c), tall_pair(m3.s2, 2u, c), \
+    tall_pair(m3.s3, 0u, c), tall_pair(m3.s3, 2u, c), \
+    tall_pair(m3.s4, 0u, c), tall_pair(m3.s4, 2u, c))
+#define TALL_W31 hi = (int8)( \
+    tall_pair(m3.s5, 0u, c), tall_pair(m3.s5, 2u, c), \
+    tall_pair(m3.s6, 0u, c), tall_pair(m3.s6, 2u, c), \
+    tall_pair(m3.s7, 0u, c), tall_pair(m3.s7, 2u, c), \
+    tall_pair(tail, 0u, c), tall_pair(tail, 2u, c))
+#endif
+
+// Rows past the end read as zero.
+#define TALL_X(DST, KB, ROW) \
+    intel_sub_group_2d_block_read_16b_16r16x2c( \
+        (global void *)x, xw, (int)m, xw, AT2(KB, ROW), DST)
+
+// Pitches off a 16-byte multiple need flat loads.
+#if defined(TALL_HALF)
+// Odd outputs start two bytes into a dword.
+#define TALL_W(DST, DW) do { \
+    uint8 at0 = vload8(0, wrow + (DW)); \
+    uint8 at2 = (at0 >> 16u) | ((uint8)(at0.s1234, at0.s567, wrow[(DW) + 8u]) << 16u); \
+    DST = odd ? at2 : at0; \
+} while (0)
+#elif defined(MXD_FLAT)
+#define TALL_W(DST, DW) DST = vload8(0, wrow + (DW))
+#else
+#define TALL_W(DST, DW) do { \
+    uint got[8]; \
+    intel_sub_group_2d_block_read_transpose_32b_16r8x1c( \
+        (global void *)w, pitch, (int)n, pitch, AT2(DW, col), got); \
+    DST = vload8(0, got); \
+} while (0)
+#endif
+
+// 32 weights of 16 outputs times every row.
+#define TALL_BLOCK(J, M, LO, HI) do { \
+    ushort xs[BLOCKS][32]; \
+    UNROLL for (uint b = 0u; b < BLOCKS; b++) { \
+        TALL_X(xs[b], kb + 32u * (J), row + 16u * b); \
+    } \
+    uint scale = SCALE_OF(M.s0, J); \
+    float c = as_float(scale << 23u) * 0x1p120f; \
+    top = max(top, scale); \
+    int8 lo, hi; \
+    LO; \
+    HI; \
+    UNROLL for (uint q = 0u; q < OCTETS; q++) { \
+        MXD_ACC(xs[q / 2u] + 8u * (q & 1u), lo, acc[q]); \
+    } \
+    UNROLL for (uint q = 0u; q < OCTETS; q++) { \
+        MXD_ACC(xs[q / 2u] + 16u + 8u * (q & 1u), hi, acc[q]); \
+    } \
+} while (0)
+
+// Asks for 32 inputs of 32 rows, or of 16.
+static inline void ask_x(A_PTR x, uint m, uint k, uint kb, uint row, uint r) {
+    int xw = (int)(2u * k);
+    if (r + 16u < TALL_ROWS) {
+        intel_sub_group_2d_block_prefetch_16b_32r16x2c(
+            (global void *)x, xw, (int)m, xw, AT2(kb, row + r));
+    } else {
+        intel_sub_group_2d_block_prefetch_16b_16r16x2c(
+            (global void *)x, xw, (int)m, xw, AT2(kb, row + r));
+    }
+}
+
+// Asks for the operands of step `s + TALL_AHEAD`.
+static inline void tall_ahead(
+    A_PTR x, global const uchar *w, uint m, uint n, uint k,
+    uint row, uint col, uint s, bool for_x, bool for_w) {
+    uint kb = (s + TALL_AHEAD) * 128u;
+    if (for_x && kb < k) {
+        UNROLL for (uint r = 0u; r < TALL_ROWS; r += 32u) {
+            UNROLL for (uint i = 0u; i < 4u; i++) {
+                ask_x(x, m, k, kb + 32u * i, row, r);
+            }
+        }
+    }
+#ifndef MXD_FLAT
+    // Registers already hold one step more of the weights.
+    if (for_w && kb + 128u < k) {
+        int pitch = (int)(k / 32u * 33u);
+        UNROLL for (uint i = 0u; i < 2u; i++) {
+            intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void *)w, pitch, (int)n, pitch,
+                AT2((s + TALL_AHEAD + 1u) * 33u + 17u * i, col));
+        }
+    }
+#endif
+}
+
+#if TALL_LEAD
+// By turns threads ask for `x` TALL_LEAD blocks early.
+#define TALL_ASK(J) do { \
+    uint at = kb + 32u * ((J) + TALL_LEAD); \
+    if (turn == in_col && at < k) { \
+        UNROLL for (uint r = 0u; r < TALL_ROWS; r += 32u) { \
+            ask_x(x, m, k, at, row, r); \
+        } \
+    } \
+    turn = turn + 1u == gn ? 0u : turn + 1u; \
+} while (0)
+#else
+#define TALL_ASK(J)
+#endif
+
+#ifdef TALL_BF16
+// Inputs of a turn, in three blocks of 16.
+#define TURN 48u
+
+// 16 inputs of every row, their weights as DPAS pairs.
+
+// Past the last input it loads the last block again.
+#define TALL_LOAD(XS, M, KB) do { \
+    uint from = min(KB, k - 16u); \
+    UNROLL for (uint q = 0u; q < OCTETS; q++) { \
+        ushort rows[8]; \
+        intel_sub_group_2d_block_read_16b_8r16x1c( \
+            (global void *)x, xw, (int)m, xw, AT2(from, row + 8u * q), rows); \
+        XS[q] = vload8(0, rows); \
+    } \
+    TALL_W(M, from / 2u); \
+} while (0)
+
+#define TALL_MUL(XS, M) do { \
+    UNROLL for (uint q = 0u; q < OCTETS; q++) { \
+        acc[q] = intel_sub_group_bf16_bf16_matrix_mad_k16( \
+            as_short8(XS[q]), as_int8(M), acc[q]); \
+    } \
+} while (0)
+
+// Asks for the operands of the turn at input `kb`.
+static inline void turn_ahead(
+    A_PTR x, global const uchar *w, uint m, uint n, uint k,
+    uint row, uint col, uint kb, bool for_x, bool for_w) {
+    int xw = (int)(2u * k);
+    if (for_x && kb < k) {
+        UNROLL for (uint r = 0u; r < TALL_ROWS; r += 32u) {
+            UNROLL for (uint i = 0u; i < 2u; i++) {
+                ask_x(x, m, k, min(kb + 32u * i, k - 32u), row, r);
+            }
+        }
+    }
+    if (for_w && kb < k) {
+        UNROLL for (uint i = 0u; i < 2u; i++) {
+            intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void *)w, xw, (int)n, xw,
+                AT2(min(kb / 2u + 8u * i, k / 2u - 16u), col));
+        }
+    }
+}
+
+// Each block loads two blocks before its multiply.
+static inline void tall_wide(
+    float8 *acc, A_PTR x, global const uchar *w, uint m, uint n, uint k,
+    uint row, uint col, uint gm, uint gn, uint in_row, uint in_col) {
+    int xw = (int)(2u * k);
+    int pitch = xw;
+    ushort8 x0[OCTETS], x1[OCTETS], x2[OCTETS];
+    uint8 m0, m1, m2;
+#if TALL_AHEAD
+    // The threads of a group take turns.
+    uint turn_x = in_row % gn;
+    uint turn_w = in_col % gm;
+    UNROLL for (uint i = 1u; i <= TALL_AHEAD; i++) {
+        turn_ahead(x, w, m, n, k, row, col, TURN * i, turn_x == in_col, turn_w == in_row);
+    }
+#endif
+    TALL_LOAD(x0, m0, 0u);
+    TALL_LOAD(x1, m1, 16u);
+    TALL_LOAD(x2, m2, 32u);
+    uint kb = 0u;
+    ROLLED for (; kb + TURN <= k; kb += TURN) {
+#if TALL_AHEAD
+        turn_ahead(x, w, m, n, k, row, col, kb + TURN * (TALL_AHEAD + 1u),
+            turn_x == in_col, turn_w == in_row);
+        turn_x = turn_x + 1u == gn ? 0u : turn_x + 1u;
+        turn_w = turn_w + 1u == gm ? 0u : turn_w + 1u;
+#endif
+        TALL_MUL(x0, m0);
+        TALL_LOAD(x0, m0, kb + TURN);
+        TALL_MUL(x1, m1);
+        TALL_LOAD(x1, m1, kb + TURN + 16u);
+        TALL_MUL(x2, m2);
+        TALL_LOAD(x2, m2, kb + TURN + 32u);
+    }
+    // One or two blocks are left, and loaded.
+    if (kb < k) {
+        TALL_MUL(x0, m0);
+    }
+    if (kb + 16u < k) {
+        TALL_MUL(x1, m1);
+    }
+}
+#endif
+
+// Whole tiles go out as blocks of 8 rows.
+#ifdef Y_BF16
+#define TALL_BITS ushort
+#define TALL_PUT intel_sub_group_2d_block_write_16b_8r16x1c
+#define TALL_GET intel_sub_group_2d_block_read_16b_8r16x1c
+#define TALL_OF(V) f2bf(V)
+#define TALL_IN(V) bf2f(V)
+#else
+#define TALL_BITS uint
+#define TALL_PUT intel_sub_group_2d_block_write_32b_8r16x1c
+#define TALL_GET intel_sub_group_2d_block_read_32b_8r16x1c
+#define TALL_OF(V) as_uint(V)
+#define TALL_IN(V) as_float(V)
+#endif
+
+// Writes past the last row are dropped.
+static inline void tall_store(
+    const float8 *acc, OC_PTR other, global const uchar *bias_p, O_PTR out,
+    uint m, uint n, uint row, uint col) {
+    uint code = TALL_MODE & EPI_CODE_MASK;
+    bool per_out = epi_needs_other(code);
+    float bv = epi_col_bias(other, bias_p, col + get_sub_group_local_id(), code,
+        (TALL_MODE & EPI_BIAS_BF16) != 0u);
+    int wide = (int)(n * sizeof(TALL_BITS));
+    TALL_BITS o[OCTETS][8];
+    if (per_out) {
+        UNROLL for (uint q = 0u; q < OCTETS; q++) {
+            TALL_GET((global void *)other, wide, (int)m, wide, AT2(col, row + 8u * q), o[q]);
+        }
+    }
+    UNROLL for (uint q = 0u; q < OCTETS; q++) {
+        TALL_BITS v[8];
+        UNROLL for (uint r = 0u; r < 8u; r++) {
+            float e = !per_out ? bv
+                : code == EPI_BIAS_ADD ? bv + TALL_IN(o[q][r]) : TALL_IN(o[q][r]);
+            float y = ((const float *)&acc[q])[r];
+            v[r] = TALL_OF(code == EPI_NONE ? y : apply_epi(y, code, e));
+        }
+        TALL_PUT((global void *)out, wide, (int)m, wide, AT2(col, row + 8u * q), v);
+    }
+}
+
+#ifdef TALL_BF16
+static inline float8 tall_any(
+    A_PTR x, global const uchar *w, uint row0, uint col, uint k, uint lane) {
+    global const ushort *q = (global const ushort *)w + (ulong)col * k;
+    float8 acc = (float8)(0.0f);
+    ROLLED for (uint kk = 0u; kk < k; kk += 16u) {
+        ushort a[8];
+        int b[8];
+        UNROLL for (uint i = 0u; i < 8u; i++) {
+            a[i] = x[(ulong)(row0 + i) * k + kk + lane];
+            b[i] = (int)((uint)q[kk + 2u * i] | ((uint)q[kk + 2u * i + 1u] << 16u));
+        }
+        MXD_ACC(a, vload8(0, b), acc);
+    }
+    return acc;
+}
+#else
+#define tall_any mxd_any
+#endif
+
+// Large scales and odd addresses, one value at a time.
+static inline void tall_slow(
+    const float8 *acc, bool redo, A_PTR x, global const uchar *w, OC_PTR other,
+    global const uchar *bias_p, O_PTR out, uint m, uint n, uint k, uint row, uint col) {
+    uint lane = get_sub_group_local_id();
+    uint code = TALL_MODE & EPI_CODE_MASK;
+    float bv = epi_col_bias(other, bias_p, col + lane, code, (TALL_MODE & EPI_BIAS_BF16) != 0u);
+    ROLLED for (uint q = 0u; q < OCTETS && row + 8u * q < m; q++) {
+        uint first = row + 8u * q;
+        uint at = redo ? min(first, m - 8u) : first;
+        float8 v = acc[0];
+        // A register array takes no run-time index.
+        UNROLL for (uint i = 1u; i < OCTETS; i++) {
+            v = q == i ? acc[i] : v;
+        }
+        if (redo) {
+            v = tall_any(x, w, at, col + lane, k, lane);
+        }
+        ROLLED for (uint to = first; to < min(first + 8u, m); to++) {
+            store_epi_elem(out, other, (ulong)to * n + col + lane, vec8_at(v, to - at), code,
+                epi_needs_other(code), bv);
+        }
+    }
+}
+
+// 256 registers: a tile's sums, rows and a weight step.
+__attribute__((annotate("num-thread-per-eu 4")))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void INTEL_MM_ENTRY(
+    A_PTR x, global const uchar *w, OC_PTR other, global const uchar *bias_p,
+    O_PTR out, uint m, uint n, uint k, uint mode, uint gm, uint gn) {
+    uint sg = get_sub_group_id();
+    uint gid = get_group_id(0);
+    uint in_row = sg / gn;
+    uint in_col = sg % gn;
+    // Neighbouring groups share rows of `x`.
+    uint across = (n + 16u * gn - 1u) / (16u * gn);
+    uint row = ((gid / across) * gm + in_row) * TALL_ROWS;
+    uint col = ((gid % across) * gn + in_col) * 16u;
+    if (row >= m || col >= n) {
+        return;
+    }
+    int xw = (int)(2u * k);
+    int pitch = (int)(k / 32u * 33u);
+    uint out_n = col + get_sub_group_local_id();
+#ifdef TALL_HALF
+    bool odd = (out_n & 1u) != 0u;
+    global const uint *wrow =
+        (global const uint *)(w + (ulong)out_n * (uint)pitch - (odd ? 2u : 0u));
+#else
+    global const uint *wrow = (global const uint *)(w + (ulong)out_n * (uint)pitch);
+#endif
+    float8 acc[OCTETS];
+    UNROLL for (uint q = 0u; q < OCTETS; q++) {
+        acc[q] = (float8)(0.0f);
+    }
+    // Block messages need cache-line bases.
+    uint top = (((ulong)x | (ulong)w) & 63ul) != 0ul ? 255u : 0u;
+#ifdef TALL_BF16
+    if (top == 0u) {
+        tall_wide(acc, x, w, m, n, k, row, col, gm, gn, in_row, in_col);
+    }
+#else
+    if (top == 0u) {
+        uint8 m0, m1, m2, m3;
+        TALL_W(m0, 0u);
+        TALL_W(m1, 8u);
+        TALL_W(m2, 16u);
+        TALL_W(m3, 24u);
+        uint full = k / 128u;
+        uint kb = 0u;
+#if TALL_AHEAD
+        uint turn_x = in_row % gn;
+        uint turn_w = in_col % gm;
+#endif
+#if TALL_LEAD
+        uint turn = in_row % gn;
+#endif
+        ROLLED for (uint s = 0u; s < full; s++) {
+            kb = s * 128u;
+            uint tail = wrow[s * 33u + 32u];
+#ifdef TALL_HALF
+            tail = odd ? (tail >> 16u) | (wrow[s * 33u + 33u] << 16u) : tail;
+#endif
+#if TALL_AHEAD
+            tall_ahead(x, w, m, n, k, row, col, s, turn_x == in_col, turn_w == in_row);
+            turn_x = turn_x + 1u == gn ? 0u : turn_x + 1u;
+            turn_w = turn_w + 1u == gm ? 0u : turn_w + 1u;
+#endif
+            // The last step loads its own weights again.
+            uint next = min(s + 1u, full - 1u) * 33u;
+#ifdef TALL_HALF
+            uint first = (s + 1u) * 33u;
+#else
+            uint first = next;
+#endif
+            TALL_ASK(0u);
+            TALL_BLOCK(0u, m0, TALL_W00, TALL_W01);
+            TALL_W(m0, first);
+            TALL_ASK(1u);
+            TALL_BLOCK(1u, m1, TALL_W10, TALL_W11);
+            TALL_W(m1, first + 8u);
+            TALL_ASK(2u);
+            TALL_BLOCK(2u, m2, TALL_W20, TALL_W21);
+            TALL_W(m2, next + 16u);
+            TALL_ASK(3u);
+            TALL_BLOCK(3u, m3, TALL_W30, TALL_W31);
+            TALL_W(m3, next + 24u);
+        }
+#ifdef TALL_HALF
+        kb = full * 128u;
+        uint last = wrow[full * 33u + 16u];
+        m2.s0 = odd ? last >> 16u : last;
+        TALL_BLOCK(0u, m0, TALL_W00, TALL_W01);
+        TALL_BLOCK(1u, m1, TALL_W10, TALL_W11);
+#endif
+    }
+#endif
+    bool redo = sub_group_any(top > MXD_TOP);
+    if (redo || (((ulong)out | (ulong)other) & 63ul) != 0ul) {
+        tall_slow(acc, redo, x, w, other, bias_p, out, m, n, k, row, col);
+    } else {
+        tall_store(acc, other, bias_p, out, m, n, row, col);
+    }
+}

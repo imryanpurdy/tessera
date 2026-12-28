@@ -1,5 +1,6 @@
 //! Intel Xe2 XMX BF16 DPAS matmul lowering rule.
 
+use crate::mm_tall::{self, Choice, Direct};
 use tessera_device::epilogue::{EPI_BIAS_BF16, bias_bf16, has_bias2, has_other, per_col};
 use tessera_graph::Order;
 use tessera_linear::io::{epi_accepts, push_epi_reads, weight_x_accepts, x_accepts};
@@ -10,23 +11,25 @@ use tessera_lower::{
     Tree,
 };
 
-const COMMON: &str = include_str!("common.kernel");
-const SOURCE: &str = include_str!("mm.kernel");
+pub(crate) const COMMON: &str = include_str!("common.kernel");
+pub(crate) const SOURCE: &str = include_str!("mm.kernel");
 const REDUCE: &str = include_str!("mm_reduce.kernel");
 const INTEL_LACKS: &[Backend] = Backend::Intel.others();
 const GUESS: f64 = 1.0e-12;
 const BK: usize = 32;
-/// Rows at or below this keep the Split-K tiles.
+/// Up to here every form splits by group count.
 const SPLIT_MAX_M: usize = 64;
+/// Work items of the group `split_k_wgs` counts.
+const SPLIT_WG: usize = 128;
 const RED_THREADS: usize = 256;
 const BF16_V2_KILL: &str = "TESSERA_DISABLE_MM_BF16_V2";
 const SMALLK_KILL: &str = "TESSERA_DISABLE_MM_SMALLK";
 
 #[allow(
     clippy::disallowed_methods,
-    reason = "runtime kill switches for BF16 matmul variants"
+    reason = "runtime kill switches for Intel kernels"
 )]
-fn env_on(kill: &str) -> bool {
+pub(crate) fn env_on(kill: &str) -> bool {
     std::env::var_os(kill).as_deref() != Some(std::ffi::OsStr::new("1"))
 }
 
@@ -58,14 +61,49 @@ tessera_lower::knob_table! {
 
     // So a single-group tile still fills all 32 cores.
 
-    // Rows above `SPLIT_MAX_M` keep one split.
-
-    // Their 1024-group grids stay untouched.
+    // Rows above `split_k_max_m` keep one split.
 
     // `split_k_min_k` leaves shallow GEMMs on one pass.
     split_k_wgs = 256, knob 0..=1024;
     split_k_max = 32, knob 1..=64;
     split_k_min_k = 1024, knob 0..=16_384;
+    // MXFP8 only: other forms stop at 64 rows.
+    split_k_max_m = 64, knob 0..=4096;
+    split_k_max_m = 2048, chip "0xe223";
+    // MXFP8 rows from here skip group memory. Zero: never.
+    mxfp8_direct_min_m = 0, knob 0..=8192;
+    mxfp8_direct_min_m = 17, chip "0xe223";
+    // The same for BF16 weights, in 64-row threads alone.
+
+    // Shorter launches add strips of K: last bits differ.
+    bf16_direct_min_m = 0, knob 0..=8192;
+    bf16_direct_min_m = 65, chip "0xe223";
+    // Their prefetched steps, groups and tile, as below.
+    bf16_direct_ahead = 1, knob 0..=4;
+    bf16_direct_group = 32, knob 1..=32;
+    bf16_direct_timed = 0, knob 0..=1;
+    bf16_direct_tile = 0, knob 0..=2;
+    bf16_direct_tile = 1, chip "0xe223";
+    // Steps of 128 inputs a 64-row thread prefetches.
+    mxfp8_direct_ahead = 1, knob 0..=4;
+    // Most 64-row threads of one group.
+    mxfp8_direct_group = 32, knob 1..=32;
+    // 1 shapes groups by the card's times of a round.
+    mxfp8_direct_timed = 0, knob 0..=1;
+    mxfp8_direct_timed = 1, chip "0xe223";
+    // Threads of 64, 32 or 16 rows. 3: the fastest.
+    mxfp8_direct_tile = 0, knob 0..=3;
+    mxfp8_direct_tile = 3, chip "0xe223";
+    // 1 decodes threads of 64 rows by register moves too.
+    mxfp8_direct_moves = 0, knob 0..=1;
+    mxfp8_direct_moves = 1, chip "0xe223";
+    // Blocks of 32 inputs that `x` is asked for early.
+
+    // From 1 up nobody asks for weights. 0: whole steps.
+    mxfp8_direct_lead = 0, knob 0..=8;
+    mxfp8_direct_lead = 2, chip "0xe223";
+    // Whether threads of 32 and 16 rows do so too.
+    mxfp8_direct_lead_low = 1, knob 0..=1;
     // Shallow-K wide-N BF16 matmuls ride Tile::R16 from m=1.
     bf16_small_k_min_n = 0, knob 0..=65536;
     bf16_small_k_min_n = 4096, chip "0xe223";
@@ -264,11 +302,14 @@ fn strips(k: usize, ks: usize) -> usize {
 
 // The split stays under `max_split`.
 
-// Rows above `SPLIT_MAX_M` already fill the device.
+// Prompt rows fill one wave of hardware threads.
+
+// That bounds their partial planes at 4 MiB.
 
 // A shallow `k` keeps the one-pass tile.
 
 /// K splits that bring a tile grid up to `min_wgs`.
+#[allow(clippy::too_many_arguments)]
 fn pick_split(
     m: usize,
     n: usize,
@@ -277,16 +318,21 @@ fn pick_split(
     min_wgs: usize,
     max_split: usize,
     min_k: usize,
+    max_m: usize,
 ) -> usize {
-    if min_wgs == 0 || m > SPLIT_MAX_M || k < min_k {
+    if min_wgs == 0 || m > max_m || k < min_k {
         return 1;
     }
     let tiles = tiles_of(m, n, tile);
-    if tiles >= min_wgs {
-        return 1;
-    }
+    let want = if m > SPLIT_MAX_M {
+        min_wgs * SPLIT_WG / (tiles * tile.threads())
+    } else if tiles < min_wgs {
+        min_wgs.div_ceil(tiles)
+    } else {
+        1
+    };
     let cap = (k / BK / 2).min(max_split).max(1);
-    let ks = strips(k, min_wgs.div_ceil(tiles).min(cap));
+    let ks = strips(k, want.clamp(1, cap));
     if ks < 2 { 1 } else { ks }
 }
 
@@ -338,7 +384,7 @@ fn mm_source(form: MmForm, tile: Tile, x_bf16: bool, y_bf16: bool, bf16_v2: bool
 /// Intel Xe2 BF16 DPAS tiled matmul with fused epilogue.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = self.kind.name(),
+    name = mm_name(self),
     sizes = [self.m, self.n, self.k],
     work = self.m * self.n * self.k,
     guess = GUESS,
@@ -346,13 +392,16 @@ fn mm_source(form: MmForm, tile: Tile, x_bf16: bool, y_bf16: bool, bf16_v2: bool
     emits = mm_emits,
     needs = mm_needs(self),
     order = Order::PerConfig,
-    source = mm_source(
-        self.kind,
-        self.tile,
-        self.x_bf16,
-        self.y_bf16,
-        self.bf16_v2,
-    ),
+    source = match self.direct {
+        Some(d) => mm_tall::source(self.k, self.y_bf16, self.mode, d.feed),
+        None => mm_source(
+            self.kind,
+            self.tile,
+            self.x_bf16,
+            self.y_bf16,
+            self.bf16_v2,
+        ),
+    },
     launches = mm_launches,
     shape = mm_shape(self),
     load = mm_load,
@@ -370,13 +419,27 @@ struct IntelMm {
     form: &'static dyn Stored,
     ks: usize,
     bf16_v2: bool,
+    direct: Option<Direct>,
+}
+
+fn mm_name(k: &IntelMm) -> &'static str {
+    k.direct.map_or(k.kind.name(), Direct::name)
+}
+
+/// Bytes and work items of one group.
+fn mm_group(k: &IntelMm) -> (usize, usize) {
+    match k.direct {
+        Some(d) => (0, d.threads()),
+        None => (k.tile.smem_for(k.bf16_v2), k.tile.threads()),
+    }
 }
 
 fn mm_needs(k: &IntelMm) -> Needs {
+    let (group_bytes, group_threads) = mm_group(k);
     Needs {
         lanes: Lanes::Any,
-        group_bytes: k.tile.smem_for(k.bf16_v2),
-        group_threads: k.tile.threads(),
+        group_bytes,
+        group_threads,
         compiler: true,
         lacks: INTEL_LACKS,
         bf16_tile: true,
@@ -385,6 +448,9 @@ fn mm_needs(k: &IntelMm) -> Needs {
 }
 
 fn mm_shape(k: &IntelMm) -> Shape {
+    if let Some(d) = k.direct {
+        return d.shape();
+    }
     let (tiles, threads) = (tiles_of(k.m, k.n, k.tile) * k.ks, k.tile.threads());
     Shape::grid((tiles, 1), threads)
 }
@@ -401,8 +467,12 @@ fn mm_emits(k: &IntelMm, form: &dyn Stored) -> bool {
 }
 
 fn mm_load(k: &IntelMm, _: usize) -> Option<Load> {
-    let tiles = tiles_of(k.m, k.n, k.tile);
-    let threads = k.tile.threads();
+    let (group_bytes, group) = mm_group(k);
+    // One direct round trip covers four blocks.
+    let (threads, step) = match k.direct {
+        Some(d) => (d.total(), 4 * BK),
+        None => (tiles_of(k.m, k.n, k.tile) * k.ks * group, BK),
+    };
     let x_elem = if k.x_bf16 { 2 } else { 4 };
     // Split-K writes one f32 partial plane per strip.
 
@@ -417,13 +487,13 @@ fn mm_load(k: &IntelMm, _: usize) -> Option<Load> {
         push_epi_reads(&mut reads, k.mode, k.y_bf16, k.m, k.n);
     }
     let mut load = Load {
-        threads: tiles * k.ks * threads,
-        group: threads,
-        trips: span.div_ceil(BK) as f64,
+        threads,
+        group,
+        trips: span.div_ceil(step) as f64,
         reads,
         written: (y_elem * k.ks * k.m * k.n) as f64,
         flight: 1024.0,
-        group_bytes: k.tile.smem_for(k.bf16_v2) as f64,
+        group_bytes: group_bytes as f64,
         ..Load::default()
     };
     load.trip.fresh = 1.0;
@@ -432,9 +502,11 @@ fn mm_load(k: &IntelMm, _: usize) -> Option<Load> {
 
 fn mm_launches(k: &IntelMm, step: &Step) -> Vec<Launch> {
     let mut args = crate::linear_args(step, k.mode, [k.m, k.n, k.k]);
-    args.push(Arg::count(k.band));
-    args.push(Arg::count(k.ks));
-    args.push(Arg::count(kstep(k.k, k.ks)));
+    let tail = match k.direct {
+        Some(d) => vec![d.gm, d.gn],
+        None => vec![k.band, k.ks, kstep(k.k, k.ks)],
+    };
+    args.extend(tail.into_iter().map(Arg::count));
     vec![Launch {
         args,
         shape: mm_shape(k),
@@ -455,6 +527,7 @@ struct IntelSite {
     form: &'static dyn Stored,
     ks: usize,
     small_k: bool,
+    direct: Option<Direct>,
 }
 
 impl MmDims for IntelSite {
@@ -486,6 +559,36 @@ fn small_k_hit(tune: &Tune, kind: MmForm, n: usize, k: usize) -> bool {
         && k >= tune.min_k()
         && k.is_multiple_of(32)
         && n.is_multiple_of(64)
+}
+
+/// The tall tiles of a site, where they fit.
+fn direct_site(tune: &Tune, bf16: bool, [m, n, k]: [usize; 3]) -> Option<Direct> {
+    let choice = if bf16 {
+        Choice {
+            bf16,
+            min_m: tune.bf16_direct_min_m(),
+            ahead: tune.bf16_direct_ahead(),
+            lead: 0,
+            lead_low: false,
+            tile: tune.bf16_direct_tile(),
+            moves: false,
+            most: tune.bf16_direct_group(),
+            timed: tune.bf16_direct_timed() > 0,
+        }
+    } else {
+        Choice {
+            bf16,
+            min_m: tune.mxfp8_direct_min_m(),
+            ahead: tune.mxfp8_direct_ahead(),
+            lead: tune.mxfp8_direct_lead(),
+            lead_low: tune.mxfp8_direct_lead_low() > 0,
+            tile: tune.mxfp8_direct_tile(),
+            moves: tune.mxfp8_direct_moves() > 0,
+            most: tune.mxfp8_direct_group(),
+            timed: tune.mxfp8_direct_timed() > 0,
+        }
+    };
+    choice.site([m, n, k])
 }
 
 fn check_mm(tree: &Tree, mat: T) -> Option<Result<IntelSite, String>> {
@@ -549,6 +652,18 @@ fn check_mm(tree: &Tree, mat: T) -> Option<Result<IntelSite, String>> {
         return Some(Err(format!("m={m} is below {m_knob}={m_floor}")));
     }
     let tile = pick_tile(m, n, tune.min_n(), tune.block_m(), tune.block_n());
+    let split_m = if kind == MmForm::Mxfp8 {
+        tune.split_k_max_m()
+    } else {
+        SPLIT_MAX_M
+    };
+    let bf16 = kind == MmForm::Bf16;
+    // Shallow wide sites keep the tile of one row.
+    let direct = (x_bf16 && (kind == MmForm::Mxfp8 || bf16 && !small_k))
+        .then(|| direct_site(&tune, bf16, [m, n, k]))
+        .flatten();
+    // A direct launch is one ascending chain over K.
+    let split_m = if direct.is_some() { 0 } else { split_m };
     let ks = pick_split(
         m,
         n,
@@ -557,6 +672,7 @@ fn check_mm(tree: &Tree, mat: T) -> Option<Result<IntelSite, String>> {
         tune.split_k_wgs(),
         tune.split_k_max(),
         tune.split_k_min_k(),
+        split_m,
     );
     Some(Ok(IntelSite {
         x,
@@ -572,10 +688,14 @@ fn check_mm(tree: &Tree, mat: T) -> Option<Result<IntelSite, String>> {
         form,
         ks,
         small_k,
+        direct,
     }))
 }
 
 fn mm_site(tree: &Tree, mat: T) -> Option<IntelSite> {
+    if crate::gemv::rows_site(tree, mat).is_some() {
+        return None;
+    }
     check_mm(tree, mat)?.ok()
 }
 
@@ -714,6 +834,7 @@ fn propose_intel_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         form: site.form,
         ks,
         bf16_v2: site.kind == MmForm::Bf16 && env_on(BF16_V2_KILL),
+        direct: site.direct,
     };
     if ks > 1 {
         let reduce = IntelMmReduce {

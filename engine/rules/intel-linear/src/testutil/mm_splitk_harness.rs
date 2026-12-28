@@ -19,23 +19,31 @@ use super::{Device, Pins, b70_platform, intel_gpu};
 
 /// One lowered step: entry name, grid width and group threads.
 #[derive(Debug, PartialEq, Eq)]
-struct Step {
-    entry: String,
-    across: usize,
-    threads: usize,
+pub(super) struct Step {
+    pub entry: String,
+    pub across: usize,
+    pub threads: usize,
 }
+
+/// Keeps MXFP8 prompts on the staged tiles.
+const STAGED: &str = "mxfp8_direct_min_m=0";
 
 // `mxfp8` reads bf16 activations.
 
 /// Lower a linear over m, n and k on B70.
-fn lower_mm(m: u64, n: usize, k: usize, fname: &str, knobs: &[&str]) -> Plan {
+pub(super) fn lower_mm(m: u64, n: usize, k: usize, fname: &str, knobs: &[&str]) -> Plan {
+    lower_form([m as usize, n, k], fname, fname == "mxfp8", knobs)
+}
+
+/// The plan of one matmul, on request with `x` in bf16.
+pub(super) fn lower_form([m, n, k]: [usize; 3], fname: &str, x_bf16: bool, knobs: &[&str]) -> Plan {
+    let m = m as u64;
     let base = linear(&[Dim::bounded(Rows, m.max(64))], k as u64, n as u64);
-    let (g, pins) = match fname {
-        "mxfp8" => (
-            with_bf16_x(base),
-            Pins::all(named(fname).unwrap()).activations(named("bf16").unwrap()),
-        ),
-        _ => (base, Pins::all(named(fname).unwrap())),
+    let pins = Pins::all(named(fname).unwrap());
+    let (g, pins) = if x_bf16 {
+        (with_bf16_x(base), pins.activations(named("bf16").unwrap()))
+    } else {
+        (base, pins)
     };
     let mut dev = Device::default()
         .on(b70_platform())
@@ -49,7 +57,7 @@ fn lower_mm(m: u64, n: usize, k: usize, fname: &str, knobs: &[&str]) -> Plan {
     lower(&g, 0, &[(Rows, m)], &dev).unwrap()
 }
 
-fn steps(plan: &Plan) -> Vec<Step> {
+pub(super) fn steps(plan: &Plan) -> Vec<Step> {
     plan.steps
         .iter()
         .map(|s| {
@@ -69,7 +77,7 @@ fn steps(plan: &Plan) -> Vec<Step> {
 }
 
 /// The step's emitted OpenCL text.
-fn text_of(step: &tessera_lower::Step) -> String {
+pub(super) fn text_of(step: &tessera_lower::Step) -> String {
     match step.kernel.source() {
         Source::Fixed { text, .. } => text[Backend::Intel].to_string(),
         Source::Made(_) => panic!("intel_mm ships fixed text"),
@@ -86,7 +94,7 @@ pub fn splitk_fills_low_m() {
         let prefix = entry_prefix(fname);
         for m in [17u64, 24, 32, 48, 64] {
             for n in [2048usize, 4096] {
-                let got = steps(&lower_mm(m, n, 4096, fname, &[]));
+                let got = steps(&lower_mm(m, n, 4096, fname, &[STAGED]));
                 assert_eq!(got.len(), 2, "{fname} {m}x{n}x4096 must split: {got:?}");
                 assert!(
                     got[0].entry.starts_with(&prefix),
@@ -103,7 +111,7 @@ pub fn splitk_fills_low_m() {
             // A wide n already fills the device.
 
             // Such sites launch one group per tile.
-            let wide = steps(&lower_mm(m, 38720, 4096, fname, &[]));
+            let wide = steps(&lower_mm(m, 38720, 4096, fname, &[STAGED]));
             assert_eq!(wide.len(), 1, "{fname} {m}x38720x4096 must not split");
             assert!(wide[0].across >= 256, "{fname} {m}x38720");
         }
@@ -127,7 +135,7 @@ pub fn splitk_covers_narrow_tiles() {
         (32, 4096, 4096, 256),
     ] {
         for fname in ["bf16", "mxfp8"] {
-            let got = steps(&lower_mm(m, n, k, fname, &[]));
+            let got = steps(&lower_mm(m, n, k, fname, &[STAGED]));
             assert_eq!(got.len(), 2, "{fname} {m}x{n}x{k} must split: {got:?}");
             assert_eq!(got[0].across, wgs, "{fname} {m}x{n}x{k} groups");
             assert_eq!(got[1].entry, "intel_mm_reduce", "{fname} {m}x{n}x{k}");
@@ -144,10 +152,34 @@ pub fn splitk_leaves_prefill_alone() {
             (256, 4096, 4096, 64),
             (4096, 4096, 4096, 1024),
         ] {
-            let got = steps(&lower_mm(m, n, k, fname, &[]));
+            let got = steps(&lower_mm(m, n, k, fname, &["split_k_max_m=64", STAGED]));
             assert_eq!(got.len(), 1, "{fname} {m}x{n}x{k} must not split");
             assert_eq!(got[0].across, wgs, "{fname} {m}x{n}x{k} groups");
         }
+    }
+    // MXFP8 prompts split up to one wave of threads.
+    for (m, n, wgs) in [
+        (128u64, 2304usize, 108usize),
+        (256, 128, 256),
+        (256, 768, 240),
+        (256, 1152, 108),
+        (256, 2304, 36),
+        (1024, 128, 256),
+        (1024, 2304, 144),
+        (2048, 128, 128),
+        (4096, 128, 32),
+    ] {
+        let plan = lower_mm(m, n, 3072, "mxfp8", &[STAGED]);
+        let got = steps(&plan);
+        assert_eq!(got[0].across, wgs, "{m}x{n}x3072 groups: {got:?}");
+        assert!(got[0].across * got[0].threads <= 32_768 || got.len() == 1);
+        let ks = plan.steps[0].launches()[0].args[10].u32().unwrap() as usize;
+        assert_eq!(got.len(), 1 + usize::from(ks > 1), "{m}x{n}x3072 drafts");
+        let planes = ks * m as usize * n * 4;
+        assert!(
+            ks == 1 || planes <= 4 << 20,
+            "{m}x{n}: {planes} scratch bytes"
+        );
     }
     // Both knobs return the low-M tiles to one group.
     for knob in ["split_k_wgs=0", "split_k_max=1"] {
@@ -573,7 +605,7 @@ pub fn splitk_compile_gate() {
         ("bf16", "intel_mm_bf16_r32"),
         ("mxfp8", "intel_mm_mxfp8_x_r32"),
     ] {
-        let plan = lower_mm(32, 4096, 4096, fname, &[]);
+        let plan = lower_mm(32, 4096, 4096, fname, &[STAGED]);
         let got = steps(&plan);
         assert_eq!(got[0].entry, want, "{fname} partial");
         check_ze_limits(&text_of(&plan.steps[0]), &format!("{want}_partial"));

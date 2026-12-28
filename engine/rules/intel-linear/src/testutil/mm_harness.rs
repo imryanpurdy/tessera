@@ -314,7 +314,17 @@ pub(crate) fn ze_fields(text: &str, key: &str) -> Vec<u32> {
 // The budgets cover GRF rows, SLM bytes and scratch spills.
 
 /// Compile one kernel for B70 with ocloc and read `.ze_info`.
-pub(crate) fn check_ze_limits(text: &str, tag: &str) {
+pub fn check_ze_limits(text: &str, tag: &str) {
+    check_ze_grf(text, tag, 128);
+}
+
+/// The same budgets with up to `most` registers.
+pub(super) fn check_ze_grf(text: &str, tag: &str, most: u32) {
+    check_ze(text, tag, most, 65_536);
+}
+
+/// The same with up to `pad` bytes of shared memory.
+pub(super) fn check_ze(text: &str, tag: &str, most: u32, pad: u32) {
     let dir = Path::new("/tmp").join(format!("tessera-mm-gate-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
@@ -372,12 +382,12 @@ pub(crate) fn check_ze_limits(text: &str, tag: &str) {
     assert!(!grfs.is_empty(), "{tag}: .ze_info lost grf_count");
     println!("{tag}: grf={grfs:?} spill={spills:?} slm={slms:?}");
     assert!(
-        grfs.iter().all(|g| *g <= 128),
-        "{tag}: grf_count {grfs:?} exceeds 128"
+        grfs.iter().all(|g| *g <= most),
+        "{tag}: grf_count {grfs:?} exceeds {most}"
     );
     assert!(
-        slms.iter().all(|s| *s <= 65_536),
-        "{tag}: slm_size {slms:?} exceeds 65536"
+        slms.iter().all(|s| *s <= pad),
+        "{tag}: slm_size {slms:?} exceeds {pad}"
     );
     assert!(spills.is_empty(), "{tag}: spill_size {spills:?}");
     assert!(
@@ -457,10 +467,11 @@ pub fn mxfp8_prefill_dense_tile() {
             k as u64,
             n as u64,
         ));
-        let dev = Device::default()
+        let mut dev = Device::default()
             .on(b70_platform())
             .pinned(Pins::all(named("mxfp8").unwrap()).activations(bf16))
             .with_compute(Compute::Bf16);
+        dev.knobs.parse("intel_mm:mxfp8_direct_min_m=0").unwrap();
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
         let step = plan
             .steps
@@ -599,7 +610,7 @@ pub fn gemv_narrow_coop_lowering() {
     }
 }
 
-const MM_CL_SHIM: &str = r#"
+pub(super) const MM_CL_SHIM: &str = r#"
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 extern void host_blk_us8(const ushort *p, ushort *out);
 extern void host_blkw1(uint *p, uint v);
@@ -641,7 +652,8 @@ static inline OV void vstore8(uint8 v, size_t o, uint *p) {
 }
 "#;
 
-const MM_R16_DRIVER: &str = r#"
+/// DPAS and guard-page emulation for the drivers.
+pub(super) const MM_DPAS_RT: &str = r#"
 #include <sys/mman.h>
 #include <unistd.h>
 static uint g_sg_u[16][2][16];
@@ -682,24 +694,6 @@ void host_dpas_bf16(const ushort *a, const uint *b, const float *c, float *out) 
         out[r] = acc;
     }
 }
-extern void mm_r16_a(const ushort*, const uchar*, const ushort*, const uchar*, ushort*, uint, uint, uint, uint, uint, uint, uint);
-extern void mm_r16_x(const ushort*, const uchar*, const float*, const uchar*, float*, uint, uint, uint, uint, uint, uint, uint);
-static struct {
-    const ushort *x, *w, *oa;
-    const float *ox;
-    ushort *ya;
-    float *yx;
-    uint m, n, k, mode;
-    int y_bf16;
-} g_mm;
-static void call_mm(void) {
-    static const uchar zb[4] = {0};
-    if (g_mm.y_bf16) {
-        mm_r16_a(g_mm.x, (const uchar *)g_mm.w, g_mm.oa, zb, g_mm.ya, g_mm.m, g_mm.n, g_mm.k, g_mm.mode, 8u, 1u, g_mm.k);
-    } else {
-        mm_r16_x(g_mm.x, (const uchar *)g_mm.w, g_mm.ox, zb, g_mm.yx, g_mm.m, g_mm.n, g_mm.k, g_mm.mode, 8u, 1u, g_mm.k);
-    }
-}
 typedef struct { void *base; size_t map_len; void *ptr; } GuardBuf;
 static GuardBuf guard_alloc(size_t bytes) {
     size_t ps = (size_t)sysconf(_SC_PAGESIZE);
@@ -719,6 +713,27 @@ static ushort rnd_bf(void) {
     uint u = next_u();
     float v = ((float)(int)(u & 1023u) - 512.0f) * 0.001953125f;
     return f2bf_d(v);
+}
+"#;
+
+const MM_R16_DRIVER: &str = r#"
+extern void mm_r16_a(const ushort*, const uchar*, const ushort*, const uchar*, ushort*, uint, uint, uint, uint, uint, uint, uint);
+extern void mm_r16_x(const ushort*, const uchar*, const float*, const uchar*, float*, uint, uint, uint, uint, uint, uint, uint);
+static struct {
+    const ushort *x, *w, *oa;
+    const float *ox;
+    ushort *ya;
+    float *yx;
+    uint m, n, k, mode;
+    int y_bf16;
+} g_mm;
+static void call_mm(void) {
+    static const uchar zb[4] = {0};
+    if (g_mm.y_bf16) {
+        mm_r16_a(g_mm.x, (const uchar *)g_mm.w, g_mm.oa, zb, g_mm.ya, g_mm.m, g_mm.n, g_mm.k, g_mm.mode, 8u, 1u, g_mm.k);
+    } else {
+        mm_r16_x(g_mm.x, (const uchar *)g_mm.w, g_mm.ox, zb, g_mm.yx, g_mm.m, g_mm.n, g_mm.k, g_mm.mode, 8u, 1u, g_mm.k);
+    }
 }
 static int check_shape(uint n, uint k, uint mode, int y_bf16) {
     const uint ms[9] = {1u, 2u, 3u, 4u, 7u, 8u, 16u, 17u, 33u};
@@ -845,7 +860,7 @@ fn mm_smallk_cpu() {
     cpu_parity(
         "mm-r16-smallk-cpu",
         &units,
-        &format!("{HOST_RT}{MM_R16_DRIVER}"),
+        &format!("{HOST_RT}{MM_DPAS_RT}{MM_R16_DRIVER}"),
     );
 }
 

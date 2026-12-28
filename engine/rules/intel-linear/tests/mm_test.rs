@@ -154,10 +154,12 @@ fn mm_bf16_lower() {
 
     let (_env, _reset) = (lock_env(), EnvReset);
     let bf16 = harness::named("bf16").unwrap();
-    let dev = harness::Device::default()
+    let mut dev = harness::Device::default()
         .on(harness::b70_platform())
         .pinned(harness::Pins::all(bf16).activations(bf16))
         .with_compute(Compute::Bf16);
+    // The staged tiles answer without the 64-row ones.
+    dev.knobs.parse("intel_mm:bf16_direct_min_m=0").unwrap();
     let mut rng = Noise(0xb70f);
     let check = |m: u64, n: usize, k: usize, v2: bool, slm: usize, split: bool, rng: &mut Noise| {
         let base = linear(&[Dim::bounded(Rows, 1024)], k as u64, n as u64);

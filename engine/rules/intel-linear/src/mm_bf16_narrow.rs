@@ -7,6 +7,8 @@ use tessera_lower::{
     Term, Tree,
 };
 
+use crate::gemv::{XROWS_MAX_M, rows_site};
+
 const COMMON: &str = include_str!("common.kernel");
 const SOURCE: &str = include_str!("mm_bf16_narrow.kernel");
 const INTEL_LACKS: &[Backend] = Backend::Intel.others();
@@ -390,6 +392,10 @@ fn propose_narrow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let tune = Tune::at(&tree.knobs, target);
     // Rows below `min_m` ride `intel_gemv` on one K order.
     if (m < tune.min_m() && min_m_enabled()) || n < 2 || n > tune.max_n() || k < tune.min_k() {
+        return None;
+    }
+    // Rows that `intel_xrows` takes keep its bits.
+    if m > XROWS_MAX_M && rows_site(tree, fuse.mat).is_some() {
         return None;
     }
     let tile = if m <= tune.small_m() {

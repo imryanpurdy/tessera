@@ -1,0 +1,98 @@
+// MXFP8 matmul without group memory or barriers.
+
+// One thread computes 32 rows of 16 outputs.
+
+// Four 33-byte blocks fill 33 dwords, or 128 weights.
+
+// The DPAS chain ascends in K like the staged tiles.
+
+// Larger scales overflow the folded factor.
+#define MXD_TOP 134u
+
+// FP8 bits at the bottom of the f32 exponent range.
+static inline float mxd_low(const uint *raw, uint p) {
+    int v = as_char4(raw[p >> 2u])[p & 3u];
+    return as_float((uint)(v << 20) & 0x87f00000u);
+}
+
+// Decode 16 weights from byte `p` into one DPAS operand.
+static inline int8 mxd_vnni(const uint *raw, uint p, float c) {
+    int b[8];
+    __attribute__((opencl_unroll_hint(8)))
+    for (uint d = 0u; d < 8u; d++) {
+        uint lo = as_uint(mxd_low(raw, p + 2u * d) * c);
+        uint hi = as_uint(mxd_low(raw, p + 2u * d + 1u) * c);
+        b[d] = (int)((lo >> 16u) | (hi & 0xffff0000u));
+    }
+    return vload8(0, b);
+}
+
+#define MXD_ACC(A, B, ACC) \
+    ACC = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, A)), B, ACC)
+
+#define MXD_X(DST, KB, ROW) \
+    intel_sub_group_2d_block_read_16b_16r16x2c( \
+        (global void *)x, xw, (int)m, xw, (int2)((int)(KB), (int)(ROW)), DST)
+
+// Pitches off a 16-byte multiple need flat loads.
+#ifdef MXD_FLAT
+#define MXD_W(DST, DW) vstore8(vload8(0, wrow + (DW)), 0, DST)
+#else
+#define MXD_W(DST, DW) \
+    intel_sub_group_2d_block_read_transpose_32b_16r8x1c( \
+        (global void *)w, pitch, (int)n, pitch, (int2)((int)(DW), (int)c0), DST)
+#endif
+
+#define MXD_BLOCK(J, RAW) do { \
+    ushort lo[32], hi[32]; \
+    MXD_X(lo, kb + 32u * (J), r0); \
+    MXD_X(hi, kb + 32u * (J), r1); \
+    uint s = as_uchar4((RAW)[0])[J]; \
+    float c = as_float(s << 23u) * 0x1p120f; \
+    top = max(top, s); \
+    __attribute__((opencl_unroll_hint(2))) \
+    for (uint t = 0u; t < 2u; t++) { \
+        int8 b = mxd_vnni(RAW, (J) + 1u + 16u * t, c); \
+        MXD_ACC(lo + 16u * t, b, acc0); \
+        MXD_ACC(lo + 16u * t + 8u, b, acc1); \
+        MXD_ACC(hi + 16u * t, b, acc2); \
+        MXD_ACC(hi + 16u * t + 8u, b, acc3); \
+    } \
+} while (0)
+
+// Any address and any scale, one load per value.
+static inline float8 mxd_any(
+    A_PTR x, global const uchar *w, uint row0, uint col, uint k, uint lane) {
+    float8 acc = (float8)(0.0f);
+    __attribute__((opencl_unroll_hint(1)))
+    for (uint kk = 0u; kk < k; kk += 16u) {
+        global const uchar *blk = w + ((ulong)col * (k >> 5u) + (kk >> 5u)) * 33ul;
+        global const uchar *q = blk + 1u + (kk & 16u);
+        float sc = as_float((uint)blk[0] << 23u);
+        ushort a[8];
+        int b[8];
+        __attribute__((opencl_unroll_hint(8)))
+        for (uint i = 0u; i < 8u; i++) {
+            a[i] = x[(ulong)(row0 + i) * k + kk + lane];
+            b[i] = (int)pack2_bf(e4m3_f32(q[2u * i]) * sc, e4m3_f32(q[2u * i + 1u]) * sc);
+        }
+        MXD_ACC(a, vload8(0, b), acc);
+    }
+    return acc;
+}
+
+static inline void mxd_store(
+    float8 v, OC_PTR other, global const uchar *bias_p, O_PTR out,
+    uint row0, uint first, uint col, uint n, uint mode) {
+    uint code = mode & EPI_CODE_MASK;
+    bool per_out = epi_needs_other(code);
+    float bv = epi_col_bias(other, bias_p, col, code, (mode & EPI_BIAS_BF16) != 0u);
+    __attribute__((opencl_unroll_hint(1)))
+    for (uint r = 0u; r < 8u; r++) {
+        if (row0 + r >= first) {
+            ulong at = (ulong)(row0 + r) * n + col;
+            store_epi_elem(out, other, at, vec8_at(v, r), code, per_out, bv);
+        }
+    }
+}
+

@@ -428,7 +428,8 @@ kernel void NAME(MM_KERNEL_ARGS) { \
 #define BF16_V2 0
 #endif
 
-#if defined(FORM_BF16) && BF16_V2
+// The direct MXFP8 tile shares the store helpers.
+#if (defined(FORM_BF16) && BF16_V2) || defined(MM_DIRECT)
 
 // Store two prefetched A rows via 64B block writes.
 static inline void bf16_v2_store_a_pair(
@@ -764,7 +765,7 @@ kernel void NAME(MM_KERNEL_ARGS) { \
 #define BF16_V2_PREF 0
 #endif
 
-#endif // defined(FORM_BF16) && BF16_V2
+#endif // BF16_V2 or MM_DIRECT
 
 #if defined(TILE_R16)
 #define TILE_SHAPE 16u, 64u, 2u, 4u, 1u, 1u

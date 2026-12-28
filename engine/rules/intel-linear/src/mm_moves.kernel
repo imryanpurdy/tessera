@@ -1,0 +1,80 @@
+// MXFP8 codes as DPAS pairs by register moves.
+
+// Sixteen outputs side by side, each with its own scale.
+
+// For codes of one output see short.kernel of intel-xrows.
+
+// `F(T, D, Q)`: byte `Q` of dword `D` for `T`.
+
+// Sixteen codes, starting at one byte of dword `A`.
+#define CODES_0(F, A, B, C, D, E) \
+    F(0, A, 0) F(1, A, 1) F(2, A, 2) F(3, A, 3) \
+    F(4, B, 0) F(5, B, 1) F(6, B, 2) F(7, B, 3) FIRST_PAIRS \
+    F(0, C, 0) F(1, C, 1) F(2, C, 2) F(3, C, 3) \
+    F(4, D, 0) F(5, D, 1) F(6, D, 2) F(7, D, 3) LAST_PAIRS
+#define CODES_1(F, A, B, C, D, E) \
+    F(0, A, 1) F(1, A, 2) F(2, A, 3) F(3, B, 0) \
+    F(4, B, 1) F(5, B, 2) F(6, B, 3) F(7, C, 0) FIRST_PAIRS \
+    F(0, C, 1) F(1, C, 2) F(2, C, 3) F(3, D, 0) \
+    F(4, D, 1) F(5, D, 2) F(6, D, 3) F(7, E, 0) LAST_PAIRS
+#define CODES_2(F, A, B, C, D, E) \
+    F(0, A, 2) F(1, A, 3) F(2, B, 0) F(3, B, 1) \
+    F(4, B, 2) F(5, B, 3) F(6, C, 0) F(7, C, 1) FIRST_PAIRS \
+    F(0, C, 2) F(1, C, 3) F(2, D, 0) F(3, D, 1) \
+    F(4, D, 2) F(5, D, 3) F(6, E, 0) F(7, E, 1) LAST_PAIRS
+#define CODES_3(F, A, B, C, D, E) \
+    F(0, A, 3) F(1, B, 0) F(2, B, 1) F(3, B, 2) \
+    F(4, B, 3) F(5, C, 0) F(6, C, 1) F(7, C, 2) FIRST_PAIRS \
+    F(0, C, 3) F(1, D, 0) F(2, D, 1) F(3, D, 2) \
+    F(4, D, 3) F(5, E, 0) F(6, E, 1) F(7, E, 2) LAST_PAIRS
+// Half `H` of pair `P` from place `T`.
+#define PAIR_LISTS(F) \
+    F(0, 0, 0) F(1, 0, 1) F(2, 1, 0) F(3, 1, 1) F(4, 2, 0) F(5, 2, 1) F(6, 3, 0) F(7, 3, 1)
+#define PAIR_LATER(F) \
+    F(0, 4, 0) F(1, 4, 1) F(2, 5, 0) F(3, 5, 1) F(4, 6, 0) F(5, 6, 1) F(6, 7, 0) F(7, 7, 1)
+
+#ifdef EMULATED
+// A host follows the lists one output at a time.
+#define RAW(N) ((const uint *)&raw)[N]
+#define SEAM(N) ((const uint *)&seam)[N]
+#define MOVE_CODE(T, D, Q) at[T] = (uint)((int)as_char4(D)[Q] << 20) & 0x87f00000u;
+#define MOVE_PAIR(T, P, H) \
+    words[2 * (P) + (H)] = (ushort)(as_uint(as_float(at[T]) * by_lane) >> 16u);
+#define FIRST_PAIRS PAIR_LISTS(MOVE_PAIR)
+#define LAST_PAIRS PAIR_LATER(MOVE_PAIR)
+#define MOVED(OUT, CODES, A, B, C, D, E, V, W, SCALE) do { \
+    __typeof__(V) raw = V; \
+    __typeof__(W) seam = W; \
+    float by_lane = SCALE; \
+    uint at[8]; \
+    ushort *words = (ushort *)&OUT; \
+    CODES(MOVE_CODE, A, B, C, D, E) \
+} while (0)
+#else
+#define MOVE_TEMP(T) \
+    ".decl D" #T " v_type=G type=d num_elts=16 align=GRF\n" \
+    ".decl F" #T " v_type=G type=f num_elts=16 align=GRF alias=<D" #T ", 0>\n"
+#define MOVE_NAMES \
+    ".decl PF v_type=G type=bf num_elts=256 align=GRF alias=<%0, 0>\n" \
+    ".decl RB v_type=G type=b num_elts=512 align=GRF alias=<%1, 0>\n" \
+    ".decl EB v_type=G type=b num_elts=64 align=GRF alias=<%2, 0>\n" \
+    ".decl C v_type=G type=f num_elts=16 align=GRF alias=<%3, 0>\n" \
+    MOVE_TEMP(0) MOVE_TEMP(1) MOVE_TEMP(2) MOVE_TEMP(3) \
+    MOVE_TEMP(4) MOVE_TEMP(5) MOVE_TEMP(6) MOVE_TEMP(7)
+// Register `N` holds a dword of all sixteen outputs.
+#define RAW(N) "RB(" #N ","
+#define SEAM(N) "EB(" #N ","
+#define MOVE_CODE(T, D, Q) "shl (M1_NM, 16) D" #T "(0,0)<1> " D #Q ")<4;1,0> 0x14:d\n"
+#define MOVE_MASK(T) "and (M1_NM, 16) D" #T "(0,0)<1> D" #T "(0,0)<1;1,0> 0x87F00000:d\n"
+#define MOVE_PAIR(T, P, H) \
+    "mul (M1_NM, 16) PF(" #P "," #H ")<2> F" #T "(0,0)<1;1,0> C(0,0)<1;1,0>\n"
+#define MOVE_MASKS \
+    MOVE_MASK(0) MOVE_MASK(1) MOVE_MASK(2) MOVE_MASK(3) \
+    MOVE_MASK(4) MOVE_MASK(5) MOVE_MASK(6) MOVE_MASK(7)
+#define FIRST_PAIRS MOVE_MASKS PAIR_LISTS(MOVE_PAIR)
+#define LAST_PAIRS MOVE_MASKS PAIR_LATER(MOVE_PAIR)
+// Eight pairs into `OUT` from raw dwords, times the scale.
+#define MOVED(OUT, CODES, A, B, C, D, E, V, W, SCALE) \
+    __asm__("{\n" MOVE_NAMES CODES(MOVE_CODE, A, B, C, D, E) "}\n" \
+            : "=rw"(OUT) : "rw"(V), "rw"(W), "rw"(SCALE))
+#endif
