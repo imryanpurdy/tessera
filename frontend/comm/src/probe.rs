@@ -147,6 +147,12 @@ pub fn exchange_caps(
     Ok(caps)
 }
 
+/// Whether every rank runs on one known host.
+pub fn same_host(caps: &[PeerCap]) -> bool {
+    let first = caps.first().map_or(0, |c| c.host);
+    first != 0 && caps.iter().all(|c| c.host == first)
+}
+
 /// Selects the collective transport from `want` and peer hardware.
 pub fn choose_sums(want: Sums, caps: &[PeerCap]) -> Sums {
     if want != Sums::Auto {
@@ -170,7 +176,6 @@ pub fn choose_sums(want: Sums, caps: &[PeerCap]) -> Sums {
         return Sums::Host;
     }
     let first = caps[0];
-    let same_host = first.host != 0 && caps.iter().all(|c| c.host == first.host);
     let p2p_gpu = matches!(first.backend, BACKEND_CUDA | BACKEND_ROCM | BACKEND_INTEL)
         && caps.iter().all(|c| c.backend == first.backend);
     let mut distinct = true;
@@ -181,7 +186,7 @@ pub fn choose_sums(want: Sums, caps: &[PeerCap]) -> Sums {
             }
         }
     }
-    if ranks <= MAX_FAST_RANKS && same_host && p2p_gpu && distinct {
+    if ranks <= MAX_FAST_RANKS && same_host(caps) && p2p_gpu && distinct {
         Sums::P2p
     } else {
         Sums::Host

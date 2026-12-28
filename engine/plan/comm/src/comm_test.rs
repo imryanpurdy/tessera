@@ -4,7 +4,7 @@ use std::{fs::*, io::Write, net::TcpStream, time::Duration};
 use tessera_testkit::{TCP_TIMEOUT, tcp_pair};
 
 /// A sized scratch file, open for reading and writing.
-fn sized(name: &str, len: usize) -> File {
+pub(crate) fn sized(name: &str, len: usize) -> File {
     let path = tessera_testkit::scratch(&format!("{name}-{}", std::process::id()));
     let file = OpenOptions::new()
         .read(true)
@@ -30,7 +30,7 @@ fn handles_must_fit() {
 }
 
 /// Three ranks on threads, each sending its rank's byte, twice.
-fn rounds<T: Transport + Send>(ranks: Vec<T>) {
+pub(crate) fn rounds<T: Transport + Send>(ranks: Vec<T>) {
     let seen: Vec<_> = std::thread::scope(|s| {
         let runs: Vec<_> = ranks
             .into_iter()
@@ -51,7 +51,7 @@ fn rounds<T: Transport + Send>(ranks: Vec<T>) {
 }
 
 /// Every pair of `n` ranks connected on loopback.
-fn connected(n: usize) -> Vec<Vec<Option<TcpStream>>> {
+pub(crate) fn connected(n: usize) -> Vec<Vec<Option<TcpStream>>> {
     let mut peers: Vec<Vec<_>> = (0..n).map(|_| (0..n).map(|_| None).collect()).collect();
     for a in 0..n {
         let (h, t) = peers.split_at_mut(a + 1);

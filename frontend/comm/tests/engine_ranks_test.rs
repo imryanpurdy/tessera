@@ -5,7 +5,7 @@ use tessera_engine::testing::{
     collect_ids, float_weights, host_settings, open_on, req, row, two_place, with_ready_ranks,
 };
 use tessera_engine::{Batch, Engine, Fair, PleConfig, PleRowFormat, PleStore};
-use tessera_frontend_comm::sockets_within;
+use tessera_frontend_comm::{join, near, sockets_within};
 use tessera_graph::Graph;
 use tessera_lower::{Recipe, Settings, kept};
 use tessera_models::decoder::{Config, stepper};
@@ -130,6 +130,36 @@ fn ranks_match_one() {
     for (graph, moe_tp) in MODELS {
         agree(graph, moe_tp);
     }
+}
+
+/// As served: shared memory for both sums and control.
+#[test]
+fn shared_memory_ranks_match_one() {
+    let ranked = |met: Sockets| {
+        let met = near(Box::new(met), Some(TCP_TIMEOUT)).unwrap();
+        let [sums, control] = join(met, None).unwrap();
+        let (recipe, settings) = (Recipe::default(), host_settings());
+        let at = (&recipe, &settings);
+        let mut e = Engine::open_ranked(qwen3(), 16, at, two_place(false), sums, control).unwrap();
+        e.load(&float_weights(&qwen3(), 3)).unwrap();
+        e
+    };
+    let [[s0, s1], _] = loopback_links();
+    std::thread::scope(|s| {
+        let follower = s.spawn(|| ranked(s1).follow().unwrap());
+        let mut lead = ranked(s0);
+        let mut alone = opened(qwen3, None, &Recipe::default(), 16, false);
+        for at in 0..12 {
+            let rows = [row(0, 3 + at, at), row(1, 40 - at, at)];
+            assert_eq!(lead.step(&rows).unwrap(), alone.step(&rows).unwrap());
+            assert_eq!(
+                lead.last(&rows[1..]).unwrap(),
+                alone.last(&rows[1..]).unwrap()
+            );
+        }
+        lead.dismiss().unwrap();
+        follower.join().unwrap();
+    });
 }
 
 /// Answers to a prompt, then two that continue it.
@@ -286,19 +316,28 @@ fn own_rows_matches_one() {
     agree_mode(q4, false, false);
     agree_mode(ergo, true, false);
     agree_mode(ds41, true, false);
-    let sums = |on: bool, tp: bool| {
+    let nano = || {
+        let mut c = tessera_models::mistral5::Config::mistral5_small();
+        (c.stack.ffn, c.routed_hidden) = (512, 64);
+        (c.shared_ffn, c.dense_ffn) = (1024, 1024);
+        tessera_models::mistral5::stepper::<tessera_models::mistral5::Moe>(&c)
+    };
+    let sums = |graph: fn() -> Graph, [shared, narrow, turn]: [u64; 3], tp: bool| {
         let mut r = Recipe::default();
-        for (k, v) in [("ranks:own_rows", 4), ("batch:rows", 4)] {
+        for (k, v) in [
+            ("ranks:own_rows", 4),
+            ("batch:rows", 4),
+            ("shard:own_shared", shared),
+            ("shard:own_narrow", narrow),
+            ("shard:own_turn", turn),
+        ] {
             r.shape.set(k, v).unwrap();
-        }
-        if on {
-            r.shape.set("shard:own_shared", 1).unwrap();
         }
         let cfg = Settings {
             profile: Some(1),
             ..host_settings()
         };
-        let lead = with_ready_ranks(ergo, &r, &cfg, (16, 3, tp), |lead, alone| {
+        let lead = with_ready_ranks(graph, &r, &cfg, (16, 3, tp), |lead, alone| {
             let a = [row(0, 5, 0), row(0, 7, 1), row(0, 9, 2), row(0, 2, 3)];
             let b = [row(1, 3, 0), row(1, 8, 1), row(0, 4, 4), row(0, 6, 5)];
             for rs in [&a, &b] {
@@ -316,8 +355,12 @@ fn own_rows_matches_one() {
     assert!(
         [true, false]
             .into_iter()
-            .all(|tp| sums(true, tp) < sums(false, tp))
+            .all(|tp| sums(ergo, [1, 0, 0], tp) < sums(ergo, [0; 3], tp))
     );
+    // Merged sums go at 2, attention sums by turns.
+    let on = [[0, 0, 0], [1, 0, 0], [2, 1, 0], [2, 1, 1], [3, 1, 1]];
+    let [none, pairs, merged, turned, dense] = on.map(|on| sums(nano, on, true));
+    assert!(none == pairs && pairs > merged && merged > turned && turned > dense);
 }
 
 #[test]

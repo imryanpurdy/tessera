@@ -3,6 +3,9 @@
 #[cfg(test)]
 mod lib_test;
 pub mod mentat;
+mod near;
+#[cfg(test)]
+mod near_test;
 mod probe;
 #[cfg(test)]
 mod probe_test;
@@ -10,7 +13,8 @@ mod roce;
 #[cfg(test)]
 mod roce_test;
 
-pub use probe::{LinkInfo, PeerCap, choose_sums, exchange_caps, resolve_link};
+pub use near::near;
+pub use probe::{LinkInfo, PeerCap, choose_sums, exchange_caps, resolve_link, same_host};
 pub use roce::{port, ports};
 
 use std::cell::RefCell;

@@ -3,6 +3,9 @@
 mod arx;
 #[cfg(test)]
 mod arx_test;
+mod board;
+#[cfg(test)]
+mod board_test;
 #[cfg(test)]
 mod comm_test;
 mod control;
@@ -33,6 +36,7 @@ mod verbs_lane;
 mod verbs_link;
 
 pub use arx::{ArxLink, ArxMem, single_lane_for};
+pub use board::Board;
 pub use control::{CONTROL_CAPACITY, CONTROL_MAX_INLINE, ControlTransport};
 pub use fabric::{Fabric, Port};
 pub use link::{Blocking, Link, Put, Span, exchange_regions};
