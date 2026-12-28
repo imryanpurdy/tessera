@@ -9,10 +9,10 @@ use tessera_bundle_core::arch::{Arch, Ask, Built, Spot, push_rules, streamed};
 use tessera_bundle_core::family::host_embed_named;
 use tessera_bundle_core::names::Rule;
 use tessera_bundle_core::parts::{Cut, Family, Part, from_streamed};
-use tessera_checkpoint::Slice;
+use tessera_checkpoint::{OfferOverlay, PickedRows, Slice};
 use tessera_engine::mistral5::{
     BiasSpace, Config, FfnKind, GdpConfig, IndexConfig, MixerKind, Moe, RotatedMoe, mtp_config,
-    parse_pattern, program, stepper, stepper_host_embed,
+    mtp_tap_layer, parse_pattern, program, stepper, stepper_host_embed,
 };
 use tessera_engine::{PleConfig, Stack};
 
@@ -107,7 +107,19 @@ fn step(_: &Arch, ask: &Ask) -> Result<Built> {
     if ask.overrides.uses_tree_verify() {
         cfg.tree_verify = true;
     }
-    let offer = tessera_bundle_core::offer_for(ask.dir, ask.manifest, ask.overrides)?;
+    let tapped = ask.taps.contains(&mtp_tap_layer(&cfg));
+    let ids = ask.overrides.draft_ids().filter(|_| tapped);
+    // Its own form needs a copy of the head.
+    let formed = ask.overrides.draft_head().is_some_and(|f| f != "native");
+    let whole = (formed && tapped).then_some(cfg.stack.vocab);
+    cfg.draft_rows = ids.map(|ids| ids.len() as u64).or(whole);
+    let open = || tessera_bundle_core::offer_for(ask.dir, ask.manifest, ask.overrides);
+    let mut offer = open()?;
+    if let Some(ids) = ids {
+        let names = ("output.weight", "draft_output.weight");
+        let rows = PickedRows::new(open()?, names, ids.clone())?;
+        offer = Box::new(OfferOverlay::new(Box::new(rows), offer));
+    }
     let slices = offer.slices();
     let make = (FAMILY.rules)(&slices);
     let hosted = !ask.overrides.uses_device_embed()
@@ -384,6 +396,7 @@ pub fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Config> {
         blocks,
         eps: p.norm_eps,
         tree_verify: false,
+        draft_rows: None,
     })
 }
 
@@ -437,6 +450,11 @@ pub(crate) fn rules_with(
         ("norm".into(), "norm".into()),
         ("head".into(), "output".into()),
     ];
+    if let Some(rows) = c.draft_rows {
+        let whole = rows == c.stack.vocab;
+        let stem = if whole { "output" } else { "draft_output" };
+        r.push(("draft_head".into(), stem.into()));
+    }
     for (l, spec) in c.blocks.iter().enumerate() {
         let p = format!("layers.{l}");
         let ms = format!("layers.{}", spec.mixer_sub);

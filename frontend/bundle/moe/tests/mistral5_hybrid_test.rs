@@ -1,8 +1,9 @@
 use std::path::Path;
+use std::sync::Arc;
 use tessera_bundle_core::testing::{St, pin_form};
-use tessera_bundle_core::{Overrides, load_named, prepare_bundle};
+use tessera_bundle_core::{Overrides, load_named, load_tapped, prepare_bundle, repack_draft_head};
 use tessera_bundle_moe as _;
-use tessera_engine::{Bf16, F16, MoeShard, Parts, Steps};
+use tessera_engine::{Bf16, F16, MoeShard, Parts, PathSeg, Steps, Weight};
 use tessera_testkit::Scratch;
 
 const JSON: &str = r#"{"dim":256,"vocab_size":256,"n_heads":4,"n_kv_heads":1,"head_dim":64,"hidden_dim":256,"norm_eps":1e-5,"squared_relu_tanh_clamp_scale":16.0,"hybrid_layer_pattern":"M-*E","gdp":{"n_qk_heads":2,"n_v_heads":2,"qk_head_dim":128,"v_head_dim":64,"conv_kernel_size":4,"num_householder":3,"decay":{"lower_bound":null}},"dsa":{"n_heads":4,"head_dim":64,"topk":32,"norm_eps":1e-6},"moe":{"num_experts":4,"num_experts_per_tok":2,"routed_scale":3.16,"expert_hidden_dim":256,"num_shared_experts":1,"expert_latent_dim":256,"shortcut_moe_pos1":true,"router_bias_space":"score"},"residual":{"wide_residual":{"num_residuals":3,"retention":{"max_forget":0.1}}}}"#;
@@ -11,6 +12,11 @@ const OV_BODY: &str = "dense-000|attention.wq.k3:256:256:3:1:.pmcgx,attention.wq
 const CHECKS: &str = "trellis_k3_pmcgx_rot=layers.0.gdp.wq trellis_k4_pmcgx_rot=layers.0.gdp.wk,layers.0.gdp.wv,layers.0.gdp.wo_gate,layers.0.gdp.wo trellis_k4_mul1_rot=layers.0.dense.w1,layers.0.dense.w2,layers.1.moe.shared.w1,layers.1.moe.shared.w2 mxfp8=layers.1.mqa.wq,layers.1.mqa.wk,layers.1.mqa.wv,layers.1.mqa.wo,layers.1.indexer.wq,layers.1.indexer.wk,layers.1.moe.down_proj,layers.1.moe.up_proj mxfp4=layers.1.moe.up,layers.1.moe.down bf16=layers.0.gdp.w_decay,layers.0.gdp.w_beta,layers.1.indexer.weights,layers.1.moe.router";
 const TOK: &str = r#"{"version":"1.0","model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}}"#;
 const MAN: &str = r#"{"dense":{"0":{"attention.wq":3},"1":{"ffn.ffn.w1":4,"ffn.ffn.w2":4},"2":{"shared_experts.w1":4,"shared_experts.w2":4}}}"#;
+
+/// The one value in all of a BF16 matrix's row.
+fn level(row: usize) -> f32 {
+    (1 + row % 4) as f32 / 4.0
+}
 
 fn run(nat_dir: &Path, ov_dir: &Path, extra: &str, ov: &Overrides, head: Option<&str>, hw: &str) {
     let mut params: serde_json::Value = serde_json::from_str(JSON).unwrap();
@@ -28,7 +34,8 @@ fn run(nat_dir: &Path, ov_dir: &Path, extra: &str, ov: &Overrides, head: Option<
         if p[2] == "f" {
             nat.f32(p[0], &sh, &vec![0.5; n]);
         } else {
-            let b = Bf16::from(0.25f32).0.to_le_bytes().repeat(n);
+            let row = |r: usize| Bf16::from(level(r)).0.to_le_bytes().repeat(n / sh[0]);
+            let b: Vec<u8> = (0..sh[0]).flat_map(row).collect();
             nat.raw(p[0], "BF16", &sh, &b);
         }
     }
@@ -93,4 +100,64 @@ fn hybrid_dense_overlay() {
     let (base, ov_dir) = (Scratch::new("m5-base"), Scratch::new("m5-ov"));
     ov.set_dense_overlay(ov_dir.to_path_buf());
     run(&base, &ov_dir, "", &ov, Some("int4_g32"), "int4_g32");
+}
+
+/// The forms of the head and its copy of `ids`.
+fn copied(
+    dir: &Path,
+    ov: &Overrides,
+    form: &str,
+    ids: Option<Arc<[u32]>>,
+) -> Result<[Option<&'static str>; 2], String> {
+    let mut ov = ov.clone();
+    ov.set_draft_head(form.into());
+    let rows = ids.clone().unwrap_or_else(|| (0..256).collect());
+    let want: Vec<f32> = rows
+        .iter()
+        .flat_map(|&r| [level(r as usize); 256])
+        .collect();
+    if let Some(ids) = ids {
+        ov.set_draft_ids(ids);
+    }
+    let (pt, sizes) = (Parts::even(1), [2, 64]);
+    // Two blocks. The tap past them feeds MTP drafts.
+    let b = load_tapped(dir, sizes, &[], Steps::Plain, &ov, Some("beta3"), &[3]).unwrap();
+    let b = repack_draft_head(b, ov.draft_head(), &pt, MoeShard::Ep).map_err(|e| e.to_string())?;
+    let b = prepare_bundle(b, vec![], Some("mxfp8"), None, &pt, MoeShard::Ep).unwrap();
+    let check = |at: u32, w: &Weight| -> std::io::Result<()> {
+        if PathSeg::dotted(&b.graph.weights[at as usize].path) == "draft_head" {
+            let Weight::Packed(f, bytes) = w else {
+                panic!("the copy is packed")
+            };
+            assert_eq!(bytes, &f.pack(&want));
+        }
+        Ok(())
+    };
+    b.weights.each(check).unwrap();
+    let pins = b.pins.as_ref().expect("pins");
+    Ok(["head", "draft_head"].map(|dot| pin_form(&b.graph, pins, dot)))
+}
+
+#[test]
+fn draft_head_copies() {
+    let (base, ov_dir) = (Scratch::new("m5-copy"), Scratch::new("m5-copy-ov"));
+    let mut ov = Overrides::default();
+    ov.set_dense_overlay(ov_dir.to_path_buf());
+    run(&base, &ov_dir, "", &ov, None, "mxfp8");
+    for (form, copy) in [("int4_g32", Some("int4_g32")), ("native", None)] {
+        let forms = copied(&base, &ov, form, None).unwrap();
+        assert_eq!(forms, [Some("mxfp8"), copy]);
+    }
+    // Drafts may read some rows only.
+    let odd: Arc<[u32]> = (0..128).map(|i| 2 * i + 1).collect();
+    for form in ["int4_g32", "mxfp8"] {
+        let forms = copied(&base, &ov, form, Some(odd.clone())).unwrap();
+        assert_eq!(forms, [Some("mxfp8"), Some(form)]);
+    }
+    // A packed head cannot be copied into another form.
+    let d = Scratch::new("m5-copy-packed");
+    let (v, own) = ("vocab|output:256:256:4:1:.pmcgx ", Overrides::default());
+    run(&d, &d, v, &own, None, "trellis_k4_pmcgx_rot");
+    let err = copied(&d, &own, "int4_g32", None).unwrap_err();
+    assert!(err.contains("--draft-head-dtype `int4_g32`"), "{err}");
 }

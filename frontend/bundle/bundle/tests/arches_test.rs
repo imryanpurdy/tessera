@@ -58,6 +58,8 @@ fn mistral5_mtp_diag() {
         .zeros("tok_embeddings.weight", "F32", &[64, 256])
         .write(&dir.join("consolidated.safetensors"));
     let ov = tessera_bundle_core::Overrides::default();
+    assert!(tessera_bundle::mtp::copies_head(&dir, &ov));
+    assert!(!tessera_bundle::mtp::copies_head(&dir.join("none"), &ov));
     assert!(!tessera_bundle::hy4_dfly::is_dfly(&dir, &ov, None).unwrap());
     assert!(!tessera_bundle::ds41_dspark::is_dspark(&dir, &ov, None).unwrap());
     let err = tessera_bundle::mtp::load(

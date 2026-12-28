@@ -2,8 +2,12 @@ use super::{
     BiasSpace, Config, FLASH_PATTERN, FfnKind, MixerKind, Moe, NANO_PATTERN, RotatedMoe,
     parse_pattern, program, stepper, stepper_host_embed,
 };
-use tessera_graph::{Composite, DType, Op, Parts, PathSeg, Placement, Row, Stage, verify};
-use tessera_graph_passes::{MoeShard, coalesce_moe_sums, shard_mode};
+use tessera_graph::{
+    Composite, DType, EntryKind, Op, Parts, PathSeg, Placement, Role, Row, Stage, verify,
+};
+use tessera_graph_passes::{
+    MoeShard, coalesce_moe_sums, own_columns, shard_mode, shard_with, whole_prefixes,
+};
 use tessera_interp::{Store, Tensor as T, run, run_kept, run_parts};
 use tessera_testkit::{Noise, weights};
 
@@ -279,6 +283,126 @@ fn tree_verify_graphs() {
         } else {
             build(stepper::<Moe>(&c));
             build(stepper::<RotatedMoe>(&c));
+        }
+    }
+}
+
+/// Nano's head splits by rows once drafts read it whole.
+#[test]
+fn whole_prefix_rows() {
+    let mut c = Config::nano(16, 4096);
+    c.stack.taps = vec![super::mtp_tap_layer(&c)];
+    let g = stepper::<Moe>(&c);
+    let whole = whole_prefixes(&g).unwrap();
+    assert_eq!(whole_prefixes(&whole).unwrap(), whole);
+    let sums = |g: &tessera_graph::Graph| {
+        let sh = shard_mode(g, &Parts::even(4), &|_, _, _, _| true, MoeShard::Tp).unwrap();
+        let head = |w: &tessera_graph::Weight| PathSeg::dotted(&w.path) == "head";
+        let at = sh.graph.weights.iter().position(head).unwrap();
+        let by_head = |n: &tessera_graph::Node| {
+            n.op == Op::Matmul && sh.graph.node(n.args[1]).op == Op::Weight(at as u32)
+        };
+        let sum = |n: &&tessera_graph::Node| n.op == Op::Row(Row(vec![Stage::AllReduce]));
+        let mut all = sh.graph.nodes.iter().filter(sum);
+        let summed = all.any(|n| by_head(sh.graph.node(n.args[0])));
+        (sh.graph.weights[at].ty.placement, summed)
+    };
+    assert_eq!(sums(&g), (Placement::split(1), true));
+    assert_eq!(sums(&whole), (Placement::split(0), false));
+}
+
+/// Draft heads split by rows return each rank's logits too.
+#[test]
+fn own_draft_columns() {
+    let mut c = Config::nano(16, 4096);
+    c.stack.taps = vec![super::mtp_tap_layer(&c)];
+    let g = stepper::<Moe>(&c);
+    let own = |g: &tessera_graph::Graph| {
+        let sh = shard_mode(g, &Parts::even(4), &|_, _, _, _| true, MoeShard::Tp).unwrap();
+        let owned = own_columns(&sh.graph, EntryKind::Forward).unwrap();
+        let mut outputs = owned.entries.iter().flat_map(|e| &e.outputs);
+        let own = outputs.find(|o| o.role == Role::OwnLogits);
+        let head = owned.entries[1].outputs.last();
+        assert!(own.is_none() || own == head);
+        own.map(|o| {
+            (
+                owned.node(o.node).op.clone(),
+                owned.node(o.node).ty.placement,
+            )
+        })
+    };
+    // A head split over its inputs has no such part.
+    assert_eq!(own(&g), None);
+    let whole = whole_prefixes(&g).unwrap();
+    assert_eq!(own(&whole), Some((Op::Matmul, Placement::split(1))));
+}
+
+/// Drafts read the head's copy, steps the head itself.
+#[test]
+fn drafts_read_copy() {
+    let mut c = Config::nano(16, 4096);
+    c.stack.taps = vec![super::mtp_tap_layer(&c)];
+    // The head behind each entry's own columns, and its rows.
+    let read = |c: &Config| {
+        let g = whole_prefixes(&stepper::<Moe>(c)).unwrap();
+        let sh = shard_mode(&g, &Parts::even(4), &|_, _, _, _| true, MoeShard::Tp).unwrap();
+        let g = own_columns(&sh.graph, EntryKind::Step).unwrap();
+        let g = own_columns(&g, EntryKind::Forward).unwrap();
+        let outputs = g.entries.iter().flat_map(|e| &e.outputs);
+        let own = outputs.filter(|o| o.role == Role::OwnLogits);
+        let head = |o: &tessera_graph::Output| {
+            let head = g.node(g.node(o.node).args[1]);
+            let Op::Weight(at) = head.op else {
+                panic!("logits without a head");
+            };
+            let rows = head.ty.shape.0[0].value(&g.dims, &|_| None).unwrap();
+            (PathSeg::dotted(&g.weights[at as usize].path), rows)
+        };
+        own.map(head).collect::<Vec<_>>()
+    };
+    let (all, half) = (c.stack.vocab, c.stack.vocab / 2);
+    let head = |name: &str, rows| (name.to_string(), rows);
+    let whole = head("head", all);
+    assert_eq!(read(&c), [whole.clone(), whole.clone()]);
+    c.draft_rows = Some(all);
+    assert_eq!(read(&c), [whole.clone(), head("draft_head", all)]);
+    // A shorter copy leaves both entries on the head.
+    c.draft_rows = Some(half);
+    let short = head("draft_head", half);
+    assert_eq!(read(&c), [whole.clone(), whole, short]);
+    // Without taps nothing drafts from this graph.
+    c.stack.taps.clear();
+    let copy = |w: &tessera_graph::Weight| PathSeg::dotted(&w.path) == "draft_head";
+    assert!(!stepper::<Moe>(&c).weights.iter().any(copy));
+}
+
+/// Drafts name the lowest of equal ids on either head.
+#[test]
+fn whole_prefix_ids() {
+    let mut c = Config::mistral5_small();
+    c.stack.taps = vec![super::mtp_tap_layer(&c)];
+    let g = stepper::<Moe>(&c);
+    let whole = whole_prefixes(&g).unwrap();
+    // Small integers sum exactly. Each part holds equal head rows.
+    let mut noise = Noise(23);
+    let mut ints = || -> Vec<f32> {
+        let draws = (0..16 * 128).map(|_| (noise.draw() * 2.0).round());
+        draws.collect()
+    };
+    let mut ws = weights(&g, &mut Noise(29));
+    let head = |w: &tessera_graph::Weight| PathSeg::dotted(&w.path) == "head";
+    let at = g.weights.iter().position(head).unwrap();
+    ws[at] = T::f32(vec![64, 128], ints().repeat(4));
+    let hidden = [T::f32(vec![16, 128], ints())];
+    let want = run(&whole, &ws, 1, &hidden).unwrap();
+    let ids = want[0].view().to_u32().unwrap();
+    assert!(ids.iter().all(|&id| id < 16), "{ids:?}");
+    for ranks in [2usize, 4] {
+        let parts = Parts::even(ranks);
+        for g in [&g, &whole] {
+            let sh = shard_with(g, &parts, &|_, _, _, _| true, MoeShard::Tp, 1).unwrap();
+            let got = run_parts(&sh.graph, &ws, 1, &hidden, &parts).unwrap();
+            assert_eq!(got, want, "{ranks} ranks");
         }
     }
 }

@@ -168,6 +168,8 @@ pub struct Config {
     pub blocks: Vec<BlockSpec>,
     pub eps: f32,
     pub tree_verify: bool,
+    /// Rows of the drafts' own head, if they read one.
+    pub draft_rows: Option<u64>,
 }
 
 impl Config {
@@ -210,6 +212,7 @@ impl Config {
             blocks,
             eps: 1e-5,
             tree_verify: false,
+            draft_rows: None,
         }
     }
 
@@ -301,6 +304,8 @@ pub struct Mistral5<R: Routed> {
     pub readout: WideReadout,
     pub norm: Norm,
     pub head: Linear,
+    /// A copy of the head's rows, or some, for drafts.
+    pub draft_head: Option<Linear>,
 }
 
 impl<R: Routed> Mistral5<R> {
@@ -319,12 +324,18 @@ impl<R: Routed> Mistral5<R> {
         let readout = part(m, &mut root, "readout", &[]);
         let norm = part(m, &mut root, "norm", &[Hidden.into()]);
         let head = part(m, &mut root, "head", &[Hidden.into(), Vocab.into()]);
+        let rows = c.draft_rows.filter(|_| !c.stack.taps.is_empty());
+        let draft_head = rows.map(|n| {
+            let shape: [DimExpr; 2] = [Hidden.into(), n.into()];
+            part(m, &mut root, "draft_head", &shape)
+        });
         Self {
             embed,
             blocks,
             readout,
             norm,
             head,
+            draft_head,
         }
     }
 }
@@ -546,11 +557,16 @@ fn build_step<R: Routed>(c: &Config, host_embed: bool) -> Graph {
     let (logits, taps) = pass.logits_taps(&w, &tok, ple.as_ref(), &c.stack.taps);
     let mut g = pick(&m, &logits, allowed.as_ref(), taps.as_ref());
     if !c.stack.taps.is_empty() {
-        let [h_in] = m.entry(
-            EntryKind::Forward,
-            [port(Role::Taps, [Rows, Hidden], DType::F32)],
-        );
-        let head_sub = w.head.stored().slice(0, 0u64, DRAFT_VOCAB);
+        let hidden = || {
+            let taps = port(Role::Taps, [Rows, Hidden], DType::F32);
+            let [h_in] = m.entry(EntryKind::Forward, [taps]);
+            h_in
+        };
+        let copy = w.draft_head.as_ref();
+        let short = copy.filter(|_| c.draft_rows < Some(c.stack.vocab));
+        let head = copy.filter(|_| short.is_none()).unwrap_or(&w.head);
+        let h_in = hidden();
+        let head_sub = head.stored().slice(0, 0u64, DRAFT_VOCAB);
         let head_logits = h_in.matmul_rows(&head_sub);
         let head_ids = head_logits.top_k(1u64).reshape([Rows]);
         let top_k = 16u64.min(c.stack.vocab);
@@ -562,6 +578,9 @@ fn build_step<R: Routed>(c: &Config, host_embed: bool) -> Graph {
             (Role::Candidates, &head_top),
             (Role::Picks, &head_vals),
         ]);
+        if let Some(short) = short {
+            g = m.finish([(Role::Logits, &hidden().matmul(short))]);
+        }
     }
     if !c.tree_verify {
         return g;

@@ -2,7 +2,7 @@
 
 use std::error::Error;
 use std::path::Path;
-use tessera_bundle_core::arch::{push_rules, spot};
+use tessera_bundle_core::arch::{self, push_rules, spot};
 use tessera_bundle_core::names::Rule;
 use tessera_bundle_core::repack::{self, Repack, Streamed};
 use tessera_bundle_core::{Bundle, Overrides, Weights, load_tapped, offer_for};
@@ -138,6 +138,11 @@ impl LoadArgs<'_> {
             layer,
         })
     }
+}
+
+/// Whether MTP drafts for `dir` can read a head copy.
+pub fn copies_head(dir: &Path, overrides: &Overrides) -> bool {
+    arch::read(dir, overrides).is_ok_and(|(_, arch)| arch.name == "mistral5")
 }
 
 /// Loads a tapped target and its MTP layer.
