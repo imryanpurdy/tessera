@@ -1,0 +1,93 @@
+// Shared Intel Xe2 OpenCL helpers for OCP MXFP4 kernels.
+
+#ifndef INTEL_RELU2_COMMON
+#define INTEL_RELU2_COMMON
+
+#pragma OPENCL FP_CONTRACT OFF
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
+
+static inline ushort f2bf(float x) {
+    uint b = as_uint(x);
+    return (ushort)((b + 0x7fffu + ((b >> 16u) & 1u)) >> 16u);
+}
+
+static inline float bf2f(ushort x) {
+    return as_float((uint)x << 16u);
+}
+
+#ifdef X_BF16
+#define A_PTR global const ushort *
+#define A_AT(p, i) bf2f((p)[i])
+#define A_VEC4 ushort4
+#define A_TO_BF(v) (v)
+#else
+#define A_PTR global const float *
+#define A_AT(p, i) ((p)[i])
+#define A_VEC4 float4
+#define A_TO_BF(v) f2bf(v)
+#endif
+
+#ifdef Y_BF16
+#define O_PTR global ushort *
+#define O_ST1(p, i, v) ((p)[i] = f2bf(v))
+#else
+#define O_PTR global float *
+#define O_ST1(p, i, v) ((p)[i] = (v))
+#endif
+
+#ifdef G_BF16
+#define G_PTR global const ushort *
+#define G_AT(p, i) bf2f((p)[i])
+#else
+#define G_PTR global const float *
+#define G_AT(p, i) ((p)[i])
+#endif
+
+// UE8M0 scale byte shifted into FP32 exponent bits.
+static inline float mx4_e8m0(uint eb) {
+    return as_float((eb & 0xffu) << 23u);
+}
+
+// Safe 32-bit weight load bounded by total weight bytes.
+static inline uint mx4_ld_u32(
+    global const uchar *w,
+    ulong off,
+    ulong w_total) {
+    if (off + 4ul <= w_total && (off & 3ul) == 0ul) {
+        return *(global const uint *)(w + off);
+    }
+    uint v = 0u;
+    for (uint j = 0u; j < 4u; j++) {
+        if (off + (ulong)j < w_total) {
+            v |= (uint)w[off + (ulong)j] << (j << 3u);
+        }
+    }
+    return v;
+}
+
+// Optional clamped squared-ReLU epilogue for picked MXFP4 outputs.
+static inline float mx4_finish(float s) {
+#ifdef MX4_RELU2
+#ifdef MID_BF16
+    s = bf2f(f2bf(s));
+#endif
+#ifdef MX4_CLAMP_BITS
+    float cap = as_float((uint)MX4_CLAMP_BITS);
+    float scaled = fmin(fmax(s * (1.0f / cap), -8.0f), 8.0f);
+    s = cap * tanh(scaled);
+#endif
+    float r = fmax(s, 0.0f);
+    return r * r;
+#else
+    return s;
+#endif
+}
+
+// Packed BF16 SLM B-tile index for Xe2 k16 DPAS.
+static inline uint sb_idx(uint bn_blks, uint kp, uint c) {
+    uint ks = kp >> 3u;
+    return ((ks * bn_blks + (c >> 4u)) * 8u + (kp & 7u)) * 16u + (c & 15u);
+}
+
+#endif
