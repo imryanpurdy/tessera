@@ -1,0 +1,181 @@
+// One group writes, reads and norms one row.
+
+#ifndef INTEL_KERNELS_WIDE_ROW
+#define INTEL_KERNELS_WIDE_ROW
+
+// Bits of `form`: BF16 outputs, and a second norm.
+#define WN_OUT_BF16 1u
+#define WN_SECOND 2u
+
+// One BF16 quad a lane, sixteen in one message.
+static inline ushort4 wn_get(global const ushort *p, uint quad) {
+    return as_ushort4(intel_sub_group_block_read_ul((global const ulong *)p + quad));
+}
+
+static inline void wn_put(global ushort *p, uint quad, ushort4 h) {
+    intel_sub_group_block_write_ul((global ulong *)p + quad, as_ulong(h));
+}
+
+static inline float4 wn_wide(ushort4 h) {
+    return (float4)(ik_bf2f(h.s0), ik_bf2f(h.s1), ik_bf2f(h.s2), ik_bf2f(h.s3));
+}
+
+static inline ushort4 wn_round(float4 v) {
+    return (ushort4)(ik_f2bf(v.s0), ik_f2bf(v.s1), ik_f2bf(v.s2), ik_f2bf(v.s3));
+}
+
+static inline float4 wn_fma(float4 a, float b, float4 c) {
+    return (float4)(
+        fma(a.s0, b, c.s0), fma(a.s1, b, c.s1), fma(a.s2, b, c.s2), fma(a.s3, b, c.s3));
+}
+
+static inline float wn_dot(float4 v) {
+    return fma(v.s0, v.s0, fma(v.s1, v.s1, fma(v.s2, v.s2, v.s3 * v.s3)));
+}
+
+static inline void wn_out(global ushort *p, uint quad, float4 v, uint form) {
+    if ((form & WN_OUT_BF16) != 0u) {
+        wn_put(p, quad, wn_round(v));
+    } else {
+        vstore4(v, (size_t)(quad + get_sub_group_local_id()), (global float *)p);
+    }
+}
+
+// Lane t holds every 256th quad from t on.
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void iwr_row_norm(
+    global const ushort *write_logit,
+    global const ushort *ret_logit,
+    global const ushort *read_a,
+    global const ushort *read_b,
+    global const ushort *streams_in,
+    global const ushort *update,
+    global const ushort *gain_a,
+    global const ushort *gain_b,
+    global ushort *out_a,
+    global ushort *out_b,
+    global ushort *streams_out,
+    uint rows,
+    uint streams,
+    uint dim,
+    float w_scale,
+    float max_forget,
+    float eps_a,
+    float eps_b,
+    uint emit,
+    uint form) {
+    local float part[32];
+    uint row = (uint)get_group_id(0);
+    if (row >= rows) {
+        return;
+    }
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    uint first = sg * 16u;
+    uint quads = dim / 4u;
+
+    // Four lanes a gate: write, retention, both readouts.
+    uint kind = lane >> 2u;
+    ulong odd = 0ul - (ulong)(kind & 1u), high = 0ul - (ulong)(kind >> 1u);
+    ulong from = bitselect(
+        bitselect((ulong)write_logit, (ulong)ret_logit, odd),
+        bitselect((ulong)read_a, (ulong)read_b, odd),
+        high);
+    ushort logit = ((global const ushort *)from)[(lane & 3u) % WN_STREAMS];
+
+    // All loads leave before the first wait, the gains last.
+    ushort4 st[WN_TURNS * WN_STREAMS], up[WN_TURNS], ga[WN_TURNS], gb[WN_TURNS];
+    ulong here = (ulong)(row * quads + first) * 4u;
+    ulong wide = (ulong)(row * streams * quads + first) * 4u;
+    #pragma unroll
+    for (uint k = 0u; k < WN_TURNS; k++) {
+        up[k] = wn_get(update + here, k * 256u);
+        #pragma unroll
+        for (uint s = 0u; s < WN_STREAMS; s++) {
+            st[k * WN_STREAMS + s] = wn_get(streams_in + wide, s * quads + k * 256u);
+        }
+    }
+    #pragma unroll
+    for (uint k = 0u; k < WN_TURNS; k++) {
+        ga[k] = wn_get(gain_a, first + k * 256u);
+        gb[k] = wn_get(gain_b, first + k * 256u);
+    }
+
+    float x = ik_bf2f(logit);
+    float gate = ik_sigmoid((kind == 1u) ? -x : x);
+    float put[WN_STREAMS], hold[WN_STREAMS], ra[WN_STREAMS], rb[WN_STREAMS];
+    #pragma unroll
+    for (uint s = 0u; s < WN_STREAMS; s++) {
+        put[s] = sub_group_broadcast(gate, s) * w_scale;
+        hold[s] = 1.0f - max_forget * sub_group_broadcast(gate, 4u + s);
+        ra[s] = sub_group_broadcast(gate, 8u + s);
+        rb[s] = sub_group_broadcast(gate, 12u + s);
+    }
+
+    // The arrays move up, so small loops do without addresses.
+    float4 a[WN_TURNS], b[WN_TURNS];
+    #pragma unroll
+    for (uint k = 0u; k < WN_TURNS; k++) {
+        a[k] = b[k] = (float4)(0.0f);
+    }
+    float sa = 0.0f, sb = 0.0f;
+    __attribute__((opencl_unroll_hint(1)))
+    for (uint k = 0u; k < WN_TURNS; k++) {
+        float4 u = wn_wide(up[0]);
+        float4 va = (float4)(0.0f), vb = (float4)(0.0f);
+        #pragma unroll
+        for (uint s = 0u; s < WN_STREAMS; s++) {
+            ushort4 h = wn_round(wn_fma(wn_wide(st[s]), hold[s], u * put[s]));
+            if (emit != 0u) {
+                wn_put(streams_out + wide, s * quads + k * 256u, h);
+            }
+            // The norm reads the stream as stored.
+            float4 v = wn_wide(h);
+            va = wn_fma(v, ra[s], va);
+            vb = wn_fma(v, rb[s], vb);
+        }
+        sa += wn_dot(va);
+        sb += wn_dot(vb);
+        #pragma unroll
+        for (uint i = 1u; i < WN_TURNS; i++) {
+            up[i - 1u] = up[i];
+            a[i - 1u] = a[i];
+            b[i - 1u] = b[i];
+            #pragma unroll
+            for (uint s = 0u; s < WN_STREAMS; s++) {
+                st[(i - 1u) * WN_STREAMS + s] = st[i * WN_STREAMS + s];
+            }
+        }
+        a[WN_TURNS - 1u] = va;
+        b[WN_TURNS - 1u] = vb;
+    }
+
+    // One order of additions for every row count.
+    float ta = sub_group_reduce_add(sa);
+    float tb = sub_group_reduce_add(sb);
+    if (lane == 0u) {
+        part[sg] = ta;
+        part[16u + sg] = tb;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float inv_a = rsqrt(sub_group_reduce_add(part[lane]) / (float)dim + eps_a);
+    float inv_b = rsqrt(sub_group_reduce_add(part[16u + lane]) / (float)dim + eps_b);
+    __attribute__((opencl_unroll_hint(1)))
+    for (uint k = 0u; k < WN_TURNS; k++) {
+        uint q = row * quads + first + k * 256u;
+        wn_out(out_a, q, a[0] * inv_a * wn_wide(ga[0]), form);
+        if ((form & WN_SECOND) != 0u) {
+            wn_out(out_b, q, b[0] * inv_b * wn_wide(gb[0]), form);
+        }
+        #pragma unroll
+        for (uint i = 1u; i < WN_TURNS; i++) {
+            a[i - 1u] = a[i];
+            b[i - 1u] = b[i];
+            ga[i - 1u] = ga[i];
+            gb[i - 1u] = gb[i];
+        }
+    }
+}
+
+#endif

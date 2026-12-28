@@ -1,0 +1,125 @@
+// Intel Xe2 SIMD16 wide-residual readout with its RMSNorm.
+
+#define WR_NORM_THREADS 256u
+
+static inline float wr_ld1(global const uchar *p, uint idx, uint is_bf) {
+    if (is_bf != 0u) {
+        return ik_ld1_bf16((global const ushort *)p, (ulong)idx);
+    }
+    return ik_ld1_f32((global const float *)p, (ulong)idx);
+}
+
+static inline float4 wr_ld4(global const uchar *p, ulong quad, uint is_bf) {
+    if (is_bf != 0u) {
+        return ik_ld4_bf16((global const ushort *)p, quad);
+    }
+    return ik_ld4_f32((global const float *)p, quad);
+}
+
+static inline void wr_st4(global uchar *p, ulong quad, float4 v, uint is_bf) {
+    if (is_bf != 0u) {
+        ik_st4_bf16((global ushort *)p, quad, v);
+    } else {
+        ik_st4_f32((global float *)p, quad, v);
+    }
+}
+
+static inline float wr_dot4(float4 v) {
+    return fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, v.w * v.w)));
+}
+
+static inline float4 wr_fma4(float4 a, float b, float4 c) {
+    return (float4)(
+        fma(a.x, b, c.x),
+        fma(a.y, b, c.y),
+        fma(a.z, b, c.z),
+        fma(a.w, b, c.w));
+}
+
+static inline float wr_wg_sum(float v, local float *ws, uint sg, uint lane) {
+    float s = sub_group_reduce_add(v);
+    if (lane == 0u) {
+        ws[sg] = s;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    return sub_group_reduce_add(ws[lane]);
+}
+
+static inline float4 wr_mix_quad(
+    global const uchar *streams_in,
+    local const float *rw,
+    ulong rbase,
+    uint d4,
+    uint q,
+    uint streams,
+    uint s_bf) {
+    float4 acc = (float4)(0.0f);
+    for (uint s = 0u; s < streams; s++) {
+        float4 sv = wr_ld4(streams_in, rbase + (ulong)s * (ulong)d4 + q, s_bf);
+        acc = wr_fma4(sv, rw[s], acc);
+    }
+    return acc;
+}
+
+// Fused stream readout and RMSNorm (register-resident up to 3072).
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void iwr_read_norm(
+    global const uchar *streams_in,
+    global const uchar *read_logit,
+    global const uchar *gain,
+    global uchar *out,
+    uint rows,
+    uint streams,
+    uint dim,
+    float eps,
+    uint mask) {
+    local float ws[16];
+    local float rw[8];
+    uint r = get_group_id(0);
+    if (r >= rows) {
+        return;
+    }
+    uint tid = get_local_id(0);
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    if (tid < streams) {
+        rw[tid] = ik_sigmoid(wr_ld1(read_logit, tid, (mask >> 1u) & 1u));
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    uint d4 = dim >> 2u;
+    uint s_bf = mask & 1u;
+    uint g_bf = (mask >> 2u) & 1u;
+    uint o_bf = (mask >> 3u) & 1u;
+    ulong rbase = (ulong)r * (ulong)streams * (ulong)d4;
+    ulong obase = (ulong)r * (ulong)d4;
+    if (d4 <= 768u) {
+        uint q0 = tid;
+        uint q1 = tid + 256u;
+        uint q2 = tid + 512u;
+        float4 m0 = (q0 < d4) ? wr_mix_quad(streams_in, rw, rbase, d4, q0, streams, s_bf) : (float4)(0.0f);
+        float4 m1 = (q1 < d4) ? wr_mix_quad(streams_in, rw, rbase, d4, q1, streams, s_bf) : (float4)(0.0f);
+        float4 m2 = (q2 < d4) ? wr_mix_quad(streams_in, rw, rbase, d4, q2, streams, s_bf) : (float4)(0.0f);
+        float ss = wr_dot4(m0) + wr_dot4(m1) + wr_dot4(m2);
+        float inv = rsqrt(wr_wg_sum(ss, ws, sg, lane) / (float)dim + eps);
+        if (q0 < d4) {
+            wr_st4(out, obase + q0, m0 * inv * wr_ld4(gain, q0, g_bf), o_bf);
+        }
+        if (q1 < d4) {
+            wr_st4(out, obase + q1, m1 * inv * wr_ld4(gain, q1, g_bf), o_bf);
+        }
+        if (q2 < d4) {
+            wr_st4(out, obase + q2, m2 * inv * wr_ld4(gain, q2, g_bf), o_bf);
+        }
+        return;
+    }
+    float ss = 0.0f;
+    for (uint q = tid; q < d4; q += WR_NORM_THREADS) {
+        ss += wr_dot4(wr_mix_quad(streams_in, rw, rbase, d4, q, streams, s_bf));
+    }
+    float inv = rsqrt(wr_wg_sum(ss, ws, sg, lane) / (float)dim + eps);
+    for (uint q = tid; q < d4; q += WR_NORM_THREADS) {
+        float4 acc = wr_mix_quad(streams_in, rw, rbase, d4, q, streams, s_bf);
+        wr_st4(out, obase + q, acc * inv * wr_ld4(gain, q, g_bf), o_bf);
+    }
+}
