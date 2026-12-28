@@ -1,0 +1,94 @@
+// Coalesced Intel Xe2 weighted top-k mix for grouped prefill.
+
+#ifndef PF_MIX_ENTRY
+#define PF_MIX_ENTRY intel_mxfp4_pf_mix
+#endif
+
+// Loads two contiguous activation values as FP32.
+static inline float2 pf_mix_ld2(A_PTR p, ulong off) {
+#ifdef X_BF16
+    ushort2 h = vload2(0, p + off);
+    return (float2)(bf2f(h.x), bf2f(h.y));
+#else
+    return vload2(0, p + off);
+#endif
+}
+
+// Stores two contiguous output values with optional BF16 rounding.
+static inline void pf_mix_st2(O_PTR out, ulong off, float2 v) {
+#ifdef Y_BF16
+    vstore2((ushort2)(f2bf(v.x), f2bf(v.y)), 0, out + off);
+#else
+    vstore2(v, 0, out + off);
+#endif
+}
+
+// Weighted sum across `0..k_top` slots in fixed slot order.
+__attribute__((reqd_work_group_size(32, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void PF_MIX_ENTRY(
+    A_PTR down,
+    G_PTR gates,
+    O_PTR out,
+    uint rows,
+    uint k_top,
+    uint out_dim,
+    uint col_tiles,
+    uint gx) {
+    uint wg = get_group_id(1) * gx + get_group_id(0);
+    uint tok = wg / col_tiles;
+    if (tok >= rows) {
+        return;
+    }
+    uint c0 = (wg - tok * col_tiles) * 256u;
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    uint sg_c0 = c0 + (sg << 7u);
+    if (sg_c0 >= out_dim) {
+        return;
+    }
+    ulong g_base = (ulong)tok * (ulong)k_top;
+    ulong d_tok = g_base * (ulong)out_dim;
+    ulong o_tok = (ulong)tok * (ulong)out_dim;
+    if (sg_c0 + 128u <= out_dim) {
+        uint col = sg_c0 + (lane << 1u);
+        ulong d_base = d_tok + (ulong)col;
+        float2 s0 = (float2)(0.0f);
+        float2 s1 = (float2)(0.0f);
+        float2 s2 = (float2)(0.0f);
+        float2 s3 = (float2)(0.0f);
+        for (uint s = 0u; s < k_top; s++) {
+            float g = G_AT(gates, g_base + (ulong)s);
+            ulong off = d_base + (ulong)s * (ulong)out_dim;
+            float2 v0 = pf_mix_ld2(down, off);
+            float2 v1 = pf_mix_ld2(down, off + 32ul);
+            float2 v2 = pf_mix_ld2(down, off + 64ul);
+            float2 v3 = pf_mix_ld2(down, off + 96ul);
+            s0.x = fma(g, v0.x, s0.x);
+            s0.y = fma(g, v0.y, s0.y);
+            s1.x = fma(g, v1.x, s1.x);
+            s1.y = fma(g, v1.y, s1.y);
+            s2.x = fma(g, v2.x, s2.x);
+            s2.y = fma(g, v2.y, s2.y);
+            s3.x = fma(g, v3.x, s3.x);
+            s3.y = fma(g, v3.y, s3.y);
+        }
+        ulong o_base = o_tok + (ulong)col;
+        pf_mix_st2(out, o_base, s0);
+        pf_mix_st2(out, o_base + 32ul, s1);
+        pf_mix_st2(out, o_base + 64ul, s2);
+        pf_mix_st2(out, o_base + 96ul, s3);
+    } else {
+        uint end_c = min(sg_c0 + 128u, out_dim);
+        for (uint col = sg_c0 + lane; col < end_c; col += 16u) {
+            float acc = 0.0f;
+            ulong d_base = d_tok + (ulong)col;
+            for (uint s = 0u; s < k_top; s++) {
+                float g = G_AT(gates, g_base + (ulong)s);
+                float v = A_AT(down, d_base + (ulong)s * (ulong)out_dim);
+                acc = fma(g, v, acc);
+            }
+            O_ST1(out, o_tok + (ulong)col, acc);
+        }
+    }
+}

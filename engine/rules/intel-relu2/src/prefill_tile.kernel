@@ -1,0 +1,608 @@
+// Picked MXFP4 products for prompts, one expert's tile a group.
+
+// A thread owns 32 outputs, local memory holds `x`.
+
+// The sums are those of prefill.kernel, bit for bit.
+
+// P_N adds a second product over hidden rows kept locally.
+
+// With P_LINES its experts have a line for each input.
+
+#define T_ALL __attribute__((opencl_unroll_hint))
+#define T_ROLLED __attribute__((opencl_unroll_hint(1)))
+#define T_OCTS (T_ROWS / 8u)
+#define T_WIDE 32u
+#define T_RUNS (T_K / 128u)
+// Bytes of a row of weights for `K` inputs.
+#define T_LINE(K) ((K) / 32u * 17u)
+// Dwords of 128 inputs.
+#define T_RUN 17u
+// The last run is read twice. It is near.
+#define T_LAST_RUN(K) (((K) / 128u - 1u) * T_RUN)
+#define T_MAD(X, W, S) intel_sub_group_bf16_bf16_matrix_mad_k16(X, W, S)
+#define T_SPLIT(P) as_short8(intel_sub_group_block_read_us8(P))
+
+// One matrix of an expert.
+typedef struct {
+    global const uchar *w;
+    uint n;
+    uint line;
+} Side;
+
+// Two weight rows make a pitch of whole 16 bytes.
+#define T_READ(M, X, Y, Q) intel_sub_group_2d_block_read_transpose_32b_16r8x1c( \
+    (global void *)(M).w, (int)(2u * (M).line), (int)((M).n / 2u), \
+    (int)(2u * (M).line), (int2)((int)(X), (int)(Y)), Q)
+
+// Dwords 0 to 7 for even and odd outputs.
+static inline void tile_low(Side m, uint col, uint at, uint *a, uint *b) {
+    T_READ(m, at, col / 2u, a);
+    T_READ(m, at + m.line / 4u, col / 2u, b);
+}
+
+// Dwords 8 to 16.
+static inline void tile_high(Side m, uint col, uint at, uint *a, uint *b) {
+    uint lane = get_sub_group_local_id();
+    global const uint *q = (global const uint *)(m.w + (ulong)(col + 2u * lane) * m.line);
+    T_READ(m, at + 8u, col / 2u, a + 8);
+    T_READ(m, at + m.line / 4u + 8u, col / 2u, b + 8);
+    a[16] = q[at + 16u];
+    b[16] = q[at + m.line / 4u + 16u];
+}
+
+// Eight pairs of weights by register moves.
+
+// `F` takes pair `T`, dword `D`, byte `Q`.
+#define BYTES_0(F) \
+    F(0, 0, 0) F(1, 0, 1) F(2, 0, 2) F(3, 0, 3) FIRST_FOUR \
+    F(0, 1, 0) F(1, 1, 1) F(2, 1, 2) F(3, 1, 3) LAST_FOUR
+#define BYTES_1(F) \
+    F(0, 0, 1) F(1, 0, 2) F(2, 0, 3) F(3, 1, 0) FIRST_FOUR \
+    F(0, 1, 1) F(1, 1, 2) F(2, 1, 3) F(3, 2, 0) LAST_FOUR
+#define BYTES_2(F) \
+    F(0, 0, 2) F(1, 0, 3) F(2, 1, 0) F(3, 1, 1) FIRST_FOUR \
+    F(0, 1, 2) F(1, 1, 3) F(2, 2, 0) F(3, 2, 1) LAST_FOUR
+#define BYTES_3(F) \
+    F(0, 0, 3) F(1, 1, 0) F(2, 1, 1) F(3, 1, 2) FIRST_FOUR \
+    F(0, 1, 3) F(1, 2, 0) F(2, 2, 1) F(3, 2, 2) LAST_FOUR
+// Four places become the first or the last four pairs.
+#define FIRST_FOUR MOVE_MASKS MOVE_PUT(0, 0) MOVE_PUT(1, 1) MOVE_PUT(2, 2) MOVE_PUT(3, 3)
+#define LAST_FOUR MOVE_MASKS MOVE_PUT(0, 4) MOVE_PUT(1, 5) MOVE_PUT(2, 6) MOVE_PUT(3, 7)
+
+#ifdef EMULATED
+// A host follows the lists one output at a time.
+#define MOVE_BYTE(T, D, Q) \
+    low[T] = (uint)((int)(up[D] << (24u - 8u * Q)) >> 24) << 18; \
+    high[T] = (uint)((int)(raw[D] << (24u - 8u * Q)) >> 24) << 18;
+#define MOVE_MASKS \
+    for (uint i = 0u; i < 4u; i++) { \
+        low[i] &= 0x81c00000u; \
+        high[i] &= 0x81c00000u; \
+    }
+#define MOVE_PUT(T, P) \
+    ((uint *)&v)[P] = as_uint(as_float(low[T]) * 0x1p126f) >> 16u \
+        | as_uint(as_float(high[T]) * 0x1p126f);
+#define MOVED(BYTES) do { uint low[4], high[4]; BYTES(MOVE_BYTE) } while (0)
+#else
+#define MOVE_TEMP(T) \
+    ".decl DL" #T " v_type=G type=d num_elts=16 align=GRF\n" \
+    ".decl DH" #T " v_type=G type=d num_elts=16 align=GRF\n" \
+    ".decl FL" #T " v_type=G type=f num_elts=16 align=GRF alias=<DL" #T ", 0>\n" \
+    ".decl FH" #T " v_type=G type=f num_elts=16 align=GRF alias=<DH" #T ", 0>\n"
+#define MOVE_FROM(D, U, R) \
+    ".decl U" #D " v_type=G type=b num_elts=64 align=GRF alias=<%" #U ", 0>\n" \
+    ".decl R" #D " v_type=G type=b num_elts=64 align=GRF alias=<%" #R ", 0>\n"
+#define MOVE_BYTE(T, D, Q) \
+    "shl (M1_NM, 16) DL" #T "(0,0)<1> U" #D "(0," #Q ")<4;1,0> 0x12:d\n" \
+    "shl (M1_NM, 16) DH" #T "(0,0)<1> R" #D "(0," #Q ")<4;1,0> 0x12:d\n"
+#define MOVE_MASK(T) \
+    "and (M1_NM, 16) DL" #T "(0,0)<1> DL" #T "(0,0)<1;1,0> 0x81C00000:d\n" \
+    "and (M1_NM, 16) DH" #T "(0,0)<1> DH" #T "(0,0)<1;1,0> 0x81C00000:d\n"
+// Times 2^126, straight into the halves of pair `P`.
+#define MOVE_PUT(T, P) \
+    "mul (M1_NM, 16) BF(" #P ",0)<2> FL" #T "(0,0)<1;1,0> 0x7E800000:f\n" \
+    "mul (M1_NM, 16) BF(" #P ",1)<2> FH" #T "(0,0)<1;1,0> 0x7E800000:f\n"
+#define MOVE_MASKS MOVE_MASK(0) MOVE_MASK(1) MOVE_MASK(2) MOVE_MASK(3)
+#define MOVED(BYTES) __asm__("{\n" \
+    ".decl BF v_type=G type=bf num_elts=256 align=GRF alias=<%0, 0>\n" \
+    MOVE_FROM(0, 1, 4) MOVE_FROM(1, 2, 5) MOVE_FROM(2, 3, 6) \
+    MOVE_TEMP(0) MOVE_TEMP(1) MOVE_TEMP(2) MOVE_TEMP(3) \
+    BYTES(MOVE_BYTE) "}\n" \
+    : "=rw"(v) : "rw"(up[0]), "rw"(up[1]), "rw"(up[2]), "rw"(raw[0]), "rw"(raw[1]), "rw"(raw[2]))
+#endif
+
+static inline int8 tile_pairs(const uint *q, uint at) {
+    int8 v;
+    // Byte 0 of a dword needs no third one.
+    uint next = at % 4u != 0u ? 2u : 1u;
+    uint raw[3] = {q[at / 4u], q[at / 4u + 1u], q[at / 4u + next]};
+    // The low nibbles as high ones.
+    uint up[3] = {raw[0] << 4u, raw[1] << 4u, raw[2] << 4u};
+    if (at % 4u == 0u) {
+        MOVED(BYTES_0);
+    } else if (at % 4u == 1u) {
+        MOVED(BYTES_1);
+    } else if (at % 4u == 2u) {
+        MOVED(BYTES_2);
+    } else {
+        MOVED(BYTES_3);
+    }
+    return v;
+}
+
+static inline float tile_scale(const uint *q, uint at) {
+    return mx4_e8m0(q[at / 4u] >> (at % 4u * 8u));
+}
+
+static inline float8 tile_add(float8 p, float c, float8 a) {
+    return (float8)(
+        fma(p.s0, c, a.s0), fma(p.s1, c, a.s1),
+        fma(p.s2, c, a.s2), fma(p.s3, c, a.s3),
+        fma(p.s4, c, a.s4), fma(p.s5, c, a.s5),
+        fma(p.s6, c, a.s6), fma(p.s7, c, a.s7));
+}
+
+// Output row of tile row `r`, equal in all lanes.
+static inline uint tile_row(const uint *own, uint r) {
+    uint v = own[0];
+    T_ALL for (uint i = 1u; i < T_ROWS / 16u; i++) {
+        v = r / 16u == i ? own[i] : v;
+    }
+    return sub_group_broadcast(v, r % 16u);
+}
+
+// Inputs of the tile's row `r` from run `run` on.
+#define T_FROM(R, RUN) (x + (ulong)(tile_row(own, R) / T_REPEAT) * T_K + 128u * (RUN))
+
+// Asks for 128 inputs of eight rows.
+static inline void tile_ask(global const ushort *x, const uint *own, uint oct, uint run) {
+    T_ALL for (uint i = 0u; i < 8u; i++) {
+        intel_sub_group_block_prefetch_us8(T_FROM(8u * oct + i, run));
+    }
+}
+
+// Copies 128 inputs of eight rows into pairs for DPAS.
+static inline void tile_stage(
+    global const ushort *x, const uint *own, uint oct, uint run, local ushort *xs) {
+    ushort8 r[8];
+    T_ALL for (uint i = 0u; i < 8u; i++) {
+        r[i] = intel_sub_group_block_read_us8(T_FROM(8u * oct + i, run));
+    }
+    T_ALL for (uint g = 0u; g < 8u; g++) {
+        ushort8 v;
+        T_ALL for (uint i = 0u; i < 8u; i++) {
+            ((ushort *)&v)[i] = ((const ushort *)&r[i])[g];
+        }
+        intel_sub_group_block_write_us8(xs + (oct * T_K / 16u + 8u * run + g) * 128u, v);
+    }
+}
+
+#ifdef EMULATED
+#define T_ROUND(S) f2bf(S)
+#else
+// The chip rounds every number as f2bf does.
+#define T_ROUND(S) intel_convert_bfloat16_as_ushort(S)
+#endif
+
+#ifdef T_TABLE
+// Mid values below T_LEAST pass the clamp unchanged.
+#define T_CELLS (T_MOST - T_LEAST + 1u)
+#ifdef P_LINES
+// Hidden values are large by what the codes are small.
+#define T_CELL(V) f2bf((V) * P_LIFT)
+#else
+#define T_CELL(V) f2bf(V)
+#endif
+
+// Epilogue of a sum with a BF16 mid value.
+static inline uint tile_finish(float s, local const ushort *done) {
+    // With its sign a zero below zero is small too.
+    uint m = (uint)(int)(short)T_ROUND(fmax(s, 0.0f));
+    float r = as_float(m << 16u);
+    uint big = done[min(max(m, T_LEAST), T_MOST) - T_LEAST];
+#ifdef P_LINES
+    uint small = T_ROUND(r * (r * P_LIFT));
+#else
+    uint small = T_ROUND(r * r);
+#endif
+    // No branch, so the reads of eight rows overlap.
+    uint low = (uint)((int)(m - T_LEAST) >> 31);
+    return big ^ ((big ^ small) & low);
+}
+#define T_DONE(S) tile_finish(S, done)
+#else
+#define T_DONE(S) (uint)T_ROUND(mx4_finish(S))
+#endif
+
+// Adds a block of 32 inputs to all rows' sums.
+static inline void tile_block(
+    uint k, uint octs, local const ushort *xp, short8 n0, short8 n1, const int8 *w,
+    float ca, float cb, float8 *sa, float8 *sb) {
+    T_ALL for (uint q = 0u; q < T_OCTS; q++) {
+        if (q < octs) {
+            short8 x0 = n0, x1 = n1;
+            if (q + 1u < T_OCTS) {
+                n0 = T_SPLIT(xp + (q + 1u) * k * 8u);
+                n1 = T_SPLIT(xp + (q + 1u) * k * 8u + 128u);
+            }
+            float8 pa = T_MAD(x1, w[1], T_MAD(x0, w[0], (float8)(0.0f)));
+            float8 pb = T_MAD(x1, w[3], T_MAD(x0, w[2], (float8)(0.0f)));
+            sa[q] = tile_add(pa, ca, sa[q]);
+            sb[q] = tile_add(pb, cb, sb[q]);
+        }
+    }
+}
+
+#ifdef P_LINES
+// How a thread reads its part of an expert's lines.
+typedef struct {
+    global const uchar *codes;
+    global const uint *scales;
+    uint x;
+} Lines;
+
+#ifdef EMULATED
+// Two inputs' words side by side, packed for the chip.
+static inline uint8 line_codes(global const uchar *w, uint x, uint y) {
+    uint lane = get_sub_group_local_id();
+    const uchar *q = host_2d(w, P_N / 2u, P_K, P_N / 2u, 2u * x, y, 16, 32);
+    uint8 v;
+    for (uint i = 0u; i < 8u; i++) {
+        const ushort *at = (const ushort *)(q + (2u * i + lane / 8u) * P_N) + lane % 8u;
+        ((uint *)&v)[i] = (uint)at[0] | (uint)at[P_N / 4u] << 16u;
+    }
+    return v;
+}
+static inline int8 line_pairs(const uint *q, short2 shift) {
+    uint lane = get_sub_group_local_id();
+    int8 v;
+    for (uint p = 0u; p < 8u; p++) {
+        uint d = intel_sub_group_shuffle(q[p / 2u], p % 2u * 8u + lane % 8u);
+        d = as_uint(as_short2(d) << (lane < 8u ? shift.x : shift.y));
+        ((int *)&v)[p] = as_int((as_short2(d) >> (short)6) & (short2)((short)0x81c0));
+    }
+    return v;
+}
+#else
+#if P_NEAR
+#define LINE_LEVELS ".ca.ca"
+#else
+#define LINE_LEVELS ".uc.ca"
+#endif
+// Sixteen bytes of 32 lines in one message.
+static inline uint8 line_codes(global const uchar *w, uint x, uint y) {
+    uint8 v;
+    __asm__("lsc_load_block2d.ugm" LINE_LEVELS
+        " (M1_NM, 1) %0:d16.8x32nt flat[%1,%2,%3,%4,%5,%6]\n"
+        : "=rw"(v)
+        : "rw"(w), "rw"(P_N / 2u - 1u), "rw"(P_K - 1u), "rw"(P_N / 2u - 1u), "rw"(x), "rw"(y));
+    return v;
+}
+#define LINE_ONE(P, R, AT) \
+    "shl (M1_NM, 32) A(" #P ",0)<1> R" #R "(0," #AT ")<0;16,1> %5(0,0)<1;1,0>\n" \
+    "asr (M1_NM, 32) A(" #P ",0)<1> A(" #P ",0)<1;1,0> 0x6:w\n" \
+    "and (M1_NM, 32) A(" #P ",0)<1> A(" #P ",0)<1;1,0> 0x81c0:w\n"
+#define LINE_FROM(R, N) \
+    ".decl R" #R " v_type=G type=w num_elts=32 align=GRF alias=<%" #N ", 0>\n"
+// Eight pairs of inputs, small by 2^126.
+static inline int8 line_pairs(const uint *q, short2 shift) {
+    int8 v;
+    __asm__("{\n"
+        ".decl A v_type=G type=w num_elts=256 align=GRF alias=<%0, 0>\n"
+        LINE_FROM(0, 1) LINE_FROM(1, 2) LINE_FROM(2, 3) LINE_FROM(3, 4)
+        LINE_ONE(0, 0, 0) LINE_ONE(1, 0, 16) LINE_ONE(2, 1, 0) LINE_ONE(3, 1, 16)
+        LINE_ONE(4, 2, 0) LINE_ONE(5, 2, 16) LINE_ONE(6, 3, 0) LINE_ONE(7, 3, 16) "}\n"
+        : "=rw"(v) : "rw"(q[0]), "rw"(q[1]), "rw"(q[2]), "rw"(q[3]), "rw"(shift));
+    return v;
+}
+#endif
+
+// Codes and scales of block `r`, in place of `up`.
+#define LINE_RAW(R) (((R) % 2u != 0u ? b : a) + (R) % 4u / 2u * 8u)
+#define LINE_SCALE(R) ((R) % 2u != 0u ? b : a)[17u - (R) % 4u / 2u]
+
+// Blocks `r` and `r + 1`, to be used later.
+static inline void line_two(Lines m, uint r, uint *a, uint *b) {
+    T_ALL for (uint i = 0u; i < 2u; i++) {
+        uint8 v = line_codes(m.codes, m.x, 32u * (r + i));
+        uint *q = LINE_RAW(r + i);
+        T_ALL for (uint d = 0u; d < 8u; d++) {
+            q[d] = ((const uint *)&v)[d];
+        }
+        LINE_SCALE(r + i) = m.scales[(r + i) * (P_N / 4u)];
+    }
+}
+// Behind the last run come the first four line blocks.
+#define T_RAW (T_RUN + 1u)
+#define T_BEHIND , Lines lines
+#define T_SOON(J) if (!more) { line_two(lines, (J) - 1u, a, b); } else
+#else
+#define T_RAW T_RUN
+#define T_BEHIND
+#define T_SOON(J)
+#endif
+
+// Sums over `k` inputs. Their first run is under way.
+static inline void tile_sums(
+    Side m, uint col, uint k, Side then, uint next, uint start, uint octs, local const ushort *xs,
+    uint *a, uint *b, float8 *sa, float8 *sb T_BEHIND) {
+    T_ALL for (uint q = 0u; q < T_OCTS; q++) {
+        sa[q] = (float8)(0.0f);
+        sb[q] = (float8)(0.0f);
+    }
+    uint runs = k / 128u;
+    T_ROLLED for (uint s = 0u; s < runs; s++) {
+        bool more = s + 1u < runs;
+        // Behind the last run comes `then` from `start` on.
+        Side f;
+        f.w = more ? m.w : then.w;
+        f.n = more ? m.n : then.n;
+        f.line = more ? m.line : then.line;
+        uint at = more ? (s + 1u) * T_RUN : start;
+        uint to = more ? col : next;
+        T_ALL for (uint j = 0u; j < 4u; j++) {
+            uint c = 17u * j;
+            // Inputs of eight rows come in while others are used.
+            local const ushort *xp = xs + (8u * s + 2u * j) * 128u;
+            short8 n0 = T_SPLIT(xp), n1 = T_SPLIT(xp + 128u);
+            float ca = tile_scale(a, c), cb = tile_scale(b, c);
+            int8 w[4] = {
+                tile_pairs(a, c + 1u), tile_pairs(a, c + 9u),
+                tile_pairs(b, c + 1u), tile_pairs(b, c + 9u)};
+            // The next run comes in once its registers are free.
+            if (j == 1u) {
+                T_SOON(j) {
+                    tile_low(f, to, at, a, b);
+                }
+            }
+            if (j == 3u) {
+                T_SOON(j) {
+                    tile_high(f, to, at, a, b);
+                }
+            }
+            tile_block(k, octs, xp, n0, n1, w, ca, cb, sa, sb);
+        }
+    }
+}
+
+// Values of both outputs of a lane, for eight rows.
+#define T_BOTH(V, DONE) T_ALL for (uint i = 0u; i < 8u; i++) { \
+    (V)[i] = DONE(((const float *)&sa[q])[i]) | (DONE(((const float *)&sb[q])[i]) << 16u); \
+}
+
+#ifdef P_N
+#define T_OUT P_N
+#ifdef P_LINES
+// Codes and hidden values are scaled, sums are not.
+#define T_LAST(S) (uint)T_ROUND((S) * P_DROP)
+#else
+#define T_LAST(S) (uint)T_ROUND(S)
+#endif
+
+// Eight rows of 32 values as two blocks of 16.
+#ifndef EMULATED
+#define T_HALF(I, R, C) \
+    "mov (M1_NM, 16) L(" #R "," #C ")<1> V(" #I ",0)<1;1,0>\n" \
+    "mov (M1_NM, 16) H(" #R "," #C ")<1> V(" #I ",16)<1;1,0>\n"
+#define T_HALVES(LOW, HIGH, ROWS) __asm__("{\n" \
+    ".decl L v_type=G type=uw num_elts=128 align=GRF alias=<%0, 0>\n" \
+    ".decl H v_type=G type=uw num_elts=128 align=GRF alias=<%1, 0>\n" \
+    ".decl V v_type=G type=uw num_elts=256 align=GRF alias=<%2, 0>\n" \
+    T_HALF(0, 0, 0) T_HALF(1, 0, 16) T_HALF(2, 1, 0) T_HALF(3, 1, 16) \
+    T_HALF(4, 2, 0) T_HALF(5, 2, 16) T_HALF(6, 3, 0) T_HALF(7, 3, 16) "}\n" \
+    : "=rw"(LOW), "=rw"(HIGH) : "rw"(ROWS))
+#else
+#define T_HALF(OUT, FROM, ROWS) T_ALL for (uint i = 0u; i < 8u; i++) { \
+    uint lane = get_sub_group_local_id(); \
+    uint d = intel_sub_group_shuffle(((const uint *)&ROWS)[i], FROM + lane / 2u); \
+    ((ushort *)&OUT)[i] = (ushort)(d >> (16u * (lane & 1u))); \
+}
+#define T_HALVES(LOW, HIGH, ROWS) T_HALF(LOW, 0u, ROWS) T_HALF(HIGH, 8u, ROWS)
+#endif
+
+// The finished rows take the place of the inputs.
+static inline void tile_keep(
+    const float8 *sa, const float8 *sb, uint octs, local const ushort *done, local ushort *xs) {
+    uint sg = get_sub_group_id();
+    uint v[T_ROWS];
+    T_ALL for (uint q = 0u; q < T_OCTS; q++) {
+        if (q < octs) {
+            T_BOTH(v + 8u * q, T_DONE)
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    T_ALL for (uint q = 0u; q < T_OCTS; q++) {
+        if (q < octs) {
+            uint8 rows = as_uint8(vload8(q, (const int *)v));
+            ushort8 low, high;
+            T_HALVES(low, high, rows);
+            local ushort *to = xs + (q * P_K / 16u + 2u * sg) * 128u;
+            intel_sub_group_block_write_us8(to, low);
+            intel_sub_group_block_write_us8(to + 128u, high);
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+}
+
+#ifdef P_LINES
+// Sums over lines. Their first run is under way.
+static inline void line_sums(
+    Lines m, uint octs, local const ushort *xs, uint *a, uint *b, float8 *sa, float8 *sb) {
+    T_ALL for (uint q = 0u; q < T_OCTS; q++) {
+        sa[q] = (float8)(0.0f);
+        sb[q] = (float8)(0.0f);
+    }
+    // Lanes 8 to 15 have the next 16 outputs.
+    uint next = get_sub_group_local_id() / 8u * 8u;
+    uint blocks = P_K / 32u;
+    T_ROLLED for (uint s = 0u; s < blocks; s += 4u) {
+        T_ALL for (uint j = 0u; j < 4u; j++) {
+            local const ushort *xp = xs + (s + j) * 256u;
+            short8 n0 = T_SPLIT(xp), n1 = T_SPLIT(xp + 128u);
+            const uint *q = LINE_RAW(j);
+            uint scale = LINE_SCALE(j) >> next;
+            float ca = mx4_e8m0(scale), cb = mx4_e8m0(scale >> 16u);
+            short2 low = (short2)((short)12, (short)8), high = (short2)((short)4, (short)0);
+            int8 w[4] = {
+                line_pairs(q, low), line_pairs(q + 4, low),
+                line_pairs(q, high), line_pairs(q + 4, high)};
+            // Two blocks come in once their registers are free.
+            if (j % 2u == 1u && s + 4u < blocks) {
+                line_two(m, s + 3u + j, a, b);
+            }
+            tile_block(P_K, octs, xp, n0, n1, w, ca, cb, sa, sb);
+        }
+    }
+}
+
+// Eight rows of a lane's output, two in a word.
+static inline uint4 line_rows(const float8 *sum) {
+    const float *s = (const float *)sum;
+    uint4 v;
+    T_ALL for (uint i = 0u; i < 4u; i++) {
+        ((uint *)&v)[i] = T_LAST(s[2u * i]) | (T_LAST(s[2u * i + 1u]) << 16u);
+    }
+    return v;
+}
+#endif
+#else
+#define T_OUT T_N
+#define T_LAST(S) T_DONE(S)
+#endif
+
+#define T_STORE(R, V) intel_sub_group_block_write( \
+    (global uint *)(out + (ulong)tile_row(own, R) * T_OUT + col), V)
+
+__attribute__((annotate("num-thread-per-eu 4")))
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(16 * T_THREADS, 1, 1)))
+kernel void T_ENTRY(
+    global const ushort *x,
+    global const uchar *w,
+#ifdef P_N
+    global const uchar *then_w,
+#endif
+    global const uint *meta,
+    global ushort *out,
+    uint max_tiles) {
+    // Block reads want whole blocks of 256 bytes.
+    local ushort xs[T_SPACE] __attribute__((aligned(256)));
+    // The table of the epilogue lies behind the inputs.
+    local ushort *done = xs + T_ROWS * T_K;
+    uint tile = get_group_id(1);
+    uint tiles = meta[0];
+    uint e = meta[1u + 3u * tile];
+    uint from = meta[2u + 3u * tile];
+    uint nr = meta[3u + 3u * tile];
+    if (tile >= tiles || nr == 0u) {
+        return;
+    }
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    uint col = (get_group_id(0) * T_THREADS + sg) * T_WIDE;
+    bool last = col < T_OUT;
+    global const uint *order = meta + 1u + 3u * max_tiles + from;
+    uint own[T_ROWS / 16u];
+    T_ALL for (uint i = 0u; i < T_ROWS / 16u; i++) {
+        own[i] = order[min(16u * i + lane, nr - 1u)];
+    }
+    if (e >= T_COUNT) {
+        T_ROLLED for (uint r = 0u; r < nr && last; r++) {
+            T_STORE(r, 0u);
+        }
+        return;
+    }
+
+    Side up;
+    up.w = w + ((ulong)e * T_STRIDE + T_OFFSET) * T_LINE(T_K);
+    up.n = T_N;
+    up.line = T_LINE(T_K);
+    uint a[T_RAW], b[T_RAW];
+    tile_low(up, col, 0u, a, b);
+    tile_high(up, col, 0u, a, b);
+
+    uint octs = (nr + 7u) / 8u;
+    T_ROLLED for (uint u = sg; u < octs * T_RUNS; u += T_THREADS) {
+        tile_ask(x, own, u / T_RUNS, u % T_RUNS);
+    }
+#ifdef T_TABLE
+    T_ROLLED for (uint i = 16u * sg + lane; i < T_CELLS; i += 16u * T_THREADS) {
+        done[i] = T_CELL(mx4_finish(bf2f((ushort)(T_LEAST + i))));
+    }
+#endif
+    T_ROLLED for (uint u = sg; u < octs * T_RUNS; u += T_THREADS) {
+        tile_stage(x, own, u / T_RUNS, u % T_RUNS, xs);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float8 sa[T_OCTS], sb[T_OCTS];
+#ifdef P_LINES
+    // Threads without outputs here read any legal place.
+    uint mine = last ? col : 0u;
+    // Four threads share 128 outputs, neighbours are 64 apart.
+    uint four = mine / 32u % 4u;
+    uint upper = lane % 2u, step = 4u * four + lane % 8u / 2u;
+    Lines lines;
+    lines.codes = then_w + (ulong)e * T_LINE(P_K) * P_N;
+    lines.x = mine / 128u * 32u + 8u * four;
+    lines.scales = (global const uint *)(lines.codes + P_K / 2u * P_N)
+        + mine / 128u * 32u + 16u * upper + step;
+    tile_sums(up, col, T_K, up, col, 0u, octs, xs, a, b, sa, sb, lines);
+    tile_keep(sa, sb, octs, done, xs);
+    if (last) {
+        line_sums(lines, octs, xs, a, b, sa, sb);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    // Outputs meet their neighbours where the inputs were.
+    local uint4 *spots = (local uint4 *)xs;
+    uint first = mine / 128u * 128u + 64u * upper + lane / 8u * 16u + step;
+    T_ALL for (uint q = 0u; q < T_OCTS; q++) {
+        if (last && q < octs) {
+            spots[q * P_N + first] = line_rows(sa + q);
+            spots[q * P_N + first + 32u] = line_rows(sb + q);
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    T_ALL for (uint q = 0u; q < T_OCTS; q++) {
+        if (last && q < octs) {
+            uint4 low = spots[q * P_N + col + lane];
+            uint4 high = spots[q * P_N + col + lane + 16u];
+            T_ALL for (uint i = 0u; i < 8u; i++) {
+                if (8u * q + i < nr) {
+                    ushort2 v = (ushort2)(((const ushort *)&low)[i], ((const ushort *)&high)[i]);
+                    intel_sub_group_block_write_us2(
+                        out + (ulong)tile_row(own, 8u * q + i) * T_OUT + col, v);
+                }
+            }
+        }
+    }
+    return;
+#elif defined(P_N)
+    Side down;
+    down.w = then_w + ((ulong)e * P_STRIDE + P_OFFSET) * T_LINE(P_K);
+    down.n = P_N;
+    down.line = T_LINE(P_K);
+    // Threads without outputs here read any legal place.
+    tile_sums(up, col, T_K, down, last ? col : 0u, 0u, octs, xs, a, b, sa, sb);
+    tile_keep(sa, sb, octs, done, xs);
+    if (!last) {
+        return;
+    }
+    tile_sums(down, col, P_K, down, col, T_LAST_RUN(P_K), octs, xs, a, b, sa, sb);
+#else
+    tile_sums(up, col, T_K, up, col, T_LAST_RUN(T_K), octs, xs, a, b, sa, sb);
+#endif
+#ifndef P_LINES
+    T_ALL for (uint q = 0u; q < T_OCTS; q++) {
+        if (q < octs) {
+            uint v[8];
+            T_BOTH(v, T_LAST)
+            T_ALL for (uint i = 0u; i < 8u; i++) {
+                if (8u * q + i < nr) {
+                    T_STORE(8u * q + i, v[i]);
+                }
+            }
+        }
+    }
+#endif
+}
