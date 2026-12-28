@@ -141,8 +141,24 @@ impl Batch<'_> {
     /// Cuts rows at snapshot points, marks, and bounded-KV boundaries.
     pub(super) fn trim_rows(&self, rows: &mut Vec<Row>) {
         self.split_exact_tail(rows);
+        self.cut_reread(rows);
         self.cut_marks(rows);
         self.cut_bounded(rows);
+    }
+
+    /// Cuts a paused answer apart from its prompt.
+    fn cut_reread(&self, rows: &mut Vec<Row>) {
+        let cut = self.step_cut();
+        if cut.0 == 0 {
+            return;
+        }
+        for s in self.active.iter().filter(|s| s.bulk()) {
+            let end = match s.fed < s.prompt_len {
+                true => s.prompt_len,
+                false => s.fed + tessera_engine_hooks::slot_cut(cut),
+            };
+            tessera_engine_hooks::trim_slot_rows(rows, s.slot, s.fed, Some(end), &[]);
+        }
     }
 
     /// Caps each slot's rows to frame headroom and band cuts.

@@ -1,6 +1,7 @@
 //! Owned attention graphs and their staged weights.
 
 use crate::{Engine, Error};
+use tessera_engine_forward::owned::Ladder;
 use tessera_engine_hooks::rank_wire::{encode_owned_vote, exchange_or_abort, merge_owned_votes};
 use tessera_graph::DimName::{Context, Segments};
 use tessera_lower::{Knobs, Wants, WeightShare};
@@ -33,7 +34,7 @@ impl Engine {
             || self
                 .owned_sync
                 .as_ref()
-                .and_then(|s| s.2.as_ref())
+                .and_then(|s| s.pending.as_ref())
                 .is_some_and(|p| {
                     p.weights
                         .iter()
@@ -53,19 +54,60 @@ impl Engine {
             &[Context, Segments],
             &self.device,
         )?;
-        Ok(self.runner.drop_extra_weights(base)?)
+        let mut base = base.clone();
+        let at = (&self.graph, &self.device);
+        self.unembed.hold_weights(&mut base, at, &mut self.plans)?;
+        Ok(self.runner.drop_extra_weights(&base)?)
     }
 
     /// Declines deferred staging if weights load before `ready()`.
     pub(crate) fn cancel_pending_stage(&mut self) {
-        if let Some((owned_fb, split_fb, pending, host_need)) = self.owned_sync.as_mut()
-            && pending.take().is_some()
-        {
-            self.used_attn = false;
-            self.owned = owned_fb.take();
-            self.split_owned = split_fb.take();
-            *host_need = 0;
-            self.plans.clear();
+        let waits = |l: &&mut Ladder| l.pending.is_some();
+        let Some(ladder) = self.owned_sync.as_mut().filter(waits) else {
+            return;
+        };
+        let last = ladder.lower.drain(..).next_back();
+        (ladder.pending, ladder.host_need, ladder.ways) = (None, 0, 0);
+        (self.whole, self.owned, self.split_owned) =
+            last.map_or((None, None, None), |r| (r.whole, r.owned, r.split_owned));
+        self.plans.clear();
+    }
+
+    /// Falls to the form with `level` forms below it.
+    fn fall(&mut self, ladder: &mut Ladder, level: usize) -> Result<(), Error> {
+        let steps = ladder.lower.len().saturating_sub(level);
+        let Some(rung) = ladder.lower.drain(..steps).next_back() else {
+            return Ok(());
+        };
+        ladder.pending = rung.pending;
+        (self.whole, self.owned, self.split_owned) = (rung.whole, rung.owned, rung.split_owned);
+        self.plans.clear();
+        match self.runner.base().extra_weights.is_empty() {
+            true => Ok(()),
+            false => self.drop_staged_weights(),
+        }
+    }
+
+    /// Stages the whole weights of `ladder`. Gives each rank's success.
+    fn stage_together(&mut self, ladder: &mut Ladder) -> Result<Vec<bool>, Error> {
+        let mut fatal = None;
+        let staged = ladder.pending.take().map(|p| self.runner.stage_weights(&p));
+        let status = match staged {
+            None | Some(Ok(())) => 1u8,
+            Some(Err(tessera_run::Error::OverBudget { .. } | tessera_run::Error::Gpu(_))) => 0,
+            Some(Err(e)) => {
+                fatal = Some(e.into());
+                2
+            }
+        };
+        let said = self.exchange(&[status])?;
+        if let Some(err) = fatal {
+            return Err(err);
+        }
+        let said: Vec<_> = said.iter().map(|v| v.first().copied()).collect();
+        match said.contains(&Some(2)) {
+            true => Err(torn("peer failed staging")),
+            false => Ok(said.iter().map(|v| *v == Some(1)).collect()),
         }
     }
 
@@ -76,69 +118,51 @@ impl Engine {
     }
 
     fn sync_owned_attn_inner(&mut self) -> Result<(), Error> {
-        let Some((owned_fb, split_fb, pending, host_need)) = self.owned_sync.take() else {
+        let Some(mut ladder) = self.owned_sync.take() else {
             return Ok(());
         };
         self.check_control()?;
         let Some(control) = self.control.as_mut() else {
             return Ok(());
         };
-        let min = self.owned.as_ref().map_or(0, |v| v.min);
+        let (min, lead) = (
+            self.owned.as_ref().map_or(0, |v| v.min),
+            control.rank() == 0,
+        );
         let host = sizer::host_id();
-        let msg = encode_owned_vote(self.used_attn, min, host, host_need);
+        let msg = encode_owned_vote(ladder.lower.len(), min, host, ladder.host_need);
         let votes = exchange_or_abort(&mut **control, &msg)?;
-        let (mut all_attn, agreed_min, any_shared, fit) = merge_owned_votes(&votes, host);
-        if all_attn && any_shared {
-            all_attn = self.all_ok(fit)?;
+        let (mut level, agreed_min, any_shared, fit) = merge_owned_votes(&votes, host);
+        let least = |v: &Vec<u8>| v.first().is_none_or(|&l| usize::from(l) == level);
+        let mut short = votes.iter().position(least);
+        if level > 0 && any_shared && !self.all_ok(fit)? {
+            level = 0;
         }
-        let fail = |why| {
-            Error::from(tessera_run::Error::fatal(
-                why,
-                tessera_run::Error::Inconsistent,
-            ))
-        };
-        let (mut drop_staged, mut any_drop) = (false, false);
-        if all_attn {
-            let mut fatal = None;
-            let status = match pending.map(|p| self.runner.stage_weights(&p)) {
-                None | Some(Ok(())) => 1u8,
-                Some(Err(tessera_run::Error::OverBudget { .. } | tessera_run::Error::Gpu(_))) => 0,
-                Some(Err(e)) => {
-                    fatal = Some(e.into());
-                    2
-                }
+        self.fall(&mut ladder, level)?;
+        while level > 0 {
+            let held = self.stage_together(&mut ladder)?;
+            let Some(rank) = held.iter().position(|ok| !ok) else {
+                break;
             };
-            let ok = self.exchange(&[status])?;
-            if let Some(err) = fatal {
-                return Err(err);
-            }
-            if ok.iter().any(|v| v.first().copied() == Some(2)) {
-                return Err(fail("peer failed staging"));
-            }
-            all_attn = ok.iter().all(|v| v.first().copied() == Some(1));
-            any_drop = !all_attn && ok.iter().any(|v| v.first().copied() == Some(1));
-            drop_staged = !all_attn && !self.runner.base().extra_weights.is_empty();
-        } else if self.used_attn {
-            drop_staged = !self.runner.base().extra_weights.is_empty();
-        }
-        let mut drop_err = None;
-        if self.used_attn && !all_attn {
-            (self.used_attn, self.owned, self.split_owned) = (false, owned_fb, split_fb);
-            self.plans.clear();
-            if drop_staged {
-                drop_err = self.drop_staged_weights().err();
+            (short, level) = (Some(rank), level - 1);
+            let fell = self.fall(&mut ladder, level);
+            if held.contains(&true) {
+                let ok = self.all_ok(fell.is_ok())?;
+                fell?;
+                if !ok {
+                    return Err(torn("peer failed cleanup"));
+                }
+            } else {
+                fell?;
             }
         }
-        if any_drop {
-            let ok = self.all_ok(drop_err.is_none())?;
-            if let Some(err) = drop_err {
-                return Err(err);
-            }
-            if !ok {
-                return Err(fail("peer failed cleanup"));
-            }
-        } else if let Some(err) = drop_err {
-            return Err(err);
+        if lead && agreed_min > 0 && ladder.ways > level.max(1) {
+            let rank = short.unwrap_or(0);
+            let kept = ["no", "only the attention's"][level.min(1)];
+            eprintln!(
+                "tessera: rank {rank} has no room for every weight that long prompts want whole. \
+                 All ranks keep {kept} weights whole, so prompts run slower"
+            );
         }
         if let Some(v) = &mut self.owned
             && v.min != agreed_min
@@ -148,4 +172,8 @@ impl Engine {
         }
         Ok(())
     }
+}
+
+fn torn(why: &str) -> Error {
+    tessera_run::Error::fatal(why, tessera_run::Error::Inconsistent).into()
 }

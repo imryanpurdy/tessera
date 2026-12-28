@@ -2,12 +2,15 @@
 
 use crate::kept::Kept;
 use crate::lanes::Lanes;
+use crate::reads::Own;
 use crate::sample::Sampler;
-use crate::{Allowed, Edit, Engine, Error, Head, Hooks, Row, launch_of};
+use crate::{Allowed, Edit, Engine, Error, Head, Hooks, Row};
+use std::sync::Arc;
 pub(crate) use tessera_engine_forward::probe::{can_queue_commit, tap_fits};
 use tessera_engine_hooks::rank_wire::{FAST_OFF, FAST_ON, NEED_BOTH, byte_votes, decide_plan};
-pub(crate) use tessera_engine_hooks::unembed_meta;
-use tessera_engine_hooks::{Pick, TapsBuf, TapsSlice, VerifyOut, copy_pad_rows, top1_lp};
+use tessera_engine_hooks::{
+    LogitsAsked, Pick, Slicing, TapsBuf, TapsSlice, VerifyOut, copy_pad_rows, top1_lp,
+};
 use tessera_graph::{DimName, Role};
 use tessera_interp::Tensor;
 use tessera_lower::{COMMIT, Slot, Wants};
@@ -215,7 +218,7 @@ impl Engine {
         if self.runner.plan().kept.is_empty()
             && let Some(plan) = &self.kept_plan
         {
-            self.runner.replan(plan)?;
+            self.runner.replan_shared(Arc::clone(plan))?;
         }
         Ok(())
     }
@@ -227,7 +230,11 @@ impl Engine {
         out_slot: Slot,
         logits_slot: Option<Slot>,
         top_k: Option<usize>,
+        own: Option<Own>,
     ) -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
+        if let Some(own) = own {
+            return self.finish_own(rows, (out_slot, own), top_k);
+        }
         let out = (|| -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
             self.runner.submit(self.runner.plan().forward())?;
             if let Some(k) = top_k {
@@ -322,21 +329,6 @@ impl Engine {
             tessera_run::SliceOut::Pending(_) => unreachable!("single slice never suspends"),
         }
     }
-
-    fn can_slice_taps(&mut self, rows: &[Row], wants: Wants, slices: usize) -> bool {
-        let (sizes, _) = launch_of(rows, &[], self.slots, self.context, self.row_bucket_ctx());
-        let dyn_dims = [DimName::Context, DimName::Segments];
-        self.plans
-            .wanting(
-                &self.graph,
-                self.full,
-                wants,
-                &sizes,
-                &dyn_dims,
-                &self.device,
-            )
-            .is_ok_and(|(p, _)| tessera_run::slice::can_plan(p, slices))
-    }
 }
 
 impl Hooks for Engine {
@@ -419,16 +411,16 @@ impl Hooks for Engine {
         self.taps.ok_or(Error::Taps)
     }
     fn draft_vocab_cap(&self) -> Option<usize> {
-        self.draft_vocab_cap
+        self.unembed.cap
+    }
+    fn draft_ids(&self) -> Option<&Arc<[u32]>> {
+        self.unembed.short.as_ref().map(|(_, ids)| ids)
     }
     fn vocab_width(&self) -> Option<usize> {
         self.vocab
     }
     fn fill_ple_tokens(&mut self, tokens: &[u32], filled: usize) -> Result<Option<Tensor>, Error> {
-        let Some(ple) = &mut self.ple else {
-            return Ok(None);
-        };
-        Ok(Some(ple.fill_tokens(tokens, filled)?))
+        self.token_rows(tokens, filled)
     }
     fn pick_hidden_ext(
         &mut self,
@@ -465,7 +457,7 @@ impl Hooks for Engine {
             Ok(())
         });
         self.agree_prep(prep)?;
-        self.finish_unembed(rows, p.filled, p.out_slot, p.logits_slot, p.top_k)
+        self.finish_unembed(rows, p.filled, p.out_slot, p.logits_slot, p.top_k, p.own)
     }
     fn pick_hidden_rows(
         &mut self,
@@ -486,7 +478,10 @@ impl Hooks for Engine {
             Ok(())
         });
         self.agree_prep(prep)?;
-        self.finish_unembed(rows, p.filled, p.out_slot, p.logits_slot, p.top_k)
+        self.finish_unembed(rows, p.filled, p.out_slot, p.logits_slot, p.top_k, p.own)
+    }
+    fn expect_check(&mut self, rows: usize) {
+        self.checks.expect(rows);
     }
     fn moe_shape(&self) -> Option<(usize, usize)> {
         Engine::moe_shape(self)
@@ -496,6 +491,12 @@ impl Hooks for Engine {
     }
     fn set_knobs(&mut self, knobs: &tessera_lower::Knobs) {
         Engine::set_knobs(self, knobs);
+    }
+    fn answer_flusher(&self) -> Option<std::sync::Arc<dyn Fn() + Send + Sync>> {
+        self.runner.base().after_submit.clone()
+    }
+    fn flush_answers(&self) {
+        Engine::flush_answers(self);
     }
     fn rank(&self) -> Option<u32> {
         self.control.as_ref().map(|c| c.rank())
@@ -534,6 +535,7 @@ impl Hooks for Engine {
     fn copy_from(&mut self, dst: Slot, offset: usize, src: u64, bytes: usize) -> Result<(), Error> {
         self.require_synced()?;
         self.invalidate_bias_upload();
+        self.invalidate_allow_ones();
         Ok(self.runner.copy_from(dst, offset, src, bytes)?)
     }
     fn edited(&self, allowed: &[&Allowed], edits: &[&[Edit]]) -> Result<Head, Error> {
@@ -786,6 +788,14 @@ impl Hooks for Engine {
         }
     }
 
+    fn piece_slices(&mut self, rows: usize, by: Slicing) -> Result<usize, Error> {
+        Engine::piece_slices(self, rows, by)
+    }
+
+    fn whole_piece(&mut self, rows: usize, why: &'static str) {
+        Engine::whole_piece(self, rows, why);
+    }
+
     fn start_slice(&mut self, rows: &[Row], slices: usize) -> Result<TapsSlice, Error> {
         self.require_synced()?;
         self.check_rows(rows)?;
@@ -793,29 +803,20 @@ impl Hooks for Engine {
         let wants = Wants::role(&self.graph, self.full, Role::Taps);
         let both = Wants::roles(&self.graph, self.full, &[Role::Tokens, Role::Taps]);
         let last = [rows.len() as u32 - 1];
-        let slices = if self.control.is_some() || self.bounded.is_some() {
-            1
-        } else {
-            slices
-        };
-        let use_slice = slices > 1 && self.can_slice_taps(rows, wants, slices);
-        if !use_slice && self.prefer_head(rows, &last, wants, both, true)? {
+        let slices = self.fit_slices((rows, &[]), wants, slices)?;
+        if slices <= 1 && self.prefer_head(rows, &last, wants, both, true)? {
             let (_, buf) = self.launch_local(rows, &last, Head::Full(None), true, false)?;
             return Ok(TapsSlice::Done(buf.expect("taps were asked for")));
         }
-        let s = if use_slice { slices } else { 1 };
         self.bounded_local_begin(rows, false)?;
-        match self.run_sliced(rows, &[], Head::Full(None), wants, (false, false), s, None)? {
+        match self.start_piece((rows, &[]), wants, slices, false)? {
             tessera_run::SliceOut::Done(outputs) => {
                 self.bounded_local_end(rows, false);
                 let buf = self.taps_buf(outputs[0], rows.len(), width)?;
                 self.report();
                 Ok(TapsSlice::Done(buf))
             }
-            tessera_run::SliceOut::Pending(mut state) => {
-                state.set_epoch(self.pool_gen);
-                Ok(TapsSlice::Pending(state))
-            }
+            tessera_run::SliceOut::Pending(state) => Ok(TapsSlice::Pending(state)),
         }
     }
 
@@ -825,21 +826,8 @@ impl Hooks for Engine {
         rows: usize,
         finish: bool,
     ) -> Result<Option<TapsBuf>, Error> {
-        self.require_synced()?;
-        if state.epoch() != self.pool_gen {
-            return Err(Error::Run(tessera_run::Error::Sizing));
-        }
         let width = self.taps.ok_or(Error::Taps)?;
-        let prep = (|| -> Result<Option<Vec<Slot>>, Error> {
-            self.runner.replan(state.plan())?;
-            self.upload_tables((state.plan().table, state.plan().index_table))?;
-            Ok(tessera_run::slice::next_slice(
-                &mut *self.runner,
-                state,
-                finish,
-            )?)
-        })();
-        let Some(outputs) = self.agree_prep(prep)? else {
+        let Some(outputs) = self.next_piece(state, rows, finish)? else {
             return Ok(None);
         };
         let buf = self.taps_buf(outputs[0], rows, width)?;
@@ -855,7 +843,7 @@ impl Hooks for Engine {
         rows: &[Row],
         picks: &[Pick],
     ) -> Result<(VerifyOut, TapsBuf), Error> {
-        self.verify_picks(rows, picks, None)
+        self.checked(rows, picks, None)
     }
 
     fn verify_rows_on_taps(
@@ -864,7 +852,7 @@ impl Hooks for Engine {
         picks: &[Pick],
         on_taps: Option<tessera_engine_hooks::TapCb<'_>>,
     ) -> Result<(VerifyOut, TapsBuf), Error> {
-        self.verify_picks(rows, picks, on_taps)
+        self.checked(rows, picks, on_taps)
     }
 
     fn vocab(&self) -> Option<usize> {
@@ -904,6 +892,24 @@ impl Hooks for Engine {
         peek: bool,
     ) -> Result<(Vec<f32>, usize, Option<TapsBuf>), Error> {
         self.logits_with(rows, picks, taps, peek, None)
+    }
+
+    fn logits_asked(
+        &mut self,
+        rows: &[Row],
+        picks: &[u32],
+        asks: &[crate::sample::Ask],
+        (taps, peek): (bool, bool),
+    ) -> Result<LogitsAsked, Error> {
+        self.logits_of_asks(rows, picks, asks, (taps, peek))
+    }
+
+    fn row_cut(&mut self) -> Option<&mut dyn tessera_run::RowCut> {
+        self.runner.row_cut()
+    }
+
+    fn runs_ahead(&self) -> bool {
+        self.pieces.running
     }
 
     fn bounded_chunk_cap(&self, slot: u32) -> Option<usize> {

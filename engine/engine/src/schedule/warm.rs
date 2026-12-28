@@ -1,22 +1,29 @@
 //! Builds the kernels of every warm plan at once.
 
-use crate::{Engine, Error, launch_of};
+#[cfg(test)]
+mod test;
+
+use crate::{Engine, Error, Row, anchor, launch_of};
 use std::ops::Range;
 use std::sync::Arc;
 use tessera_engine_forward::probe::{sample_at, sample_segmented};
 use tessera_engine_forward::recipe;
-use tessera_engine_hooks::{EXACT_TAIL_SPLIT, entries::conf_k, row_bucket};
-use tessera_graph::DimName::{self, Context, Rows, Segments};
+use tessera_engine_hooks::{EXACT_TAIL_SPLIT, row_bucket};
+use tessera_graph::DimName::{self, Context, Segments};
 use tessera_graph::Role;
-use tessera_lower::{Plan, Wants};
+use tessera_lower::module::Target;
+use tessera_lower::{PEEK, Plan, Wants};
 use tessera_run::{PlanSpec, wanting_batch};
 
 /// One plan request collected for parallel warm lowering.
+#[derive(Clone)]
 pub(super) struct WarmEntry {
     pub sizes: Vec<(DimName, u64)>,
     pub filled: usize,
     pub wants: Wants,
     pub peek: bool,
+    /// Whether this launch taps apart from its picks.
+    pub apart: bool,
 }
 
 /// Deferred prefill head-vs-headless step count check.
@@ -26,13 +33,72 @@ pub(super) struct HeadCheck {
     pub key: (usize, usize, usize, Wants, Wants, u64),
 }
 
+/// A warm bucket: rows, whether a prompt, and context.
+type Warm = (usize, bool, usize);
+
 /// Maximum plans lowered per parallel prebuild chunk.
 const PREBUILD_BATCH: usize = 32;
+/// Most plans one deep launch adds.
+const DEEP_PLANS: usize = 16;
+
+tessera_lower::knob_table! {
+    kernel "warm" as WarmKnobs;
+    // 1 also warms the first drafted step that ranks split.
+    split_drafts = 0, knob 0..=1;
+    split_drafts = 1, chip "0xe223";
+    // Every context: 1 prompts, 2 rounds too, 3 last rows.
+    deep = 0, knob 0..=3;
+    deep = 2, chip "0xe223";
+}
 
 impl Engine {
     /// Whether prompt rows use 128-row fine buckets above 256.
     pub fn fine_prompt_rows(&self) -> bool {
         self.row_bucket_ctx().fine
+    }
+
+    fn warm_knobs(&self) -> WarmKnobs<'_> {
+        let chip = self.device.platform.arch.as_str();
+        WarmKnobs::at(&self.device.knobs, Target { rows: 0, chip })
+    }
+
+    /// Least rows ranks split, if drafts of `most` reach them.
+    pub fn split_draft_rows(&self, most: usize) -> Option<usize> {
+        let on = self.warm_knobs().split_drafts() != 0;
+        let least = self.owned.as_ref().map_or(0, |v| v.min);
+        (on && least > 0 && least <= most).then_some(least)
+    }
+
+    /// Rows of the widest round that a deep start prepares.
+    pub fn widest_round(&self) -> usize {
+        let most = self.knob_reader()("spec", "round_rows").unwrap_or(0);
+        match self.warm_knobs().deep() > 1 && most > 0 {
+            true => self.launch_bucket(most.max(self.slots)),
+            false => usize::MAX,
+        }
+    }
+
+    /// The plan request of one launch.
+    pub(super) fn warm_entry(
+        &self,
+        sample: &[Row],
+        picks: &[u32],
+        wants: Wants,
+        peek: bool,
+    ) -> WarmEntry {
+        let b = self.row_bucket_ctx();
+        let (mut sizes, [filled, _]) = launch_of(sample, picks, self.slots, self.context, b);
+        let peek = self.stateful && peek;
+        if peek {
+            sizes.push((PEEK, 1));
+        }
+        WarmEntry {
+            sizes,
+            filled,
+            wants,
+            peek,
+            apart: !peek && self.picks_apart((sample.len(), picks.len()), wants),
+        }
     }
 
     /// Max decode verify rows per slot warmed for sub-slot batches.
@@ -51,17 +117,124 @@ impl Engine {
         let period = usize::from(self.recurrent) * self.zigzag_ratio;
         let wide = (prefill && rows == self.chunk(self.prefill_chunk))
             || (self.yoco_tail > 0 && rows == self.launch_bucket(self.yoco_tail))
-            || rows == EXACT_TAIL_SPLIT;
+            || rows == EXACT_TAIL_SPLIT
+            || rows == tessera_engine_hooks::last_rows(self.knob_reader());
         let period_b = !prefill && period > 1 && rows == period;
         let max = self.context;
         recipe::warm_contexts(rows, prefill, context, max, (wide, period_b))
     }
 
+    /// Launches at contexts that `warms` leaves out, shallow first.
+    pub(crate) fn deep_launches(&self, warms: &[Warm]) -> Vec<Warm> {
+        let level = self.warm_knobs().deep();
+        if level == 0 {
+            return Vec::new();
+        }
+        let (b, widest) = (self.row_bucket_ctx(), self.widest_round());
+        let prompts = warms.iter().filter(|w| w.1).map(|w| w.0);
+        let most = prompts.max().unwrap_or(0).min(EXACT_TAIL_SPLIT);
+        // The shortest prompts have no bucket of their own.
+        let mut out = Vec::new();
+        for rows in (2..most).map(|n| b.prompt(n)) {
+            let short = (rows, true, rows);
+            if !warms.contains(&short) && !out.contains(&short) {
+                out.push(short);
+            }
+        }
+        let all = [warms, &out].concat();
+        let deeper = |w: &&Warm| w.1 || (level > 1 && w.0 <= widest);
+        for &(rows, prefill, at) in all.iter().filter(deeper) {
+            let warm = self.warm_contexts(rows, prefill, at);
+            let every = recipe::warm_contexts(rows, prefill, at, self.context, (true, true));
+            let left = every.into_iter().filter(|c| !warm.contains(c));
+            out.extend(left.map(|c| (rows, prefill, c)));
+        }
+        if level > 1 {
+            let last = b.prompt(tessera_engine_hooks::last_rows(self.knob_reader()));
+            let every = self.warm_contexts(last, true, last).into_iter();
+            out.extend(every.map(|c| (last, true, c)));
+        }
+        out.sort_by_key(|w| w.2);
+        out
+    }
+
+    /// Streams of a deep round, and whether some bring drafts.
+    fn deep_rounds(&self, rows: usize) -> Vec<(usize, bool)> {
+        let mut out = Vec::new();
+        if rows <= self.launch_bucket(self.slots) {
+            out.push((self.slots, false));
+        }
+        let each = self.taps.map_or(0, |_| self.warm_per_slot());
+        let mut streams = 1;
+        while streams < self.slots.saturating_mul(2) {
+            let most = self.launch_bucket(streams.saturating_mul(each));
+            // A plan for 8 streams serves 5 to 8.
+            if each > 0 && rows > streams / 2 + 1 && rows <= most {
+                out.push((streams.min(self.slots), true));
+            }
+            streams = streams.saturating_mul(2);
+        }
+        out
+    }
+
+    /// Collects the common plans of one deep launch.
+    fn deep_specs(
+        &self,
+        (rows, prefill, context): Warm,
+        entries: &mut Vec<WarmEntry>,
+        checks: &mut Vec<HeadCheck>,
+    ) {
+        let of = |slots| sample_at(rows, prefill, slots, self.context, context);
+        let (full, logits) = (self.wants_full(), self.wants_logits());
+        let level = self.warm_knobs().deep();
+        if prefill {
+            let (sample, last) = of(1);
+            // A sampled answer picks from its prompt's last rows.
+            let tail = tessera_engine_hooks::last_rows(self.knob_reader());
+            if level > 2 || (level > 1 && rows == self.row_bucket_ctx().prompt(tail)) {
+                entries.push(self.warm_entry(&sample, &last, logits, false));
+            }
+            if context <= rows {
+                return self.warm_specs(rows, prefill, context, entries, checks);
+            }
+            entries.push(self.warm_entry(&sample, &[], self.fill_wants(), false));
+            if level > 2 {
+                entries.push(self.warm_entry(&sample, &last, full, false));
+            }
+            return;
+        }
+        // Drafted checks pick from own logits where they can.
+        let drafted = self.own_wants().unwrap_or(full);
+        for (streams, drafts) in self.deep_rounds(rows) {
+            let (sample, all) = of(streams);
+            for wants in [if drafts { drafted } else { full }, logits] {
+                entries.push(self.warm_entry(&sample, &all, wants, drafts));
+            }
+        }
+    }
+
+    /// Whole logits, with taps where the engine has them.
+    fn wants_logits(&self) -> Wants {
+        match self.taps.is_some() {
+            true => Wants::roles(&self.graph, self.full, &[Role::Logits, Role::Taps]),
+            false => Wants::role(&self.graph, self.full, Role::Logits),
+        }
+    }
+
+    /// Repeats checks where each rank picks from its own logits.
+    pub(super) fn warm_own(&self, from: usize, entries: &mut Vec<WarmEntry>) {
+        let Some(wants) = self.own_wants() else {
+            return;
+        };
+        let whole = Wants::roles(&self.graph, self.full, &[Role::Logits, Role::Taps]);
+        let checks = entries[from..].iter().filter(|e| e.wants == whole);
+        let own = checks.map(|e| WarmEntry { wants, ..e.clone() });
+        let own: Vec<_> = own.collect();
+        entries.extend(own);
+    }
+
     /// Builds the kernels of every `(rows, prefill, context)` at once.
-    pub fn prebuild(
-        &mut self,
-        warms: impl IntoIterator<Item = (usize, bool, usize)>,
-    ) -> Result<(), Error> {
+    pub fn prebuild(&mut self, warms: impl IntoIterator<Item = Warm>) -> Result<(), Error> {
         if let Some(steps) = self.runner.sync_cache_budget()? {
             self.plans.set_max_steps(steps);
         }
@@ -103,9 +276,8 @@ impl Engine {
             entries.clear();
             checks.clear();
         };
-        let mut has_decode = false;
-        for (rows, prefill, context) in warms {
-            has_decode |= !prefill;
+        let warms: Vec<Warm> = warms.into_iter().collect();
+        for &(rows, prefill, context) in &warms {
             for ctx in self.warm_contexts(rows, prefill, context) {
                 if !entries.is_empty() && entries.len() >= PREBUILD_BATCH {
                     flush(self, &mut entries, &mut checks, &mut buckets);
@@ -118,8 +290,23 @@ impl Engine {
                 buckets.push(start..entries.len());
             }
         }
+        let mut deep = self.deep_launches(&warms).into_iter();
+        while let Some(launch) = deep.next() {
+            if entries.len() >= PREBUILD_BATCH {
+                flush(self, &mut entries, &mut checks, &mut buckets);
+            }
+            // Plans past the budget would push out warm ones.
+            if !self.plans.fits(entries.len() + DEEP_PLANS) {
+                let left = deep.len() + 1;
+                eprintln!("tessera: {left} launches stay unprepared: too many plans");
+                break;
+            }
+            let start = entries.len();
+            self.deep_specs(launch, &mut entries, &mut checks);
+            buckets.push(start..entries.len());
+        }
         flush(self, &mut entries, &mut checks, &mut buckets);
-        if has_decode {
+        if warms.iter().any(|w| !w.1) {
             for plan in self.prebuild_unembed() {
                 self.runner.gather(&plan, &mut jobs);
             }
@@ -131,32 +318,25 @@ impl Engine {
 
     /// Lowers shared unembed plans across decode buckets up to `slots`.
     fn prebuild_unembed(&mut self) -> Vec<Arc<Plan>> {
-        let Some(entry) = self.unembed else {
-            return Vec::new();
-        };
-        let mut wants = vec![Wants::roles(&self.graph, entry, &[Role::Tokens])];
-        if conf_k(&self.graph, entry).is_some_and(|k| self.draft_vocab_cap.is_none_or(|v| v >= k)) {
-            wants.push(Wants::roles(
-                &self.graph,
-                entry,
-                &[Role::Candidates, Role::Picks],
-            ));
-        }
+        // Drafts' shorter heads are part of a deep start.
+        let deep = self.warm_knobs().deep() > 0;
+        let short = self.unembed.short.as_ref().filter(|_| deep);
+        let short = short.map(|(_, ids)| ids.len());
         let (mut specs, cap, mut r) = (Vec::new(), row_bucket(self.slots.max(1)), 1usize);
         while r <= cap {
             let filled = row_bucket(r);
-            let mut sizes = vec![(Rows, filled as u64)];
-            if let Some(v) = self.draft_vocab_cap {
-                sizes.push((DimName::named("DraftVocab"), v as u64));
-            }
-            for &w in &wants {
-                specs.push(PlanSpec {
-                    graph: &self.graph,
-                    entry,
-                    wants: w,
-                    sizes: sizes.clone(),
-                    upto: &[],
-                });
+            for vocab in [None].into_iter().chain(short.map(Some)) {
+                for want_lp in [false, true] {
+                    let Ok(pass) = self.head_pass(filled, vocab, want_lp) else {
+                        return Vec::new();
+                    };
+                    if want_lp && pass.top_k.is_none() {
+                        continue;
+                    }
+                    let wants = Wants::roles(&self.graph, pass.entry, pass.roles);
+                    let (graph, sizes) = (&self.graph, pass.sizes);
+                    specs.push(PlanSpec::new(graph, pass.entry, wants, sizes, &[]));
+                }
             }
             r = filled.saturating_add(1);
         }
@@ -180,11 +360,13 @@ impl Engine {
             let b = self.row_bucket_ctx();
             let (sample, picks) = sample_at(rows, prefill, self.slots, self.context, context);
             let (sizes, [filled, _]) = launch_of(&sample, &picks, self.slots, self.context, b);
+            let wants = self.wants_full();
             let entries = [WarmEntry {
                 sizes,
                 filled,
-                wants: self.wants_full(),
+                wants,
                 peek: false,
+                apart: self.picks_apart((sample.len(), picks.len()), wants),
             }];
             let plan = self
                 .lower_warm_entries(&entries)
@@ -259,6 +441,7 @@ impl Engine {
                 filled,
                 wants,
                 peek: false,
+                apart: self.picks_apart((sample.len(), seg_ends.len()), wants),
             });
             segs = segs.saturating_mul(2);
         }
@@ -288,12 +471,14 @@ impl Engine {
         entries: &[WarmEntry],
     ) -> Vec<Result<Arc<Plan>, tessera_lower::Error>> {
         let upto = &[Context, Segments];
-        let graphs = (&self.graph, &self.owned, &self.split, &self.split_owned);
+        self.vary_apart();
+        let joined = (&self.graph, &self.owned, &self.split, &self.split_owned);
         let specs: Vec<PlanSpec<'_>> = entries
             .iter()
             .map(|e| {
                 let mut sizes = e.sizes.clone();
                 crate::bounded::add_frame_dim(&self.graph, &mut sizes);
+                let graphs = anchor::graphs(joined, &self.apart, e.apart);
                 let graph =
                     crate::ranks::pick_graph(graphs, &self.device, !e.peek, e.filled, &mut sizes);
                 PlanSpec {

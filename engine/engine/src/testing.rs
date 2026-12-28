@@ -4,10 +4,11 @@ use crate::comm::{Sockets, Transport};
 use crate::{
     Batch, Engine, Event, Fair, Place, PleConfig, Recipe, Request, Row, VisualPrompt, VisualSpan,
 };
+use std::net::TcpStream;
 use std::time::Duration;
 use tessera_graph::{Graph, Parts};
 use tessera_interp::Tensor;
-use tessera_lower::{Cluster, Pick, Settings, Weight};
+use tessera_lower::{Cluster, Pick, Settings, Weight, ZoneKind};
 use tessera_testkit::{Noise, tcp_pair, tcp_timeouts, weights};
 
 pub fn row(slot: u32, token: u32, position: u32) -> Row {
@@ -110,20 +111,38 @@ pub fn open_target(g: &Graph, w: &[Tensor], ctx: usize, s: &Settings) -> Engine 
     open_engine(g, w, ctx, &Recipe::default(), s)
 }
 
+/// Overrides the target architecture string for chip-gated tests.
+pub fn set_test_arch(engine: &mut Engine, arch: &str) {
+    engine.device.platform.arch = arch.into();
+    engine.one_prep_agreed = crate::ranks::one_prep_on(&engine.device);
+}
+
 pub fn two_place(moe_tp: bool) -> Place {
     Place::new(Cluster::two("a", "b"), Parts::even(2)).with_moe_tp(moe_tp)
 }
 
-pub fn loopback_links() -> [[Sockets; 2]; 2] {
+/// So many ranks with even parts.
+pub(crate) fn even_place(ranks: u32) -> Place {
+    match ranks as usize {
+        2 => two_place(false),
+        n => Place::new(Cluster::mesh(n, ZoneKind::Gpu), Parts::even(n)),
+    }
+}
+
+/// Each rank's sockets to the others, for sums and control.
+pub fn loopback_links<const N: usize>() -> [[Sockets; N]; 2] {
     let wait = Duration::from_secs(20);
     std::array::from_fn(|_| {
-        let (a, b) = tcp_pair().unwrap();
-        tcp_timeouts(&a, wait).unwrap();
-        tcp_timeouts(&b, wait).unwrap();
-        [
-            Sockets::over(0, vec![None, Some(a)]).unwrap(),
-            Sockets::over(1, vec![Some(b), None]).unwrap(),
-        ]
+        let mut peers: [Vec<Option<TcpStream>>; N] =
+            std::array::from_fn(|_| (0..N).map(|_| None).collect());
+        for (a, b) in (1..N).flat_map(|b| (0..b).map(move |a| (a, b))) {
+            let (near, far) = tcp_pair().unwrap();
+            tcp_timeouts(&near, wait).unwrap();
+            tcp_timeouts(&far, wait).unwrap();
+            (peers[a][b], peers[b][a]) = (Some(near), Some(far));
+        }
+        let mut ranks = 0..;
+        peers.map(|all| Sockets::over(ranks.next().expect("a rank"), all).unwrap())
     })
 }
 
@@ -136,14 +155,17 @@ pub fn open_on(
 ) -> Engine {
     let stored = float_weights(&g, seed);
     let mut eng = match links {
-        Some([sums, ctrl]) => Engine::open_ranked(
-            g,
-            ctx,
-            (recipe, settings),
-            two_place(moe_tp),
-            sums,
-            Box::new(ctrl) as Box<dyn Transport>,
-        ),
+        Some([sums, ctrl]) => {
+            let place = even_place(sums.ranks());
+            Engine::open_ranked(
+                g,
+                ctx,
+                (recipe, settings),
+                place.with_moe_tp(moe_tp),
+                sums,
+                Box::new(ctrl) as Box<dyn Transport>,
+            )
+        }
         None => Engine::open(g, ctx, recipe, settings),
     }
     .unwrap();

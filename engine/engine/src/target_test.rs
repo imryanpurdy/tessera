@@ -5,6 +5,7 @@ use crate::testing::{
     float_weights, loopback_links, open_ranked_target, open_target, row, two_place,
 };
 use crate::{Engine, Error, Hooks, Recipe, Row};
+use std::sync::Arc;
 use tessera_engine_comm::Sockets;
 use tessera_graph::{Graph, Role};
 use tessera_lower::{Cache, Error as Le, Scoped, Settings, Wants};
@@ -93,22 +94,17 @@ fn warm_stateful_verify() {
     }
     assert_eq!(e.plans.len(), warmed);
     let hid = vec![0.1f32; cfg.stack.hidden as usize];
-    e.pick_hidden_ext(None, Some(&hid), 1, None, false).unwrap();
-    let ptr1 = e.kept_plan.as_ref().unwrap().steps.as_ptr();
-    e.ensure_kept_plan().unwrap();
-    e.pick_hidden_ext(None, Some(&hid), 1, None, false).unwrap();
-    assert_eq!(e.kept_plan.as_ref().unwrap().steps.as_ptr(), ptr1);
-    e.ensure_kept_plan().unwrap();
-    e.kept_plan.as_mut().unwrap().weights.clear();
-    e.pick_hidden_ext(None, Some(&hid), 1, None, false).unwrap();
-    assert!(!e.kept_plan.as_ref().unwrap().weights.is_empty());
-    e.kept_plan.as_mut().unwrap().id = 0;
-    e.ensure_kept_plan().unwrap();
-    let ptr0 = e.kept_plan.as_ref().unwrap().steps.as_ptr();
-    e.pick_hidden_ext(None, Some(&hid), 1, None, false).unwrap();
-    assert_ne!(e.kept_plan.as_ref().unwrap().steps.as_ptr(), ptr0);
+    // Each head keeps the plan before it.
+    for _ in 0..2 {
+        let before = Arc::clone(&e.runner.base().plan);
+        assert!(!before.kept.is_empty());
+        e.pick_hidden_ext(None, Some(&hid), 1, None, false).unwrap();
+        assert!(e.runner.plan().kept.is_empty());
+        assert!(Arc::ptr_eq(e.kept_plan.as_ref().unwrap(), &before));
+        e.ensure_kept_plan().unwrap();
+        assert_eq!(e.runner.plan().id, before.id);
+    }
     // Prebuild caches unembed plans across 1..=slots without touching kept_plan.
-    e.ensure_kept_plan().unwrap();
     e.prebuild([(1, false, 1), (10, false, 1)]).unwrap();
     let pre = e.plans.len();
     for rows in [1usize, 4, 9, 10] {
@@ -240,6 +236,51 @@ fn warm_suffix_verify() {
     }
 }
 
+/// Rows whose deep plans `warm:deep` left to the first launch.
+fn cold_when_deep(level: usize) -> [usize; 3] {
+    use tessera_models::{decoder, shared::Swiglu};
+    let mut cfg = decoder::Config::toy(4, 16_384);
+    cfg.stack.taps = vec![1];
+    let g = decoder::stepper::<tessera_trace::Norm, Swiglu>(&cfg);
+    let mut r = Recipe::default();
+    r.shape.parse(&format!("warm:deep={level}")).unwrap();
+    let mut e = Engine::open(g, 16_384, &r, &tessera_run::testing::host()).unwrap();
+    let prompts = [64, 16].map(|n| (n, true, n));
+    let replies = [1, 2, 3, 4].map(|n| (n, false, 1));
+    e.prebuild(prompts.into_iter().chain(replies)).unwrap();
+    let (full, fill) = (e.wants_full(), e.fill_wants());
+    let mut cold = |rows: &[Row], picks: &[u32], wants| {
+        let warm = e.plans.len();
+        e.steps(rows, picks, wants).unwrap();
+        e.plans.len() - warm
+    };
+    let [mut fills, mut replies, mut lasts] = [0; 3];
+    for end in [1000, 5000, 9000, 16_384] {
+        for n in [3, 10, 16, 40, 64] {
+            let rows: Vec<_> = (end - n..end).map(|p| row(0, 1, p)).collect();
+            fills += cold(&rows, &[], fill);
+            lasts += cold(&rows, &[n - 1], full);
+        }
+        for n in [2, 3, 4] {
+            let rows: Vec<_> = (0..n).map(|s| row(s, 1, end - 1)).collect();
+            let all: Vec<u32> = (0..n).collect();
+            replies += cold(&rows, &all, full);
+        }
+    }
+    [fills, replies, lasts]
+}
+
+#[test]
+fn warm_reaches_deep_launches() {
+    let [none, prompts, replies, all] = [0, 1, 2, 3].map(cold_when_deep);
+    assert!(none.iter().all(|&n| n > 0), "{none:?}");
+    // Level one also warms short prompts that pick a token.
+    assert!(prompts[0] == 0 && prompts[1] == none[1], "{prompts:?}");
+    assert!((1..=none[2]).contains(&prompts[2]), "{prompts:?}");
+    assert!(replies[..2] == [0, 0] && replies[2] > 0, "{replies:?}");
+    assert_eq!(all, [0; 3]);
+}
+
 #[test]
 fn warm_deep_contexts() {
     let (g, _) = crate::testing::toy_decoder(2, 65536, 0);
@@ -264,9 +305,21 @@ fn warm_deep_contexts() {
         [1, 4096, 8192, 16384, 32768, 65536]
     );
     for (st, r, w) in [(false, 1, 1), (true, 1, 0), (true, 2, 1), (true, 0, 0)] {
-        (e.used_attn, e.stateful, e.zigzag_ratio) = (true, st, r);
+        (e.whole, e.stateful, e.zigzag_ratio) = (Some(Default::default()), st, r);
         assert_eq!(e.can_zigzag(), w == 1);
     }
+    // A B70 also warms its first split drafted step.
+    let owned = tessera_engine_forward::variants::GraphVariant::new;
+    e.owned = Some(owned(e.graph.clone(), 65));
+    for (chip, most, want) in [
+        ("0xe223", 304, Some(65)),
+        ("0xe223", 64, None),
+        ("sm_120", 304, None),
+    ] {
+        e.device.platform.arch = chip.into();
+        assert_eq!(e.split_draft_rows(most), want, "{chip}");
+    }
+    e.owned = None;
 
     // Active chunks and non-pow2 contexts expand to self.context.
     for (ctx, chunk, want) in [

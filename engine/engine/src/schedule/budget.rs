@@ -62,15 +62,54 @@ impl Batch<'_> {
         self.retire_failed(seq)?;
         Ok(true)
     }
+
+    /// Host MiB cap for one prompt-logprobs chunk.
+    pub(super) fn prompt_lp_mib(&self) -> usize {
+        let target = self.engine.target(self.decoding());
+        BatchKnobs::at(&self.engine.device.knobs, target).prompt_lp_mib()
+    }
+
+    /// `pages` grown by `kv:grow_percent`, doubled by default.
+    pub(super) fn grow_percent(&self) -> usize {
+        let target = self.engine.target(self.decoding());
+        KvKnobs::at(&self.engine.device.knobs, target).grow_percent()
+    }
 }
 
-use super::runtime::KvKnobs;
+use super::runtime::{BatchKnobs, KvKnobs};
 use crate::Engine;
+use tessera_engine_hooks::kept::KV;
 use tessera_engine_hooks::{StateOp, snap_need};
 use tessera_run::run::stage_bytes;
 use tessera_run::sizer;
 
+tessera_engine_settings::declare_metric!(
+    UNSAVED in KV = Counter "tessera:kv_unsaved_states_total",
+    "States of kept prompts not saved for want of host memory."
+);
+
 impl Engine {
+    /// Idle pool size threshold as a percent of minimum pages.
+    pub(super) fn keep_percent(&self) -> usize {
+        KvKnobs::at(&self.device.knobs, self.target(0)).keep_percent()
+    }
+
+    /// Times a kept tail's rows count after a tool call.
+    pub(super) fn tool_worth(&self) -> usize {
+        BatchKnobs::at(&self.device.knobs, self.target(0)).tool_worth()
+    }
+
+    /// Parts of a prompt piece, one of which runs on.
+    pub(crate) fn ahead_parts(&self) -> usize {
+        BatchKnobs::at(&self.device.knobs, self.target(0)).ahead()
+    }
+
+    /// Whether masked picks come from whole logits on the host.
+    pub(crate) fn guided_on_host(&self) -> bool {
+        let knobs = BatchKnobs::at(&self.device.knobs, self.target(0));
+        self.stateful && self.vocab.is_some() && knobs.host_guided() != 0
+    }
+
     pub(crate) fn state_copy(&mut self, s: u32, id: u32, sv: bool, q: bool) -> Result<bool, Error> {
         if !sv {
             return self.state_load(s, s, id, q);
@@ -81,34 +120,43 @@ impl Engine {
         }
         self.ensure_kept_plan()?;
         let need = snap_need(id, self.slots);
-        let ranked = self.control.as_ref().is_some_and(|c| c.ranks() > 1);
-        if !q && ranked {
-            // Local saves agree across ranks on host snaps.
-            if need > 0 {
-                let fit = self.host_snap_fits(need);
-                if !self
-                    .exchange(&[u8::from(fit)])?
-                    .iter()
-                    .all(|m| m.first() == Some(&1))
-                {
-                    return Ok(false);
-                }
-            }
-            let ok = self.runner.copy_state(s, id, true)?;
-            if need > 0 {
-                return Ok(self
-                    .exchange(&[u8::from(ok)])?
-                    .iter()
-                    .all(|m| m.first() == Some(&1)));
-            }
-            return Ok(ok);
-        }
-        if need > 0 && !self.host_snap_fits(need) {
+        // Local saves agree across ranks on host snaps.
+        let vote = need > 0 && !q && self.control.as_ref().is_some_and(|c| c.ranks() > 1);
+        if need > 0 && !self.room_to_save(need, vote)? {
             return Ok(false);
         }
         let ok = self.runner.copy_state(s, id, true)?;
+        if vote {
+            return self.all_ok(ok);
+        }
         self.queue_op(ok && q, StateOp::Save(s, id));
         Ok(ok)
+    }
+
+    /// Whether `n` more states fit, on every voting rank.
+    fn room_to_save(&mut self, n: usize, vote: bool) -> Result<bool, Error> {
+        let mine = self.host_snap_fits(n);
+        let fits = if vote { self.all_ok(mine)? } else { mine };
+        UNSAVED.add(u64::from(!fits));
+        // It goes on once each slot has room again.
+        let stopped = !fits || self.unsaved && !self.host_snap_fits(self.slots + 1);
+        if stopped != std::mem::replace(&mut self.unsaved, stopped) {
+            self.tell_saves();
+        }
+        Ok(fits)
+    }
+
+    /// Logs once when kept prompts stop or resume saving states.
+    fn tell_saves(&self) {
+        if self.control.as_ref().is_some_and(|c| c.rank() > 0) {
+            return;
+        }
+        let what = match self.unsaved {
+            true => "kept prompts do not save states (kv:snap_floor_mib)",
+            false => "kept prompts save states again",
+        };
+        let free = sizer::host()[1] as f64 / f64::from(1 << 30);
+        eprintln!("tessera: {free:.1} GiB of host memory free: {what}");
     }
 
     /// Saves (`save`) or restores `slot`'s `snap` recurrent kept state.

@@ -331,6 +331,13 @@ fn prefill_rows_cap() {
     let off = ordered(&["batch:rows=8", "batch:order=0"]);
     assert_eq!((ordered(&["batch:rows=8"]), off), (1, 6));
     assert!(starved(&["batch:rows=8"]) < 20);
+    // Long prompts share the clock, up to one a slot.
+    let share = ["batch:rows=8", "batch:order=2"];
+    assert_eq!((ordered(&share), queued(&share)), (1, 1));
+    assert_eq!(queued(&["batch:rows=8"]), 13);
+    // 320 rows of others, and seven prompts already in line.
+    let steps = starved(&share);
+    assert!(steps * 8 < 320 + 7 * 4 + 40 + 8, "{steps} steps");
     // A parked prompt beats a shorter, younger one.
     let mut engine = toy_knobs(2, &["batch:rows=4"]);
     let mut batch = Batch::new(&mut engine, Box::new(Fair));
@@ -387,6 +394,21 @@ fn ordered(flags: &[&str]) -> usize {
     submit_tokens(&mut batch, toks(40), 1);
     let made = submit_tokens(&mut batch, toks(4), 1);
     until(&mut batch, 20, |_| !made.lock().unwrap().is_empty())
+}
+
+/// First-token step of a short prompt behind four long ones.
+fn queued(flags: &[&str]) -> usize {
+    let mut engine = toy_knobs(5, flags);
+    let mut batch = Batch::new(&mut engine, Box::new(Fair));
+    (0..4).for_each(|_| _ = submit_tokens(&mut batch, toks(40), 1));
+    (0..8).for_each(|_| assert!(batch.step().unwrap()));
+    let made = submit_tokens(&mut batch, toks(4), 1);
+    let mut steps = 0;
+    while made.lock().unwrap().is_empty() {
+        assert!(batch.step().unwrap() && steps < 20);
+        steps += 1;
+    }
+    steps
 }
 
 /// First-token step of a long prompt under endless short ones.
@@ -565,6 +587,10 @@ fn prefill_tail_fold() {
     eng.device.knobs = knobbed(&["batch:tail_fold_pad=0"]);
     let b = Batch::new(&mut eng, Box::new(Fair));
     assert_eq!(b.fold_take(1024, 0, 1056), Some(1056));
+    // This chip feeds the pieces its drafting server feeds.
+    eng.device.platform.arch = "0xe223".into();
+    let b = Batch::new(&mut eng, Box::new(Fair));
+    assert_eq!(b.fold_take(1024, 0, 1088), None);
 }
 
 struct BudgetSpy(Box<dyn Run>);

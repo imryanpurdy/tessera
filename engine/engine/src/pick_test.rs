@@ -65,7 +65,7 @@ fn launch_short_ids() {
     let mut cfg = Hy4::hy4_small();
     cfg.stack.taps = vec![1];
     let g = hy4_stepper::<PlainLatent>(&cfg);
-    let (rows, picks) = ([row(0, 1, 0), row(0, 2, 1)], [Pick::Top; 2]);
+    let rows = [row(0, 1, 0), row(0, 2, 1)];
     let open = |g, s, c| {
         open_on(
             g,
@@ -75,7 +75,9 @@ fn launch_short_ids() {
         )
     };
     let run = move |e: &mut Engine, role: Role, fail_cb: bool| match role {
-        Role::Tokens => e.verify_picks(&rows, &picks, None).map(drop),
+        Role::Tokens => e
+            .verify_picks(&rows, &[Pick::Top, Pick::Top], None)
+            .map(drop),
         Role::Logits => {
             let d = VerifyRow::new(SampleRow::new(1.0, 1.0, 0.0, 0.5, 0), 0, 0);
             e.verify_picks(&rows, &[Pick::Draw(d), Pick::Host], None)
@@ -208,6 +210,51 @@ fn sparse_vocab_width_guard() {
     }
 }
 
+/// `batch:host_guided` picks masked tokens from whole logits.
+#[test]
+fn recurrent_masks_on_host() {
+    use crate::{Allowed::*, Edit};
+    let mut c = Config::toy(4, 32);
+    (c.stack.steps, c.stack.vocab) = (Steps::Masked, 32);
+    let g = stepper::<Norm, Swiglu>(&c);
+    let (w, rows) = (weights(&g, &mut Noise(41)), [row(0, 3, 0), row(1, 9, 0)]);
+    let (add, rep) = (-10.0, 1.0);
+    let bias = [Edit { id: 8, add, rep }];
+    let sets = [Few(vec![5, 8]), Bits(vec![9])];
+    for (knob, stateful) in [(0, true), (1, false), (1, true)] {
+        let mut recipe = Recipe::default();
+        let set = format!("batch:host_guided={knob}");
+        recipe.shape.parse(&set).unwrap();
+        let mut e = open_engine(&g, &w, 32, &recipe, &host_settings());
+        e.stateful = stateful;
+        // The host needs whole rows, the card gives token ids.
+        let whole = |e: &crate::Engine| {
+            let outputs = &e.runner.plan().outputs;
+            outputs.iter().any(|out| out.slot.len >= 2 * 32)
+        };
+        let (mut logits, vocab) = e.last_logits(&rows).unwrap();
+        let mut want = |edits: &[Edit]| -> Vec<u32> {
+            let rows = logits.chunks_exact_mut(vocab).zip(&sets);
+            let best = rows.map(|(row, set)| {
+                crate::guide::edit(row, edits);
+                crate::sample::argmax(row, Some(set))
+            });
+            best.collect()
+        };
+        let (plain, edited) = (want(&[]), want(&bias));
+        assert_eq!(e.last_guided(&rows, &sets).unwrap(), plain);
+        let host = knob == 1 && stateful;
+        assert_eq!(whole(&e), host, "{knob} {stateful}");
+        let got = e.last_edited(&rows, &sets, &[&bias, &bias]).unwrap();
+        assert_eq!((got, whole(&e)), (edited, host));
+    }
+    let on = |chip| {
+        let knobs = tessera_lower::Knobs::default().for_plan(None, chip);
+        knobs.get_tabled("batch", "host_guided")
+    };
+    assert_eq!((on("0xe223"), on("sm_120")), (Some(1), Some(0)));
+}
+
 #[test]
 fn bias_sync_guards() {
     use crate::{BoundedKvConfig, BoundedKvMode, Engine, Error, Slot};
@@ -233,7 +280,7 @@ fn bias_sync_guards() {
         .unwrap();
     let (pid, orig) = (eng.runner.plan().id, eng.runner.plan().inputs[bi]);
     // Non-SlotBias feed invalidates cache. Generation bump forces full upload.
-    let _ = eng.feed_with_ple(&[], &[], pid, &[], 0, None, None, &mut []);
+    let _ = eng.feed_with_ple(&[], &[], &[], pid, &[], 0, None, None, &mut []);
     assert!(eng.bounded.as_ref().unwrap().bias_upload().is_none());
     eng.sync_slot_bias(pid, &[bi]).unwrap();
     let (cur, g0) = (eng.runner.plan().clone(), eng.runner.held().generation());

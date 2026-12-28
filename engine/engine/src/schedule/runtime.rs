@@ -1,5 +1,6 @@
 //! Knobs the scheduler reads each step, scoped by decoding answers.
 
+use super::order::Order;
 use super::{Batch, Picked, Policy, Seq};
 use crate::kept::{Kept, SnapTrack};
 use crate::ranks::{Buckets, bucket_ranks, graph_row_cap};
@@ -7,8 +8,7 @@ use crate::sample::Target as SampleTarget;
 use crate::{Engine, Error, Event, Reason, Row, TokenLogprob};
 use tessera_engine_hooks::sample::{PromptLpPlan, prompt_lp_chunk};
 use tessera_engine_hooks::{
-    EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, Hooks, StateOp, pad_cut, state_ops_fit,
-    yoco_tail_split,
+    EXACT_SPLIT_MIN_PROMPT, Hooks, StateOp, pad_cut, state_ops_fit, yoco_tail_split,
 };
 use tessera_lower::module::Target;
 use tessera_lower::{Device, Knobs};
@@ -38,12 +38,29 @@ tessera_lower::knob_table! {
     reserve_mib = 0, knob 0..=usize::MAX as u64;
     // Portion of `reserve_mib` already resident in host RAM.
     held_mib = 0, knob 0..=usize::MAX as u64;
-    // 1 orders prompts by virtual finish, 0 by `active`.
-    order = 1, knob 0..=1;
+    // Which waiting prompt runs next. 0 keeps their order.
+    order = 1, knob 0..=2;
+    // 1 counts rows left and waited, 2 a shared clock.
+    order = 2, chip "0xe223";
+    // 1 launches each prompt's rows without any other row.
+    alone = 0, knob 0..=1;
+    // One of so many parts runs while the host works.
+    ahead = 0, knob 0..=64;
+    ahead = 4, chip "0xe223";
+    // Recurrent models pick masked tokens from whole logits.
+    host_guided = 0, knob 0..=1;
+    // 0 gives up the kept rows that are free longest.
+    tool_worth = 0, knob 0..=1_024;
+    // Else kept rows count so often after tool calls.
+    tool_worth = 8, chip "0xe223";
     // Host MiB cap for F32 logits in one prompt-logprobs chunk.
     prompt_lp_mib = tessera_engine_hooks::sample::DEFAULT_PROMPT_LP_MIB, knob 1..=usize::MAX as u64;
     fine_rows = 1, chip "sm_121";
     pad_cut = 1, chip "applegpu_g17d";
+    // Drafting servers never fold, and pieces must match.
+    tail_fold = 0, chip "0xe223";
+    // Drafted checks read whole logits, and answers must match.
+    host_guided = 1, chip "0xe223";
 }
 
 tessera_lower::knob_table! {
@@ -122,12 +139,7 @@ impl Engine {
 
     /// `policy` wrapped in `Order` by `batch:order`.
     pub(super) fn ordered(&self, policy: Box<dyn Policy>) -> Box<dyn Policy> {
-        Box::new(Order::new(policy, self.batch_by(|k| k.order() > 0)))
-    }
-
-    /// Idle pool size threshold as a percent of minimum pages.
-    pub(super) fn keep_percent(&self) -> usize {
-        KvKnobs::at(&self.device.knobs, self.target(0)).keep_percent()
+        Box::new(Order::new(policy, self.batch_by(|k| k.order()), self.slots))
     }
 
     /// Launch row buckets for this engine's graph.
@@ -167,6 +179,9 @@ fn served_knob(k: &Knobs, kernel: &str, name: &str, t: &Target, ranks: usize) ->
     if kernel == "batch" && name == "pad_cut" {
         let on = ranks <= 1 && BatchKnobs::at(k, *t).pad_cut() > 0;
         return Some(usize::from(on));
+    }
+    if kernel == "batch" && name == "tool_worth" {
+        return Some(BatchKnobs::at(k, *t).tool_worth());
     }
     tessera_speculate::served_knob(k, kernel, name, t)
 }
@@ -243,12 +258,6 @@ impl Batch<'_> {
         self.policy.fed(&self.active, &at);
     }
 
-    /// Host MiB cap for one prompt-logprobs chunk.
-    pub(super) fn prompt_lp_mib(&self) -> usize {
-        let target = self.engine.target(self.decoding());
-        BatchKnobs::at(&self.engine.device.knobs, target).prompt_lp_mib()
-    }
-
     /// Advances dropped sampling picks when `spec:exact_sampled` is off.
     pub(super) fn tick_dropped(&mut self, owners: &[(usize, bool)]) {
         let mut exact = None;
@@ -260,12 +269,6 @@ impl Batch<'_> {
                 self.active[at].sampler.unit();
             }
         }
-    }
-
-    /// `pages` grown by `kv:grow_percent`, doubled by default.
-    pub(super) fn grow_percent(&self) -> usize {
-        let target = self.engine.target(self.decoding());
-        KvKnobs::at(&self.engine.device.knobs, target).grow_percent()
     }
 
     pub(super) fn grow_kv_pool(&mut self, min_pages: usize) -> Result<bool, Error> {
@@ -321,7 +324,7 @@ impl Batch<'_> {
         } else {
             0
         };
-        let exact = usize::from(self.exact_reuse()) * EXACT_TAIL_SPLIT;
+        let exact = usize::from(self.exact_reuse()) * self.last_rows();
         if exact == 0 && yoco == 0 {
             return None;
         }
@@ -483,9 +486,11 @@ impl Batch<'_> {
             && !self.waiting.is_empty();
         let id = match band {
             Some(f) if fed == f => BAND_SNAP,
-            _ => self.active[idx]
-                .snaps
-                .pick_or_force(fed, prompt_len, forced),
+            _ => {
+                let last = self.last_rows();
+                let snaps = &mut self.active[idx].snaps;
+                snaps.pick_cut((fed, prompt_len), last, forced)
+            }
         };
         let saved = if forced {
             self.engine.copy_state(slot, id, true).unwrap_or(false)
@@ -763,72 +768,6 @@ impl Policy for Hold {
         let bulk = owners.iter().filter(|&&at| seqs[at].bulk()).count();
         self.launched(bulk, owners.len() - bulk, decoding(seqs));
         self.inner.fed(seqs, owners);
-    }
-}
-
-/// Offers prompts by virtual finish: rows left minus rows waited.
-pub struct Order {
-    inner: Box<dyn Policy>,
-    /// Whether to sort, by the count of decoding answers.
-    on: Box<dyn Fn(usize) -> bool>,
-    /// That choice for this step, made at its first pick.
-    now: Option<bool>,
-}
-
-impl Order {
-    pub fn new(inner: Box<dyn Policy>, on: Box<dyn Fn(usize) -> bool>) -> Self {
-        Self {
-            inner,
-            on,
-            now: None,
-        }
-    }
-}
-
-impl Policy for Order {
-    fn pick(&mut self, seqs: &[&Seq], budget: usize) -> Vec<Row> {
-        let decoding = || seqs.iter().filter(|s| !s.prefilling() && s.pending() > 0);
-        // Even a held first pick fixes the step's choice.
-        let on = *self
-            .now
-            .get_or_insert_with(|| (self.on)(decoding().count()));
-        let two = seqs.iter().filter(|s| s.bulk()).nth(1).is_some();
-        if !on || !two || decoding().count() >= budget {
-            return self.inner.pick(seqs, budget);
-        }
-        // Prompts trade places by finish, others keep theirs.
-        let mut bulk: Vec<&Seq> = seqs.iter().copied().filter(|s| s.bulk()).collect();
-        let left = |s: &&Seq| s.refeed.saturating_sub(s.fed) as i128;
-        bulk.sort_unstable_by_key(|s| (left(s) - i128::from(s.waited), s.slot));
-        let mut next = bulk.into_iter();
-        let mut offered = Vec::with_capacity(seqs.len());
-        for &s in seqs {
-            offered.push(match s.bulk() {
-                true => next.next().expect("a prompt for each place"),
-                false => s,
-            });
-        }
-        self.inner.pick(&offered, budget)
-    }
-
-    fn victim(&mut self, seqs: &[Seq]) -> Option<usize> {
-        self.inner.victim(seqs)
-    }
-
-    fn turn(&mut self, seqs: &[Seq], context: usize) {
-        self.now = None;
-        self.inner.turn(seqs, context);
-    }
-
-    fn fed(&mut self, seqs: &[Seq], owners: &[usize]) {
-        self.inner.fed(seqs, owners);
-    }
-}
-
-impl Seq {
-    /// Whether several prompt or replayed history rows wait.
-    fn bulk(&self) -> bool {
-        self.refeed.saturating_sub(self.fed) > 1
     }
 }
 

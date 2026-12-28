@@ -3,11 +3,19 @@
 use crate::{Engine, Error};
 use tessera_engine_forward::probe::{FIRST, Probe};
 use tessera_engine_forward::retune::{has_resident, knobs_differ, same_kept};
+use tessera_engine_forward::variants::own_thresholds;
 use tessera_lower::{Cache, Device, Plan, Recipe};
 
 type Planned = (Device, Cache, Plan, usize, usize);
+/// A plan for the loaded weights, or why none fits.
+type Fit = Result<Planned, &'static str>;
 
 impl Engine {
+    /// Rows from which ranks split a launch's rows.
+    pub fn own_rows(&self) -> usize {
+        own_thresholds(&self.device).0
+    }
+
     /// A copy of the graphs and device, to lower elsewhere.
     pub fn probe(&self) -> Probe {
         let (owned, split) = (self.owned.clone(), self.split.clone());
@@ -26,15 +34,16 @@ impl Engine {
         ranked: bool,
         active: &Plan,
         (old_own, old_split): (usize, usize),
-    ) -> Result<Option<Planned>, Error> {
+    ) -> Result<Fit, Error> {
         let (sizes, _) = self.sized(&FIRST, &[0]);
         let next_device = self.device.clone().with(settled);
-        let (new_own, new_split) = next_device.knobs.rank_thresholds();
-        let owned_attn = self.used_attn || !self.runner.base().extra_weights.is_empty();
+        let (new_own, new_split) = own_thresholds(&next_device);
+        let owned_attn = self.whole.is_some() || !self.runner.base().extra_weights.is_empty();
         let (old, new) = (&self.device.knobs, &next_device.knobs);
+        let chip = &self.device.platform.arch;
         let owned_bucket_changed = owned_attn
             && ((new_own, new_split) != (old_own, old_split)
-                || old.own_router_rows() != new.own_router_rows()
+                || old.own_router_rows(chip) != new.own_router_rows(chip)
                 || knobs_differ(old, new, |k| k == "batch"));
         let sums_changed = ranked
             && (self.sums != settled.sums
@@ -46,7 +55,7 @@ impl Engine {
                 || (old_split == 0) != (new_split == 0)
                 || owned_bucket_changed);
         if sums_changed {
-            return Ok(None);
+            return Ok(Err("its switches change the sums between ranks"));
         }
         let next_device =
             tessera_engine_hooks::resolve_engine(&next_device, &self.graph, self.full, &sizes)?;
@@ -55,23 +64,20 @@ impl Engine {
             || self.ring_slack
                 != tessera_lower::sliding_ring_slack_with(&self.graph, &next_device.knobs)
         {
-            return Ok(None);
+            return Ok(Err("its kept rows have another form"));
         }
         let mut next_plans = Cache::default();
         let new_plan = next_plans.lower(&self.graph, self.full, &sizes, &next_device)?;
-        if has_resident(&new_plan)
-            || !self.loaded.covers(&new_plan)
-            || !same_kept(&new_plan, active)
-        {
-            return Ok(None);
-        }
-        Ok(Some((
-            next_device,
-            next_plans,
-            new_plan,
-            new_own,
-            new_split,
-        )))
+        let why = if has_resident(&new_plan) {
+            "its plan keeps a program running"
+        } else if !self.loaded.covers(&new_plan) {
+            "its plan wants weights in another form"
+        } else if !same_kept(&new_plan, active) {
+            "its kept rows lie elsewhere"
+        } else {
+            return Ok(Ok((next_device, next_plans, new_plan, new_own, new_split)));
+        };
+        Ok(Err(why))
     }
 
     /// Swaps runtime knobs without relowering plans.
@@ -79,10 +85,16 @@ impl Engine {
         self.device.set_knobs(knobs);
         self.runner
             .knobs(&self.device.knobs, &self.device.platform.arch);
+        if self.control.is_none() && self.device.ranks() <= 1 && self.device.division().ranks() <= 1
+        {
+            self.one_prep_agreed = crate::ranks::one_prep_on(&self.device);
+        }
+        self.sync_answer_defer();
     }
 
     /// Relowers for `recipe` in place when weights stay compatible.
     pub fn retune(&mut self, recipe: &Recipe) -> Result<bool, Error> {
+        self.flush_answers();
         let mut settled = recipe.clone();
         settled.settle();
         let ranked =
@@ -104,36 +116,40 @@ impl Engine {
                 && self.device.pins.kept.name() != settled.pins.kept.name());
         let active = self
             .kept_plan
-            .as_ref()
+            .as_deref()
             .unwrap_or_else(|| self.runner.plan());
-        let local_ready = !(staged
-            || self.kv_store.is_some()
-            || pins_changed
-            || kept_changed
-            || has_resident(active)
-            || self.require_synced().is_err());
-        let (knob_own, knob_split) = self.device.knobs.rank_thresholds();
+        let blocked = [
+            (staged, "weights are staged"),
+            (self.kv_store.is_some(), "kept rows have a store"),
+            (pins_changed, "a weight changes its form"),
+            (kept_changed, "kept rows change their form"),
+            (has_resident(active), "a program keeps running"),
+            (self.require_synced().is_err(), "weights still arrive"),
+        ];
+        let blocked = blocked.into_iter().find(|&(on, _)| on);
+        let (knob_own, knob_split) = own_thresholds(&self.device);
         let old_own = self.owned.as_ref().map_or(knob_own, |v| v.min);
         let old_split = self.split.as_ref().map_or(knob_split, |v| v.min);
-        let tried = if local_ready {
-            self.plan_retune(&settled, ranked, active, (old_own, old_split))
-        } else {
-            Ok(None)
+        let tried = match blocked {
+            Some((_, why)) => Ok(Err(why)),
+            None => self.plan_retune(&settled, ranked, active, (old_own, old_split)),
         };
-        let candidate = if self.control.is_some() {
-            let verdict = match &tried {
-                Ok(Some(_)) => Ok(()),
-                Ok(None) => Err("reload".into()),
-                Err(e) => Err(e.to_string()),
-            };
-            self.agree(verdict)?
-                .ok()
-                .and_then(|()| tried.ok().flatten())
+        let fit = if self.control.is_some() {
+            let tried = tried.map_err(|e| e.to_string());
+            let mine = tried.and_then(|fit| fit.map_err(String::from));
+            let verdict = mine.as_ref().map(drop).map_err(String::clone);
+            self.agree(verdict)?.and(mine)
         } else {
-            tried?
+            tried?.map_err(String::from)
         };
-        let Some((next_device, next_plans, new_plan, new_own, new_split)) = candidate else {
-            return Ok(false);
+        let (next_device, next_plans, new_plan, new_own, new_split) = match fit {
+            Ok(fit) => fit,
+            Err(why) => {
+                if self.control.as_ref().is_none_or(|c| c.rank() == 0) {
+                    eprintln!("tessera: this tune step loads the model again: {why}");
+                }
+                return Ok(false);
+            }
         };
         let replanned = self.runner.replan(&new_plan);
         if self.control.is_some() {
@@ -164,6 +180,7 @@ impl Engine {
             }
         }
         self.device = next_device;
+        self.one_prep_agreed = crate::ranks::one_prep_on(&self.device);
         self.plans = next_plans;
         self.kept_plan = None;
         self.head_pref.clear();
@@ -171,6 +188,8 @@ impl Engine {
         self.pending_copies.clear();
         self.pending_state_ops = Some(Vec::new());
         self.slot_visual.fill(None);
+        self.invalidate_allow_ones();
+        self.sync_answer_defer();
         Ok(true)
     }
 }

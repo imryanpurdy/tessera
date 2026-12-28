@@ -1,10 +1,69 @@
 //! Engine glue for host PLE embedding stores.
 
+use crate::token_rows::{Sent, lend_rows};
 use crate::{PleStore, Row, ranks};
 pub(crate) use tessera_engine_hooks::ple::owned_slice;
 use tessera_engine_hooks::ple::{f32_ne_bytes, ple_is_owned, scatter_head_shards};
 use tessera_graph::{DType, Role};
+use tessera_lower::Slot;
+use tessera_lower::module::Target;
 use tessera_mem::Tensor;
+
+const XE2_ARCH: &str = "0xe223";
+
+tessera_lower::knob_table! {
+    kernel "allow_feed" as AllowFeedKnobs;
+    // Skip re-uploading unconstrained Role::Allowed all-ones on 0xe223.
+    skip_ones = 0, knob 0..=1;
+    skip_ones = 1, chip "0xe223";
+}
+
+/// Cached device target for unconstrained `Role::Allowed` ones.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct AllowOnes {
+    plan_id: u64,
+    held_gen: u64,
+    slots: Vec<(usize, Slot)>,
+}
+
+fn plain_slot(slot: Slot) -> bool {
+    slot.form.block() == 1 && slot.form.bytes(1) == slot.form.dtype().bytes()
+}
+
+fn slots_overlap(bound: &[usize], a_buf: usize, a: Slot, b: Slot) -> bool {
+    if bound.get(b.buffer as usize) != Some(&a_buf) {
+        return false;
+    }
+    let (a0, b0) = (a.at(0), b.at(0));
+    let (a1, b1) = (a0 + a.bytes(), b0 + b.bytes());
+    a0 < b1 && b0 < a1
+}
+
+fn slot_untouched(
+    plan: &tessera_lower::Plan,
+    bound: &[usize],
+    buf: usize,
+    slot: Slot,
+    idx: usize,
+) -> bool {
+    let hits = |other: Slot| slots_overlap(bound, buf, slot, other);
+    for step in plan.steps.iter().chain(plan.staged.iter().map(|(_, s)| s)) {
+        if hits(step.write) || step.also.iter().any(|&w| hits(w)) {
+            return false;
+        }
+    }
+    let other_in = plan
+        .inputs
+        .iter()
+        .enumerate()
+        .any(|(i, &s)| i != idx && hits(s));
+    !other_in
+        && !plan.table.is_some_and(hits)
+        && !plan.index_table.is_some_and(hits)
+        && !plan.counters.is_some_and(hits)
+        && !plan.kept.iter().any(|&(_, s)| hits(s))
+        && !plan.weights.iter().any(|w| hits(w.slot))
+}
 
 /// This rank's rows of an even `nf` split, if partial.
 fn even_own_range(dev: &tessera_lower::Device, nf: usize) -> Option<(usize, usize)> {
@@ -52,6 +111,7 @@ impl crate::Engine {
             let _ = self.runner.set_host_pool(host);
         }
         self.stateful |= store.is_stateful();
+        self.sent = Sent::default();
         self.ple_guard = None;
         if tessera_run::sizer::counting() {
             self.ple_guard = tessera_run::sizer::track_ple(host);
@@ -221,42 +281,131 @@ impl crate::Engine {
         }
     }
 
+    /// Whether 0xe223 unconstrained `Role::Allowed` all-ones skip is enabled.
+    pub(crate) fn allow_skip_on(&self) -> bool {
+        let chip = self.device.platform.arch.as_str();
+        let target = Target { rows: 0, chip };
+        chip == XE2_ARCH && AllowFeedKnobs::at(&self.device.knobs, target).skip_ones() != 0
+    }
+
+    fn write_ones(&mut self, slot: Slot) -> Result<(), tessera_run::Error> {
+        if plain_slot(slot) {
+            let ones = vec![0xFFu8; slot.bytes()];
+            return self.runner.write_at(slot, 0, &ones);
+        }
+        let ones = Tensor::u32(vec![slot.len], vec![u32::MAX; slot.len]);
+        self.runner.write(slot, ones.view())
+    }
+
+    /// Clears cached unconstrained `Role::Allowed` device targets.
+    pub(crate) fn invalidate_allow_ones(&mut self) {
+        self.allow_ones = None;
+    }
+
+    fn resolve_allow_ones(
+        &self,
+        prev_plan_id: u64,
+        allow_feeds: &[(usize, usize)],
+    ) -> Result<(Option<AllowOnes>, Vec<Slot>), crate::Error> {
+        if allow_feeds.is_empty() {
+            return Ok((None, Vec::new()));
+        }
+        self.runner.check_ready()?;
+        let plan = self.runner.plan();
+        let held = self.runner.held();
+        let bound = held.bound_indices();
+        let mut slots = Vec::with_capacity(allow_feeds.len());
+        for &(idx, want_len) in allow_feeds {
+            let slot = *plan
+                .inputs
+                .get(idx)
+                .ok_or(tessera_run::Error::InputShape(idx))?;
+            if want_len == 0 || slot.len != want_len || slot.form.dtype() != DType::U32 {
+                return Err(tessera_run::Error::InputShape(idx).into());
+            }
+            let buf = *bound
+                .get(slot.buffer as usize)
+                .ok_or(tessera_run::Error::InputShape(idx))?;
+            slots.push((buf, slot));
+        }
+        let held_gen = held.generation();
+        let cached = plan.id != 0
+            && prev_plan_id == plan.id
+            && self.allow_ones.as_ref().is_some_and(|u| {
+                u.plan_id == plan.id && u.held_gen == held_gen && u.slots == slots
+            });
+        if cached {
+            return Ok((self.allow_ones.clone(), Vec::new()));
+        }
+        let cacheable = plan.id != 0
+            && allow_feeds
+                .iter()
+                .zip(&slots)
+                .all(|(&(idx, _), &(buf, slot))| slot_untouched(plan, bound, buf, slot, idx));
+        let next = cacheable.then_some(AllowOnes {
+            plan_id: plan.id,
+            held_gen,
+            slots: slots.clone(),
+        });
+        let fill = slots.into_iter().map(|(_, s)| s).collect();
+        Ok((next, fill))
+    }
+
     /// Feeds non-skipped entry inputs and syncs `Role::SlotBias`.
     fn feed_inputs(
         &mut self,
         feeds: &[Tensor],
         ple_skip: &[usize],
         bias_feeds: &[usize],
+        allow_feeds: &[(usize, usize)],
         prev_plan_id: u64,
     ) -> Result<(), crate::Error> {
+        let mut skip = vec![false; feeds.len()];
+        for &idx in ple_skip
+            .iter()
+            .chain(bias_feeds)
+            .chain(allow_feeds.iter().map(|(i, _)| i))
+        {
+            skip[idx] = true;
+        }
+        let run = |this: &mut Self| -> Result<(), crate::Error> {
+            let count_ok = feeds.len() == this.runner.plan().inputs.len();
+            if !bias_feeds.is_empty() && count_ok {
+                this.check_bias_slots(bias_feeds)?;
+            }
+            let (next_allow, allow_fill) = if count_ok {
+                this.resolve_allow_ones(prev_plan_id, allow_feeds)?
+            } else {
+                (None, Vec::new())
+            };
+            this.invalidate_allow_ones();
+            let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
+            if ple_skip.is_empty() && bias_feeds.is_empty() && allow_feeds.is_empty() {
+                this.runner.feed(&views)?;
+            } else {
+                this.runner.feed_skip(&views, &skip)?;
+            }
+            for slot in allow_fill {
+                this.write_ones(slot)?;
+            }
+            if !bias_feeds.is_empty() {
+                this.sync_slot_bias(prev_plan_id, bias_feeds)?;
+            }
+            this.allow_ones = next_allow;
+            Ok(())
+        };
         if bias_feeds.is_empty() {
             self.invalidate_bias_upload();
-            let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
-            if ple_skip.is_empty() {
-                self.runner.feed(&views)?;
-            } else {
-                let mut skip = vec![false; feeds.len()];
-                for &idx in ple_skip {
-                    skip[idx] = true;
-                }
-                self.runner.feed_skip(&views, &skip)?;
+            let res = run(self);
+            if res.is_err() {
+                self.invalidate_allow_ones();
             }
-            return Ok(());
+            return res;
         }
-        let res = (|| -> Result<(), crate::Error> {
-            if feeds.len() == self.runner.plan().inputs.len() {
-                self.check_bias_slots(bias_feeds)?;
-            }
-            let mut skip = vec![false; feeds.len()];
-            for &idx in ple_skip.iter().chain(bias_feeds) {
-                skip[idx] = true;
-            }
-            let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
-            self.runner.feed_skip(&views, &skip)?;
-            self.sync_slot_bias(prev_plan_id, bias_feeds)
-        })();
+        let res = run(self);
         if res.is_err() {
             self.invalidate_bias_upload();
+            self.invalidate_allow_ones();
         }
         res
     }
@@ -267,6 +416,7 @@ impl crate::Engine {
         &mut self,
         ple_feeds: &[usize],
         bias_feeds: &[usize],
+        allow_feeds: &[(usize, usize)],
         prev_plan_id: u64,
         rows: &[crate::Row],
         filled: usize,
@@ -275,7 +425,7 @@ impl crate::Engine {
         feeds: &mut [Tensor],
     ) -> Result<std::time::Duration, crate::Error> {
         if ple_feeds.is_empty() {
-            self.feed_inputs(feeds, &[], bias_feeds, prev_plan_id)?;
+            self.feed_inputs(feeds, &[], bias_feeds, allow_feeds, prev_plan_id)?;
             return Ok(std::time::Duration::ZERO);
         }
         let slice_own = own.filter(|&(lo, hi)| lo < hi && hi <= filled).filter(|_| {
@@ -327,13 +477,16 @@ impl crate::Engine {
             self.ple = Some(ple);
             res?
         } else {
+            self.sent.forget(rows.len());
             let ple = self.ple.as_mut().expect("ple store checked");
-            ple.fill_owned_inv(rows, filled, slice_own, inv)?
+            let runner = &mut self.runner;
+            let lend = &mut |shape: &[usize]| lend_rows(&mut **runner, shape);
+            ple.fill_lent(rows, filled, (slice_own, inv), lend)?
         };
         let dt = t0.elapsed();
         self.runner.note("engine: ple", dt.as_secs_f64());
         if let Some((lo, hi)) = slice_own {
-            self.feed_inputs(feeds, ple_feeds, bias_feeds, prev_plan_id)?;
+            self.feed_inputs(feeds, ple_feeds, bias_feeds, allow_feeds, prev_plan_id)?;
             let raw = out.view().packed().map_err(tessera_run::Error::from)?;
             let slots: Vec<_> = ple_feeds
                 .iter()
@@ -343,10 +496,12 @@ impl crate::Engine {
                 let width = slot.len / filled;
                 if out.len() != (hi - lo) * width {
                     self.invalidate_bias_upload();
+                    self.invalidate_allow_ones();
                     return Err(tessera_run::Error::InputShape(idx).into());
                 }
                 if let Err(e) = self.runner.held_mut().upload_at(slot, lo * width * 4, &raw) {
                     self.invalidate_bias_upload();
+                    self.invalidate_allow_ones();
                     return Err(e.into());
                 }
             }
@@ -356,7 +511,11 @@ impl crate::Engine {
             feeds[idx] = out.clone();
         }
         feeds[ple_feeds[0]] = out;
-        self.feed_inputs(feeds, &[], bias_feeds, prev_plan_id)?;
+        self.feed_inputs(feeds, &[], bias_feeds, allow_feeds, prev_plan_id)?;
+        if inv.is_none() {
+            let sent = &mut feeds[ple_feeds[0]];
+            self.keep_rows(rows, sent);
+        }
         Ok(dt)
     }
 }

@@ -21,7 +21,7 @@ impl Engine {
     pub(crate) fn kept_source(&self) -> &tessera_lower::Plan {
         let plan = self.runner.plan();
         self.kept_plan
-            .as_ref()
+            .as_deref()
             .filter(|_| plan.kept.is_empty())
             .unwrap_or(plan)
     }
@@ -52,7 +52,7 @@ impl Engine {
         any
     }
 
-    fn resizable_pool(&self) -> Option<(usize, usize)> {
+    pub(crate) fn resizable_pool(&self) -> Option<(usize, usize)> {
         let l = self.lanes.as_ref()?;
         (!l.split() && !l.tiered()).then_some((l.pages(), l.page))
     }
@@ -197,6 +197,7 @@ impl Engine {
         {
             let mut msg = Writer(Vec::with_capacity(8));
             msg.u32(crate::ranks::RESIZE_KV).u32(new as u32);
+            // State notes may wait, a resize keeps every state.
             self.round(&msg.0)?;
             return self.agree_kv_pool(cur, page, new);
         }
@@ -320,6 +321,7 @@ impl Engine {
         if !(queue && self.is_lead() && ranked) {
             return Ok(true);
         }
+        // State notes may wait, moves only copy pages.
         let msg = encode_kv_moves(crate::ranks::KV_MOVES, kind, pairs);
         self.round(&msg)?;
         if self.all_ok(true)? {

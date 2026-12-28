@@ -1,5 +1,6 @@
 //! Banned greedy picks on graphs without a mask port.
 
+use crate::reads::cuts_of;
 use crate::{
     Allowed, Edit, Engine, Error, FEW, Head, Row, Tensor, ends, guide, launch_of, ranks, target,
     visual,
@@ -14,17 +15,18 @@ use tessera_lower::{PEEK, Slot, Wants};
 
 pub(crate) struct SlicedFeeds {
     pub(crate) entry: usize,
-    pub(crate) graph: u8,
-    pub(crate) rep_router: bool,
+    /// Whether taps are apart, the form, and its router twin.
+    pub(crate) graph: (bool, u8, bool),
     pub(crate) sizes: Vec<(DimName, u64)>,
     pub(crate) verified: Option<target::Verified>,
     pub(crate) feeds: Vec<Tensor>,
     pub(crate) ple_feeds: Vec<usize>,
     pub(crate) bias_feeds: Vec<usize>,
+    pub(crate) allow_feeds: Vec<(usize, usize)>,
     pub(crate) order: Option<(Vec<usize>, Vec<u32>)>,
 }
 
-fn selected<'a, T: Clone>(all: &'a [T], idx: Option<&[usize]>) -> Cow<'a, [T]> {
+pub(crate) fn selected<'a, T: Clone>(all: &'a [T], idx: Option<&[usize]>) -> Cow<'a, [T]> {
     match idx {
         Some(ids) => Cow::Owned(ids.iter().map(|&i| all[i].clone()).collect()),
         None => Cow::Borrowed(all),
@@ -225,6 +227,27 @@ impl Engine {
         })
     }
 
+    /// As `pick_unmasked`, each pick's logits changed by its edits.
+    fn pick_edited(
+        &mut self,
+        rows: &[Row],
+        picks: &[u32],
+        allowed: &[&Allowed],
+        edits: &[&[Edit]],
+    ) -> Result<Vec<u32>, Error> {
+        let vocab = self.vocab.ok_or(Error::Mask)?;
+        let wants = Wants::role(&self.graph, self.full, Role::Logits);
+        let out = self.run(rows, picks, Head::Full(None), wants)?;
+        let mut logits = self.read_floats(out[0], picks.len() * vocab)?;
+        let rows = logits
+            .chunks_exact_mut(vocab)
+            .zip(allowed.iter().zip(edits));
+        let ids = rows.map(|(row, (allow, ed))| host_argmax_row(row, Some(allow), Some(ed)));
+        let ids = ids.collect();
+        self.report();
+        Ok(ids)
+    }
+
     /// Proven token head width from `Tokens` top-1 input or `Logits`.
     pub(crate) fn mask_vocab(&self) -> Option<usize> {
         token_width(&self.graph, self.full).or(self.vocab)
@@ -297,6 +320,9 @@ impl Engine {
             let Some(words) = e.words else {
                 return e.pick_unmasked(chunk, local, &sub);
             };
+            if e.guided_on_host() {
+                return e.pick_unmasked(chunk, local, &sub);
+            }
             let vocab = e.mask_vocab().ok_or(Error::Mask)?;
             if sparse
                 && let Some(ids) = e.try_sparse_guided((chunk, local), &sub, (vocab, words))?
@@ -358,6 +384,9 @@ impl Engine {
                 });
             }
             let ed = selected(edits, idx);
+            if e.guided_on_host() && !a.iter().all(|a| matches!(a, Allowed::Any)) {
+                return e.pick_edited(chunk, local, &a, &ed);
+            }
             let head = e.edited(&a, &ed)?;
             let mut ids = e.launch(chunk, local, head)?;
             for id in &mut ids {
@@ -476,10 +505,7 @@ impl Engine {
         let anchor = (|| -> Result<u32, Error> {
             match self.runner.sample_rows(out[0], vocab, &[param])? {
                 Some(ids) => Ok(ids[0]),
-                None => {
-                    let mut logits = self.read_floats(out[0], vocab)?;
-                    Ok(sampler.weights(&mut logits, None, &[]).draw(param.unit))
-                }
+                None => self.draw_first(out[0], vocab, sampler, param.unit),
             }
         })();
         let anchor = self.agree_prep(anchor)?;
@@ -500,13 +526,18 @@ impl Engine {
             picks.iter().all(|p| *p == Pick::Host),
             picks.contains(&Pick::Top),
         );
+        // Host rows launch as cut ones, so ranks may differ.
         let mode = u64::from(picks.len() == rows.len())
             | (u64::from(all_top) << 1)
-            | (u64::from(host) << 2)
-            | (u64::from(any_top) << 3);
-        let (lo, hi) = self.runner.agree_range(mode)?;
-        if lo != hi || lo & 1 == 0 {
+            | (u64::from(any_top) << 2);
+        // The lowest bit tells whether every rank can join.
+        let joins = u64::from(self.joins(picks));
+        let (lo, hi) = self.runner.agree_range((mode << 1) | joins)?;
+        if lo >> 1 != hi >> 1 || lo & 2 == 0 {
             return Err(Error::Rows);
+        }
+        if lo & 1 == 1 {
+            return self.verify_own(rows, picks, on_taps);
         }
         let peek = self.stateful || self.bounded.is_some();
         let head = (Head::Full(None), peek);
@@ -536,65 +567,36 @@ impl Engine {
                 .agree_range(u64::from(Wants::top_of_logits(&self.graph, self.full)))?
                 .0
                 == 1;
-        if host || (any_top && !top_ok) {
+        // Without device ids, greedy rows cut to their top 1.
+        let own = (!top_ok && Pick::cuts(picks)).then(|| Pick::without_top(picks));
+        if host || (!top_ok && own.is_none()) {
             let (logits, vocab, taps) = self.logits_with(rows, &all, true, peek, on_taps)?;
             return Ok((
                 VerifyOut::Logits(logits, vocab),
                 taps.expect("taps were asked for"),
             ));
         }
+        let (picks, any_top) = (own.as_deref().unwrap_or(picks), any_top && top_ok);
         let vocab = self.agreed_vocab()?;
         let roles: &[Role] = if any_top {
             &[Role::Tokens, Role::Logits]
         } else {
             &[Role::Logits]
         };
-        let (out, taps) = self.tapped(rows, &all, head, roles, (true, false), on_taps)?;
-        let tok = any_top.then(|| out[0]);
-        let read = self.read_mixed(
-            (tok, Some(out[usize::from(any_top)])),
-            rows.len(),
-            picks,
-            vocab,
-        );
-        let out = self.agree_prep(read)?;
+        let cuts = cuts_of(&Pick::apart(picks, false));
+        let (out, taps) = self.cutting((cuts, vocab), |e| {
+            let (out, taps) = e.tapped(rows, &all, head, roles, (true, false), on_taps)?;
+            let tok = any_top.then(|| out[0]);
+            let read = e.read_mixed(
+                (tok, Some(out[usize::from(any_top)])),
+                rows.len(),
+                picks,
+                vocab,
+            );
+            Ok((e.agree_prep(read)?, taps))
+        })?;
         self.report();
         Ok((out, taps.expect("taps were asked for")))
-    }
-
-    /// Reads verify ids and picked logits for `n` rows.
-    pub(crate) fn read_mixed(
-        &mut self,
-        (tok, slot): (Option<Slot>, Option<Slot>),
-        n: usize,
-        picks: &[Pick],
-        vocab: usize,
-    ) -> Result<VerifyOut, Error> {
-        let mut ids = match tok {
-            Some(s) => self.runner.ids(s)?,
-            None => Vec::new(),
-        };
-        if tok.is_some() && ids.len() < n {
-            return Err(Error::Rows);
-        }
-        let slot = slot.ok_or(Error::Scores)?;
-        if n.checked_mul(vocab).is_none_or(|need| slot.len < need) {
-            return Err(Error::Scores);
-        }
-        ids.truncate(n);
-        if picks.contains(&Pick::Top) {
-            let top = |r: usize| picks[r] == Pick::Top;
-            crate::sample::check_top(&mut ids, top, vocab, |at| self.read_span(slot, at))?;
-        }
-        let drawn = self.runner.verify_rows(slot, vocab, &Pick::draws(picks))?;
-        let span = Pick::span(picks, drawn.is_some());
-        let logits = self.read_span(slot, span.start * vocab..span.end * vocab)?;
-        Ok(VerifyOut::mixed(
-            (ids, logits),
-            (vocab, span.start),
-            picks,
-            drawn,
-        ))
     }
 
     /// Runs `rows` locally: the `first` outputs, and taps if asked.
@@ -615,9 +617,12 @@ impl Engine {
         let wants = tessera_lower::Wants::roles(&self.graph, self.full, &roles).screen_if(screen);
         // Outputs come in the entry's order.
         let order = &self.graph.entries[self.full].outputs;
+        debug_assert!(order.len() <= 31, "a wider entry gives one output alone");
         let wanted = order.iter().filter(|o| roles.contains(&o.role));
         let at = |role| wanted.clone().position(|o| o.role == role).unwrap_or(0);
         let places: Vec<usize> = roles.iter().map(|&r| at(r)).collect();
+        let logits = |r: &&Role| matches!(r, Role::Logits | Role::OwnLogits);
+        self.behind.output = first.iter().find(logits).map_or(0, |&r| at(r));
         let tap_cb = on_taps.filter(|_| taps).map(|cb| (places[first.len()], cb));
         self.bounded_local_begin(rows, peek)?;
         let outputs = match self.run_sliced(rows, picks, head, wants, (peek, false), 1, tap_cb)? {
@@ -668,10 +673,12 @@ impl Engine {
             sizes.push((PEEK, 1));
         }
         let allow = entry == self.full && !peek;
-        let variants = (&self.graph, &self.owned, &self.split, &self.split_owned);
-        let graph = ranks::pick_graph(variants, &self.device, allow, filled, &mut sizes);
-        let (graph_kind, rep_router) = ranks::variant_tag(variants, graph);
-        let chunks = match (!self.can_zigzag() || peek, graph_kind) {
+        let part = allow && self.picks_apart((rows.len(), picks.len()), wants);
+        let joined = (&self.graph, &self.owned, &self.split, &self.split_owned);
+        let graphs = crate::anchor::graphs(joined, &self.apart, part);
+        let graph = ranks::pick_graph(graphs, &self.device, allow, filled, &mut sizes);
+        let (kind, rep_router) = ranks::variant_tag(graphs, graph);
+        let chunks = match (!self.can_zigzag() || peek, kind) {
             (true, _) => 0,
             (false, 3) => 2,
             (false, 1) => 1,
@@ -706,7 +713,8 @@ impl Engine {
             Head::Sparse(ids, k) => (None, Some((ids, k)), None),
             Head::Edited(masks, packed, k) => (Some(masks), None, Some((packed, k))),
         };
-        let (mut feeds, mut ple_feeds, mut bias_feeds) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut feeds, mut ple_feeds, mut bias_feeds, mut allow_feeds) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let perm = order.as_ref().map(|(p, _)| p.as_slice());
         for port in &self.graph.entries[entry].inputs {
             let feed = match port.role {
@@ -728,23 +736,28 @@ impl Engine {
                 }
                 Role::Allowed => {
                     let words = self.words.ok_or(Error::Mask)?;
-                    let mut bits = masks.take().unwrap_or_default();
-                    bits.resize(wanted * words, u32::MAX);
-                    let Some((packed, k)) = edits.take() else {
-                        feeds.push(Tensor::u32(vec![wanted, words], bits));
-                        continue;
-                    };
-                    let mut row = Vec::with_capacity(wanted * (words + 3 * k));
-                    for p in 0..wanted {
-                        row.extend_from_slice(&bits[p * words..(p + 1) * words]);
-                        match packed.get(p * 3 * k..(p + 1) * 3 * k) {
-                            Some(mine) => row.extend_from_slice(mine),
-                            None => guide::pack(&[], k, &mut row),
+                    if masks.is_none() && edits.is_none() && self.allow_skip_on() {
+                        allow_feeds.push((feeds.len(), wanted * words));
+                        Tensor::u32(vec![], Vec::new())
+                    } else {
+                        let mut bits = masks.take().unwrap_or_default();
+                        bits.resize(wanted * words, u32::MAX);
+                        let Some((packed, k)) = edits.take() else {
+                            feeds.push(Tensor::u32(vec![wanted, words], bits));
+                            continue;
+                        };
+                        let mut row = Vec::with_capacity(wanted * (words + 3 * k));
+                        for p in 0..wanted {
+                            row.extend_from_slice(&bits[p * words..(p + 1) * words]);
+                            match packed.get(p * 3 * k..(p + 1) * 3 * k) {
+                                Some(mine) => row.extend_from_slice(mine),
+                                None => guide::pack(&[], k, &mut row),
+                            }
                         }
+                        sizes.retain(|(name, _)| *name != EditWords);
+                        sizes.push((EditWords, 3 * k as u64));
+                        Tensor::u32(vec![wanted, words + 3 * k], row)
                     }
-                    sizes.retain(|(name, _)| *name != EditWords);
-                    sizes.push((EditWords, 3 * k as u64));
-                    Tensor::u32(vec![wanted, words + 3 * k], row)
                 }
                 Role::Candidates => {
                     let (mut ids, k) = listed.take().ok_or(Error::Scores)?;
@@ -789,13 +802,13 @@ impl Engine {
         Ok((
             SlicedFeeds {
                 entry,
-                graph: graph_kind,
-                rep_router,
+                graph: (part, kind, rep_router),
                 sizes,
                 verified,
                 feeds,
                 ple_feeds,
                 bias_feeds,
+                allow_feeds,
                 order,
             },
             filled,

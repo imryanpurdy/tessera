@@ -1,8 +1,16 @@
-use crate::Engine;
-use crate::testing::{host_settings, loopback_links, open_on, row};
+use crate::anchor_test::{gated, gated_recipe, plan};
+use crate::ranks::shares_rounds;
+use crate::testing::{float_weights, host_settings, loopback_links, open_on, row, two_place};
+use crate::{Engine, PleConfig, PleRowFormat, PleStore, mistral5};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::time::Duration;
 use tessera_engine_comm::Sockets;
 use tessera_engine_forward::probe::{Launch, Picked};
-use tessera_lower::Recipe;
+use tessera_engine_hooks::own_whole;
+use tessera_graph::Graph;
+use tessera_graph_passes::{Shared, Unshard};
+use tessera_lower::{Knobs, Recipe};
 use tessera_models::hy4::{Config, PlainLatent, stepper};
 use tessera_run::Run;
 
@@ -10,6 +18,120 @@ fn open_vis(g: tessera_graph::Graph, links: Option<[Sockets; 2]>, periodic: Opti
     let mut settings = host_settings();
     settings.profile = periodic;
     open_on(g, links, (16, &Recipe::default(), &settings), (13, false))
+}
+
+/// Shared rounds are the default of one chip alone.
+#[test]
+fn shared_rounds_follow_the_chip() {
+    let mut knobs = Knobs::default();
+    let spins = |k: &Knobs| ["0xe223", "0xe20b", "gb202", "x86_64"].map(|c| shares_rounds(k, c));
+    let ms = |n| Some(Duration::from_millis(n));
+    assert_eq!(spins(&knobs), [ms(2), None, None, None]);
+    knobs.parse("rank_rounds:shared=0").unwrap();
+    assert_eq!(spins(&knobs), [None; 4]);
+    for knob in ["shared=1", "spin_us=5000"] {
+        knobs.parse(&format!("rank_rounds:{knob}")).unwrap();
+    }
+    assert_eq!(spins(&knobs), [ms(5); 4]);
+}
+
+/// The weights a B70 keeps whole, with one `shard` setting.
+fn whole(setting: &str) -> Option<Unshard> {
+    let mut knobs = Knobs::default();
+    knobs.parse(&format!("shard:{setting}")).expect("knob");
+    Some(own_whole(&knobs, "0xe223"))
+}
+
+/// Each default of a B70 spares its ranks some traffic.
+#[test]
+fn defaults_send_less() {
+    // Values one of four ranks receives in a 512-row piece.
+    let received = |setting: &str| -> usize {
+        let served = (gated(true), gated_recipe());
+        let end = plan(served, (true, 1), 512, whole(setting));
+        let from_peers = |s: &tessera_lower::Step| {
+            let (name, len) = (s.kernel.name(), s.write.len);
+            match name.split(' ').next().unwrap_or_default() {
+                "all_gather" | "gather_rows" => 3 * len / 4,
+                "reduce_scatter" => 3 * len,
+                "all_reduce" => 3 * len / 2,
+                _ => 0,
+            }
+        };
+        end.steps.iter().map(from_peers).sum()
+    };
+    let on = received("own_shared=3");
+    let levels = ["own_shared=0", "own_shared=1", "own_shared=2"];
+    for off in levels.into_iter().chain(["own_narrow=0", "own_turn=0"]) {
+        let without = received(off);
+        assert!(on < without, "{off}: {without}, with every default {on}");
+    }
+}
+
+/// The most memory that stages `less` but not `all`.
+fn tight(e: &mut Engine) -> u64 {
+    let ladder = e.owned_sync.as_ref().expect("forms to agree on");
+    let plans = [&ladder.pending, &ladder.lower[0].pending];
+    let [all, less] = plans.map(|p| p.clone().expect("a plan"));
+    let base = e.runner.base_mut();
+    let mut fits = |plan: &tessera_lower::Plan, bytes| {
+        base.budget = Some(bytes);
+        base.validate_stage(plan).is_ok()
+    };
+    let (mut low, mut high) = (0, 1 << 40);
+    while high - low > 1 {
+        let mid = u64::midpoint(low, high);
+        if fits(&all, mid) {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    assert!(fits(&less, low) && !fits(&all, low));
+    low
+}
+
+/// Room lost while loading takes all ranks down one form.
+#[test]
+fn ranks_step_down() {
+    let mut c = mistral5::Config::mistral5_small();
+    (c.stack.ffn, c.routed_hidden) = (512, 64);
+    (c.shared_ffn, c.dense_ffn) = (1024, 1024);
+    let g = mistral5::stepper::<mistral5::Moe>(&c);
+    let mut r = Recipe::default();
+    for knob in [
+        "ranks:own_rows=4",
+        "batch:rows=4",
+        "shard:own_shared=2",
+        "shard:own_narrow=1",
+        "shard:own_turn=1",
+    ] {
+        r.shape.parse(knob).unwrap();
+    }
+    let (g1, r1) = (g.clone(), r.clone());
+    let [[s0, s1], [c0, c1]] = loopback_links();
+    let open = |g: Graph, r: &Recipe, s: Sockets, c: Sockets, short: bool| {
+        let (rules, place) = ((r, &host_settings()), two_place(true));
+        let stored = float_weights(&g, 5);
+        let mut e = Engine::open_ranked(g, 16, rules, place, s, Box::new(c)).unwrap();
+        if short {
+            let bytes = tight(&mut e);
+            e.runner.base_mut().budget = Some(bytes);
+        }
+        e.ready().unwrap();
+        e.runner.base_mut().budget = None;
+        let kept = e.whole.expect("whole attention weights");
+        assert!(kept.narrow && !kept.turn && kept.shared == Shared::Off);
+        e.load(&stored).unwrap();
+        e
+    };
+    let peer = std::thread::spawn(move || open(g1, &r1, s1, c1, true).follow().unwrap());
+    let mut lead = open(g.clone(), &r, s0, c0, false);
+    let mut alone = open_on(g, None, (16, &r, &host_settings()), (5, false));
+    let rows: Vec<_> = (0..8).map(|i| row(0, i + 1, i)).collect();
+    assert_eq!(lead.step(&rows).unwrap(), alone.step(&rows).unwrap());
+    lead.dismiss().unwrap();
+    peer.join().unwrap();
 }
 
 #[test]
@@ -169,6 +291,15 @@ fn ranks_park_profile_carries() {
     drop(parked);
 }
 
+/// A plain table of 64 token rows.
+pub(crate) fn token_table(name: &str) -> PleConfig {
+    let raw: Vec<u8> = (0..64 * 128)
+        .flat_map(|i| (((i as f32) * 0.013).sin() * 0.25).to_le_bytes())
+        .collect();
+    let path = tessera_testkit::stage(name, &raw);
+    PleConfig::direct(path, 0, PleRowFormat::F32, 64, 128, 16)
+}
+
 type PosLog = std::sync::Arc<std::sync::Mutex<Vec<Vec<u32>>>>;
 type ReadCount = std::sync::Arc<std::sync::atomic::AtomicUsize>;
 
@@ -193,7 +324,6 @@ impl Run for ReadSpy {
         mut agree_range(v: u64) -> Result<(u64, u64), tessera_run::Error>;
         mut agree_bytes(b: &[u8]) -> Result<bool, tessera_run::Error>;
         mut abort_replan() -> Result<(), tessera_run::Error>;
-        mut require_replan_vote() -> ();
     }
     fn agree_prep(&mut self, r: Result<(), tessera_run::Error>) -> Result<(), tessera_run::Error> {
         self.4.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -226,19 +356,14 @@ impl Run for ReadSpy {
 #[test]
 fn fill_local_zigzag() {
     use crate::testing::{open_ready, wrap_runner};
-    use crate::{Head, Hooks, PleConfig, PleRowFormat, PleStore, Row};
-    use std::sync::{Arc, atomic::AtomicUsize, atomic::Ordering::Relaxed};
+    use crate::{Head, Hooks, Row};
     use tessera_graph::Role;
     use tessera_models::{mla, mtp};
     let mut cfg = mla::Config::glm53_small();
     (cfg.stack.max_context, cfg.stack.ffn) = (64, 512);
     cfg.stack.taps = vec![mtp::tap_layer(&cfg)];
     let g = mla::stepper_host_embed::<mla::RotatedMoe>(&cfg);
-    let raw: Vec<u8> = (0..64 * 128)
-        .flat_map(|i| (((i as f32) * 0.013).sin() * 0.25).to_le_bytes())
-        .collect();
-    let path = tessera_testkit::stage("fill-local-zz.f32", &raw);
-    let ple = PleConfig::direct(path, 0, PleRowFormat::F32, 64, 128, 16);
+    let ple = token_table("fill-local-zz.f32");
     let sp = |lo: u32, n: u32| -> Vec<Row> {
         (0..n)
             .map(|i| row(0, ((lo + i) * 3 + 1) % 32, lo + i))
@@ -294,7 +419,7 @@ fn fill_local_zigzag() {
     wrap_runner(&mut e0, |r| {
         Box::new(ReadSpy(r, spy, pos_port, pl, ReadCount::default()))
     });
-    for (rows, last, kind) in [(&ch[0], &[3u32][..], 1u8), (&ch[3], &[7u32][..], 3)] {
+    for (rows, last, kind) in [(&ch[0], &[3u32][..], 1), (&ch[3], &[7u32][..], 3)] {
         for (picks, wants) in [(&[][..], e0.fill_wants()), (last, e0.wants_full())] {
             let feed = |d| {
                 e0.build_sliced_feeds(rows, picks, Head::Full(None), wants, (false, d))
@@ -302,7 +427,8 @@ fn fill_local_zigzag() {
                     .0
             };
             let (no, yes) = (feed(false), feed(true));
-            assert!(no.order.is_none() && yes.order.is_some() && yes.graph == kind);
+            assert!(no.order.is_none() && yes.order.is_some());
+            assert_eq!((yes.graph.0, yes.graph.1), (false, kind));
         }
     }
     let got = run(&mut e0, &ch, Some(&reads));
@@ -334,7 +460,6 @@ fn run_one(e: &mut Engine, tok: u32, pos: u32) -> Result<(), crate::Error> {
 fn run_sliced_barriers() {
     use crate::Error;
     use crate::testing::{open_ready, wrap_runner};
-    use std::sync::atomic::Ordering::Relaxed;
     use tessera_run::Error as RunError;
     let mut cfg = Config::hy4_small();
     cfg.stack.max_seqs = 4;
@@ -347,7 +472,7 @@ fn run_sliced_barriers() {
         run_one(&mut e, 1, 0).unwrap();
         let bad = run_one(&mut e, 1, 999);
         run_one(&mut e, 2, 1).unwrap();
-        e.runner.require_replan_vote();
+        e.runner.base_mut().votes_replans = true;
         e.context = 1;
         (bad, e.follow())
     });
@@ -364,10 +489,64 @@ fn run_sliced_barriers() {
     assert_eq!(agrees.load(Relaxed), 3);
     run_one(&mut e0, 2, 1).unwrap();
     assert_eq!(agrees.load(Relaxed), 5);
-    e0.runner.require_replan_vote();
+    e0.runner.base_mut().votes_replans = true;
     let h0_err = e0.step(&[row(0, 1, 2)]).map(drop);
     let (f_bad, f_heed) = f.join().unwrap();
     let ro = |r: &Result<_, Error>| matches!(r, Err(Error::Run(RunError::RankOrder)));
     assert!(ro(&e0_bad) && matches!(f_bad, Err(Error::RowPlace)));
     assert!(ro(&h0_err) && matches!(f_heed, Err(Error::RowPlace)));
+}
+
+/// Full Nano keeps all 28 joined sums and fusions.
+#[test]
+fn nano_joins_sums() {
+    use crate::Place;
+    use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
+    use tessera_graph::{DType, Parts, Role, trim};
+    use tessera_graph_passes::coalesce_moe_sums;
+    use tessera_lower::form::{BF16_FORM, FP8_FORM};
+    use tessera_lower::{Cache, Cluster, Compute, Device, Pins, Platform, Wants, ZoneKind};
+
+    let mut recipe = Recipe {
+        pins: Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM),
+        compute: Compute::Bf16,
+        kept: Engine::paged_layout(),
+        ..Recipe::default()
+    };
+    recipe.settle();
+    let chip = Platform::preset("intel", "0xe223").expect("0xe223 preset");
+    let mut dev = Device::default().on(chip).with(&recipe);
+    let place = Place::new(Cluster::mesh(4, ZoneKind::Gpu), Parts::even(4))
+        .with_moe_tp(true)
+        .with_wire(Some(DType::Bf16));
+    let cfg = mistral5::Config::nano(16, 131_072);
+    let raw = trim(&mistral5::stepper::<mistral5::Moe>(&cfg), 0).unwrap();
+    let split = place.split(&raw, (&recipe.pins, &recipe.sums, &dev));
+    let base = coalesce_moe_sums(&split.unwrap(), 4);
+    dev.knobs.parse("p2p_sum:intel_fuse_wide=1").unwrap();
+    let dev = place.device(dev);
+    let sizes = vec![
+        (Seqs, 1),
+        (Rows, 32),
+        (Context, 131_072),
+        (Segments, 1),
+        (Picks, 1),
+    ];
+    let wants = Wants::roles(&base, 0, &[Role::Logits]);
+    let mut cache = Cache::default();
+    let (plan, _) = cache
+        .wanting(&base, 0, wants, &sizes, &[Context], &dev)
+        .unwrap();
+    let wide = (cfg.stack.hidden as usize + cfg.routed_hidden as usize) * 32;
+    let narrow = cfg.stack.hidden as usize * 32;
+    let joined = plan.steps.windows(2).filter(|w| {
+        let (sum, next) = (&w[0], &w[1]);
+        sum.kernel.name() == "all_reduce"
+            && sum.write.len == wide
+            && next.kernel.name().starts_with("intel_wide_write_read_norm")
+            && next.reads[1].buffer == sum.write.buffer
+            && next.reads[1].offset == sum.write.offset
+            && next.reads[1].len == narrow
+    });
+    assert_eq!(joined.count(), 28);
 }

@@ -1,14 +1,62 @@
 //! Tree-mask speculative verification and snapshot KV compaction.
 
+use crate::reads::Own;
 use crate::{Engine, Error, Row, launch_of, row_bucket};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 use std::time::Instant;
 use tessera_engine_hooks::entries::conf_k;
-use tessera_engine_hooks::{Pick, TapsBuf, VerifyOut, visual};
+use tessera_engine_hooks::{Pick, TapsBuf, VerifyOut, unembed_meta, visual};
 use tessera_graph::DimName::{self, Context, Rows, Segments, Seqs};
-use tessera_graph::Role;
+use tessera_graph::{EntryKind, Graph, Role};
+use tessera_graph_passes::entry_weights;
 use tessera_interp::Tensor;
-use tessera_lower::{PEEK, Slot, Wants};
+use tessera_lower::{Cache, Device, PEEK, Plan, Slot, Wants};
 use tessera_speculate::{MAX_TREE_NODES, parents_from_meta};
+
+/// The entries that draft from the target's hidden rows.
+pub(crate) struct Unembed {
+    /// The entry that reads the target's own head.
+    full: Option<usize>,
+    /// The widest prefix of that head it can read.
+    pub(crate) cap: Option<usize>,
+    /// The entry with a shorter head, and its token ids.
+    pub(crate) short: Option<(usize, Arc<[u32]>)>,
+}
+
+impl Unembed {
+    pub(crate) fn of(graph: &Graph) -> Self {
+        let (full, cap) = unembed_meta(graph);
+        let short = None;
+        Self { full, cap, short }
+    }
+
+    /// Sizes that plan `rows` hidden rows.
+    fn sizes(&self, rows: usize, vocab: Option<usize>) -> Vec<(DimName, u64)> {
+        let mut sizes = vec![(Rows, rows as u64)];
+        sizes.extend(vocab.map(|v| (DimName::named("DraftVocab"), v as u64)));
+        sizes
+    }
+
+    /// Lets `base` load the weights that only drafts read.
+    pub(crate) fn hold_weights(
+        &self,
+        base: &mut Plan,
+        (graph, device): (&Graph, &Device),
+        plans: &mut Cache,
+    ) -> Result<(), Error> {
+        for (at, entry) in graph.entries.iter().enumerate() {
+            let drafts = entry.kind == EntryKind::Forward
+                && entry.inputs.iter().all(|p| p.role == Role::Taps);
+            let held = |w: &u32| base.weights.iter().any(|l| l.weight == *w);
+            if drafts && !entry_weights(graph, at).iter().all(held) {
+                let drafted = plans.lower(graph, at, &self.sizes(1, self.cap), device)?;
+                base.hold_weights(&drafted);
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Prepared unembed plan and slot bindings awaiting input upload.
 pub(crate) struct UnembedPlan {
@@ -19,6 +67,17 @@ pub(crate) struct UnembedPlan {
     pub(crate) out_slot: Slot,
     pub(crate) logits_slot: Option<Slot>,
     pub(crate) top_k: Option<usize>,
+    /// The columns `out_slot` holds, where ranks pick apart.
+    pub(crate) own: Option<Own>,
+}
+
+/// The arguments and results of one unembed pass.
+pub(crate) struct HeadPass {
+    pub(crate) entry: usize,
+    pub(crate) sizes: Vec<(DimName, u64)>,
+    pub(crate) roles: &'static [Role],
+    pub(crate) top_k: Option<usize>,
+    own: Option<Own>,
 }
 
 /// Repeats the last `width` words of `src` to `filled` rows.
@@ -68,6 +127,75 @@ fn validate_tree_parents(rows: &[Row], tree_meta: &[u32]) -> Result<Vec<u32>, Er
 }
 
 impl Engine {
+    /// Lets drafts read the shorter head that holds `ids`.
+    pub fn set_draft_ids(&mut self, ids: Arc<[u32]>) -> Result<(), Error> {
+        let short = |&at: &usize| {
+            self.graph.entries[at].kind == EntryKind::Forward
+                && crate::width(&self.graph, at, Role::Logits) == Some(ids.len())
+                && self.own_part(at).is_some()
+        };
+        let entry = (0..self.graph.entries.len()).find(short);
+        // Prefixes of the full head are cut another way.
+        let entry = entry.filter(|_| self.unembed.cap.is_none());
+        let mut digest = DefaultHasher::new();
+        ids.hash(&mut digest);
+        let (low, high) = self.runner.agree_range(digest.finish())?;
+        if low != high {
+            return Err(tessera_run::Error::OutputsDisagree.into());
+        }
+        self.unembed.short = Some((entry.ok_or(Error::Taps)?, ids));
+        Ok(())
+    }
+
+    /// The unembed pass that drafts `filled` rows from `vocab_limit` ids.
+    pub(crate) fn head_pass(
+        &self,
+        filled: usize,
+        vocab_limit: Option<usize>,
+        want_lp: bool,
+    ) -> Result<HeadPass, Error> {
+        let full = self.unembed.full.ok_or(Error::Taps)?;
+        let short = self.unembed.short.as_ref();
+        let short = short.filter(|(_, ids)| vocab_limit == Some(ids.len()));
+        let entry = short.map_or(full, |(entry, _)| *entry);
+        let active_vocab = self
+            .unembed
+            .cap
+            .map(|cap| vocab_limit.unwrap_or(cap).clamp(1, cap));
+        let top_k = want_lp
+            .then(|| conf_k(&self.graph, full))
+            .flatten()
+            .filter(|&k| active_vocab.is_none_or(|v| v >= k));
+        let want_logits = want_lp
+            && top_k.is_none()
+            && self.graph.entries[entry]
+                .outputs
+                .iter()
+                .any(|o| o.role == Role::Logits);
+        let own = match active_vocab {
+            None if !want_logits => self.own_part(entry),
+            _ => None,
+        };
+        let ids = short.map(|(_, ids)| ids.clone());
+        let own = own.map(|(first, width)| Own { first, width, ids });
+        let roles: &[Role] = if own.is_some() {
+            &[Role::OwnLogits]
+        } else if top_k.is_some() {
+            &[Role::Candidates, Role::Picks]
+        } else if want_logits {
+            &[Role::Tokens, Role::Logits]
+        } else {
+            &[Role::Tokens]
+        };
+        Ok(HeadPass {
+            entry,
+            sizes: self.unembed.sizes(filled, active_vocab),
+            roles,
+            top_k,
+            own,
+        })
+    }
+
     /// Plans an unembed pass and agrees plan/replan across ranks.
     pub(crate) fn plan_unembed(
         &mut self,
@@ -77,7 +205,15 @@ impl Engine {
     ) -> Result<UnembedPlan, Error> {
         self.require_synced()?;
         let prep_plan = (|| -> Result<_, Error> {
-            let entry = self.unembed.ok_or(Error::Taps)?;
+            let filled = row_bucket(rows);
+            let HeadPass {
+                entry,
+                sizes,
+                roles,
+                top_k,
+                own,
+            } = self.head_pass(filled, vocab_limit, want_lp)?;
+            let want_logits = roles.contains(&Role::Logits);
             let width = self.graph.entries[entry]
                 .inputs
                 .first()
@@ -89,31 +225,6 @@ impl Engine {
             if rows == 0 {
                 return Err(Error::Rows);
             }
-            let filled = row_bucket(rows);
-            let mut sizes = vec![(DimName::Rows, filled as u64)];
-            let active_vocab = self
-                .draft_vocab_cap
-                .map(|cap| vocab_limit.unwrap_or(cap).clamp(1, cap));
-            if let Some(v) = active_vocab {
-                sizes.push((DimName::named("DraftVocab"), v as u64));
-            }
-            let top_k = want_lp
-                .then(|| conf_k(&self.graph, entry))
-                .flatten()
-                .filter(|&k| active_vocab.is_none_or(|v| v >= k));
-            let want_logits = want_lp
-                && top_k.is_none()
-                && self.graph.entries[entry]
-                    .outputs
-                    .iter()
-                    .any(|o| o.role == Role::Logits);
-            let roles: &[Role] = if top_k.is_some() {
-                &[Role::Candidates, Role::Picks]
-            } else if want_logits {
-                &[Role::Tokens, Role::Logits]
-            } else {
-                &[Role::Tokens]
-            };
             let wants = Wants::roles(&self.graph, entry, roles);
             let (plan, bound) =
                 self.plans
@@ -130,7 +241,9 @@ impl Engine {
                     .map(|i| plan.outputs[i].slot)
             };
             let in_slot = plan.inputs[0];
-            let (out_slot, logits_slot) = if top_k.is_some() {
+            let (out_slot, logits_slot) = if own.is_some() {
+                (slot_of(Role::OwnLogits).ok_or(Error::Taps)?, None)
+            } else if top_k.is_some() {
                 (
                     slot_of(Role::Candidates).ok_or(Error::Taps)?,
                     Some(slot_of(Role::Picks).ok_or(Error::Taps)?),
@@ -149,19 +262,18 @@ impl Engine {
                 out_slot,
                 logits_slot,
                 top_k,
+                own,
             };
             Ok((plan, bound, up))
         })();
         let (plan, bound, mut up) = self.agree_prep(prep_plan)?;
-        let cur = self.runner.plan();
+        let cur = &self.runner.base().plan;
         let had_commit = !cur.commit().is_empty();
-        let same = self.kept_plan.as_ref().is_some_and(|k| {
-            cur.id != 0 && k.id == cur.id && k.buffers == cur.buffers && k.weights == cur.weights
-        });
-        if !cur.kept.is_empty() && !same {
-            self.kept_plan = Some(cur.clone());
+        if !cur.kept.is_empty() {
+            self.kept_plan = Some(Arc::clone(cur));
         }
         self.invalidate_bias_upload();
+        self.invalidate_allow_ones();
         up.replan = (|| -> Result<(), Error> {
             self.runner.replan_shared(plan)?;
             if had_commit && let Some(v) = &mut self.verified {
@@ -400,7 +512,17 @@ impl Engine {
             self.runner.replan_shared(plan)?;
             self.upload_tables(tables)?;
             self.runner.bind_all(&bound);
-            let _ = self.feed_with_ple(&ple_feeds, &[], 0, rows, filled, None, None, &mut feeds)?;
+            let _ = self.feed_with_ple(
+                &ple_feeds,
+                &[],
+                &[],
+                0,
+                rows,
+                filled,
+                None,
+                None,
+                &mut feeds,
+            )?;
             Ok(())
         })();
         self.agree_prep(prep)?;
@@ -480,6 +602,7 @@ impl Engine {
         }
         let tables = (plan.table, plan.index_table);
         self.invalidate_bias_upload();
+        self.invalidate_allow_ones();
         let prep = (|| -> Result<(), Error> {
             self.runner.replan_shared(plan)?;
             self.upload_tables(tables)?;

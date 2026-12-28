@@ -7,21 +7,26 @@ use crate::ranks::ParkedProfile;
 use crate::sample::{Sampler, Target, Weights, accept, take};
 use crate::{
     Allowed, Engine, Error, Event, Hooks, Reason, Request, Row, Sink, TokenLogprob, VisualPrompt,
-    ends, launch_of,
+    ends,
 };
 use std::collections::VecDeque;
 use std::time::Instant;
 use tessera_engine_hooks::{CoalesceCfg, CoalesceCuts, CoalesceLeader, Live, LiveId, pick_waiting};
 use tessera_engine_settings::progress::Progress;
 use tessera_graph::Role;
-use tessera_lower::{PEEK, Wants};
+use tessera_lower::Wants;
 
+mod apart;
 mod budget;
+mod drawn;
 mod live;
 mod marks;
+mod order;
+mod piece;
 mod runtime;
 mod warm;
 
+pub(crate) use apart::AnswerHooks;
 pub(crate) use runtime::buckets;
 pub use runtime::{Fair, Hold};
 use tessera_engine_forward::probe::sample_at;
@@ -283,6 +288,8 @@ pub struct Batch<'a> {
     /// Live sequences by slot.
     live: Vec<Option<Live>>,
     load: LoadGauge,
+    /// The prompt piece that paused for answers.
+    piece: Option<piece::Piece>,
 }
 
 impl Engine {
@@ -312,21 +319,10 @@ impl Engine {
         entries: &mut Vec<WarmEntry>,
         checks: &mut Vec<HeadCheck>,
     ) {
-        let b = self.row_bucket_ctx();
+        let from = entries.len();
         let mut push = |sample: &[Row], picks: &[u32], wants: Wants, peek: bool| -> usize {
-            let (mut sizes, [filled, _]) = launch_of(sample, picks, self.slots, self.context, b);
-            let peek = self.stateful && peek;
-            if peek {
-                sizes.push((PEEK, 1));
-            }
-            let idx = entries.len();
-            entries.push(WarmEntry {
-                sizes,
-                filled,
-                wants,
-                peek,
-            });
-            idx
+            entries.push(self.warm_entry(sample, picks, wants, peek));
+            entries.len() - 1
         };
         let (sample, picks) = sample_at(rows, prefill, self.slots, self.context, context);
         let wants = self.wants_full();
@@ -382,11 +378,13 @@ impl Engine {
                 key: self.head_pref_key(&sample, &picks, headless, wants),
             });
         }
+        self.warm_own(from, entries);
     }
 }
 
 impl<'a> Batch<'a> {
     pub fn new(engine: &'a mut Engine, policy: Box<dyn Policy>) -> Self {
+        engine.forget_on_ranks();
         let slots = engine.slots;
         let free = (0..slots as u32).rev().collect();
         let shared = engine.lanes.as_ref().is_some_and(Lanes::shared)
@@ -416,6 +414,7 @@ impl<'a> Batch<'a> {
             slot_floor: vec![0; slots],
             live: (0..slots).map(|_| None).collect(),
             load: LoadGauge::default(),
+            piece: None,
         };
         if shared {
             batch.init_kept();
@@ -437,9 +436,11 @@ impl<'a> Batch<'a> {
 
     /// Pauses every answer. Gives them up with the queue.
     pub fn park(mut self) -> Result<Parked, Error> {
+        self.engine.flush_answers();
         if self.live.iter().any(Option::is_some) {
             return Err(Error::Live("live sequences stay in their batch"));
         }
+        self.end_piece()?;
         let profile = self.engine.park_profile()?;
         while let Some(seq) = self.active.pop() {
             self.pause(seq);
@@ -479,6 +480,7 @@ impl<'a> Batch<'a> {
             Some(lanes) => Kept::paged(slots, context, lanes.pages(), lanes.page),
             None => Kept::new(slots, context),
         };
+        let kept = kept.with_tool_worth(self.engine.tool_worth());
         self.kept = Some(kept.with_slack(self.engine.ring_slack));
     }
 
@@ -530,6 +532,7 @@ impl<'a> Batch<'a> {
     fn place_coalesced(&mut self) -> Result<Option<(usize, ExactAdopt, usize)>, Error> {
         let (exact, st) = (self.exact_reuse(), self.engine.stateful());
         let on = !self.waiting.is_empty()
+            && !self.alone()
             && self.engine.rank().is_none_or(|r| r == 0)
             && self.engine.bounded_plan().is_none()
             && (exact || (!st && self.reuse_exact));
@@ -548,6 +551,7 @@ impl<'a> Batch<'a> {
             }
             let cfg = CoalesceCfg::batch(on, exact, st)
                 .with_pregrow(pregrow)
+                .with_cuts(self.cuts())
                 .with_visual_reuse(self.engine.rank().is_none());
             let q = (self.kept.as_mut(), &mut self.free, &self.waiting, 0);
             let cuts = &mut self.coalesce_cuts;
@@ -604,14 +608,7 @@ impl<'a> Batch<'a> {
                 true => 0,
                 false => tokens.len().saturating_sub(1),
             };
-            let placed = match &mut self.kept {
-                Some(kept) if exact => kept.admit_exact_snap(&tokens, limit),
-                Some(kept) => kept
-                    .admit(&tokens, limit)
-                    .map(|(s, k)| ExactAdopt::plain(s, k)),
-                None => self.free.pop().map(|s| ExactAdopt::plain(s, 0)),
-            };
-            let Some(ad) = placed else {
+            let Some(ad) = self.place_paused(&tokens, limit) else {
                 return Ok(());
             };
             let skip = self.adopt(&ad, &tokens[..limit], limit)?;
@@ -621,7 +618,10 @@ impl<'a> Batch<'a> {
             seq.history = tokens[..skip].to_vec();
             seq.pending = tokens[skip..].iter().copied().collect();
             seq.fed = skip;
-            seq.start_pos = skip;
+            // A second reading cuts the prompt as the first.
+            if self.step_rows() == 0 {
+                seq.start_pos = skip;
+            }
             seq.marks = self.plan_marks(&tokens, skip, &seq.request);
             self.coalesce_cuts[ad.slot as usize].clear();
             self.slot_floor[ad.slot as usize] = 0;
@@ -664,7 +664,7 @@ impl<'a> Batch<'a> {
             QUEUE_WAIT.observe(enqueued.elapsed().as_micros() as u64);
             let snaps = SnapTrack::adopted(ad.snaps, ad.restored);
             let mut seq = Seq::new(ad.slot, request, sink, skip, snaps);
-            seq.marks = marks;
+            (seq.marks, seq.start_pos) = (marks, self.cut_start(skip));
             self.engine
                 .set_slot_visual(ad.slot, seq.request.visual.clone());
             if skip > 0 {
@@ -680,7 +680,7 @@ impl<'a> Batch<'a> {
                     self.retire(seq)?;
                 }
                 None => {
-                    seq.prompt_len = seq.fed + seq.pending.len();
+                    seq.begin(self.step_rows() > 0);
                     self.active.push(seq);
                 }
             }
@@ -817,6 +817,9 @@ impl<'a> Batch<'a> {
     pub fn step(&mut self) -> Result<bool, Error> {
         self.engine.settle()?;
         let ran = self.turn();
+        if !matches!(ran, Ok(true)) || !self.busy() {
+            self.engine.flush_answers();
+        }
         self.publish_load();
         if let Some(kept) = &self.kept {
             kept.publish();
@@ -869,25 +872,7 @@ impl<'a> Batch<'a> {
                 }
                 Picked::Ids(self.engine.last_sampled(rows, &params)?)
             }
-            (true, _, allowed) => {
-                let (mut logits, vocab) = self.engine.last_logits(rows)?;
-                let (mut weights, mut units, mut lps) = (Vec::new(), Vec::new(), Vec::new());
-                for (k, &(at, keep)) in owners.iter().enumerate() {
-                    let seq = &mut self.active[at];
-                    let row = &mut logits[k * vocab..(k + 1) * vocab];
-                    let (s, mask) = (&mut seq.sampler, allowed.as_ref().map(|a| &a[k]));
-                    let w = s.weights(row, mask, if keep { &seq.edits } else { &[] });
-                    let u = match keep || !exact {
-                        true => s.unit(),
-                        false => s.unit_at(0),
-                    };
-                    let lp = seq.request.logprobs.filter(|_| keep);
-                    lps.push(lp.map(|n| TokenLogprob::drawn(&w, u, row, n)));
-                    weights.push(w);
-                    units.push(u);
-                }
-                Picked::Drawn(weights, units, lps)
-            }
+            (true, _, allowed) => self.drawn(rows, owners, allowed.as_deref(), exact)?,
             (false, true, allowed) => {
                 let allowed = allowed.unwrap_or_else(|| vec![Allowed::Any; ends.len()]);
                 let ed = |&(a, k): &(usize, bool)| if k { &self.active[a].edits[..] } else { &[] };
@@ -906,8 +891,12 @@ impl<'a> Batch<'a> {
     }
 
     fn turn(&mut self) -> Result<bool, Error> {
+        self.drop_piece()?;
         self.drop_cancelled()?;
         self.policy.turn(&self.active, self.engine.context);
+        if self.piece.is_some() {
+            return self.turn_paused();
+        }
         self.admit()?;
         let mut read = self.read()?;
         while self.fit()? {
@@ -916,11 +905,16 @@ impl<'a> Batch<'a> {
         }
         let scored = self.score_prompt()?;
         let (budget, mixed) = self.rows();
+        if self.start_piece()? || self.feed_alone(budget)? {
+            return self.feed_answers();
+        }
         let rows = loop {
             let seqs: Vec<&Seq> = self.active.iter().filter(|s| !s.scoring_prompt()).collect();
             let mut rows = self.policy.pick(&seqs, self.fold_budget(mixed));
+            self.cut_step(&mut rows);
             self.trim_rows(&mut rows);
             if rows.is_empty() {
+                self.engine.flush_answers();
                 return Ok(read || scored);
             }
             match self.page(&rows) {
@@ -929,11 +923,16 @@ impl<'a> Batch<'a> {
                 Err(e) => return self.fail_over_budget(&rows, e),
             }
         };
-        let ends = ends(&rows);
-        let owners = self.owners(&rows, &ends);
-        let launched = match self.launch_rows(&rows, &ends, &owners, budget) {
+        self.feed(&rows, budget)
+    }
+
+    /// Launches `rows`, then gives each answer its token.
+    fn feed(&mut self, rows: &[Row], budget: usize) -> Result<bool, Error> {
+        let ends = ends(rows);
+        let owners = self.owners(rows, &ends);
+        let launched = match self.launch_rows(rows, &ends, &owners, budget) {
             Ok(out) => out,
-            Err(e) => return self.fail_over_budget(&rows, e),
+            Err(e) => return self.fail_over_budget(rows, e),
         };
         let mut picked = match launched {
             StepOut::Filled(early) => {

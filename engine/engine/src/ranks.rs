@@ -2,11 +2,13 @@
 
 use crate::kept::Kept;
 use crate::{Asks, Engine, Error, Head, Hooks, Place, Row, VisualPrompt};
+use std::time::Duration;
 use tessera_engine_comm::{Backed, HostPool, Transport};
 use tessera_engine_hooks as hooks;
 use tessera_graph::{Bf16, Graph};
 use tessera_kv::{KvConfig, KvMsg, KvStore, StoreStats, decode_msg};
-use tessera_lower::{Recipe, Settings, Wants};
+use tessera_lower::module::Target;
+use tessera_lower::{Knobs, Recipe, Settings, Wants};
 use tessera_run::{Profile, Ranks, Run};
 
 use tessera_engine_forward::variants;
@@ -14,11 +16,40 @@ use tessera_engine_forward::variants;
 use hooks::rank_wire::{decode_visual, encode_visual, exchange_or_abort};
 pub use variants::ParkedProfile;
 pub(crate) use variants::{
-    Buckets, ProfileCarry, ProfileMode, Variant, bucket_ranks, graph_row_cap, has_owned_causal,
-    order_free, pick_graph, pool_aligned, resolve_variant, variant_tag, zigzag_order,
-    zigzag_pool_ratio,
+    Buckets, ProfileCarry, ProfileMode, Variant, Variants, bucket_ranks, graph_row_cap,
+    has_owned_causal, order_free, pick_graph, pool_aligned, resolve_variant, variant_tag,
+    zigzag_order, zigzag_pool_ratio,
 };
 use variants::{decode_profile_mode, encode_periodic_on, merge_ranks, single_rank};
+
+tessera_lower::knob_table! {
+    kernel "rank_rounds" as RoundKnobs;
+    // 1 lets ranks of one host meet in shared memory.
+    shared = 0, knob 0..=1;
+    shared = 1, chip "0xe223";
+    // A rank spins this long, then sleeps on a socket.
+    spin_us = 2000, knob 0..=1_000_000;
+    // 1 lets the launch barrier cover PLE rows on 0xe223.
+    one_prep = 0, knob 0..=1;
+    one_prep = 1, chip "0xe223";
+}
+
+/// How long ranks spin in shared memory, if they do.
+pub fn shared_rounds(settings: &Settings, knobs: &Knobs) -> Option<Duration> {
+    let chip = tessera_run::sizer::platform(settings).arch;
+    shares_rounds(knobs, &chip)
+}
+
+pub(crate) fn shares_rounds(knobs: &Knobs, chip: &str) -> Option<Duration> {
+    let knobs = RoundKnobs::at(knobs, Target { rows: 1, chip });
+    let spin = Duration::from_micros(knobs.spin_us() as u64);
+    (knobs.shared() != 0).then_some(spin)
+}
+
+pub(crate) fn one_prep_on(device: &tessera_lower::Device) -> bool {
+    let chip = device.platform.arch.as_str();
+    chip == "0xe223" && RoundKnobs::at(&device.knobs, Target { rows: 1, chip }).one_prep() != 0
+}
 
 impl Engine {
     /// Opens the rank `sums` names. Launches cross on `control`.
@@ -71,16 +102,13 @@ impl Engine {
     pub fn ready(&mut self) -> Result<(), Error> {
         crate::trim_heap();
         self.check_control()?;
+        let mut mine = hooks::shard_settings(&self.device.knobs, &self.device.platform.arch);
+        mine.extend(hooks::cut_settings(self.knob_reader()));
+        mine.push(("rank_rounds:one_prep", u64::from(self.one_prep_knob()), 0));
         if let Some(control) = self.control.as_mut() {
-            let fp = hooks::rank_wire::guard_fingerprint(&self.graph);
-            let parts = control.exchange(&fp).map_err(tessera_run::Error::from)?;
-            if parts.iter().any(|p| p.as_slice() != fp) {
-                return Err(tessera_run::Error::fatal(
-                    "router guard configuration differs across ranks",
-                    tessera_run::Error::Inconsistent,
-                )
-                .into());
-            }
+            let say = hooks::rank_wire::encode_ready(&self.graph, &mine);
+            let parts = control.exchange(&say).map_err(tessera_run::Error::from)?;
+            hooks::rank_wire::check_ready(&parts, &mine)?;
         }
         if self.owned_sync.is_some() {
             return self.sync_owned_attn();
@@ -109,29 +137,10 @@ impl Engine {
                 continue;
             }
             if told.is_empty() {
+                self.forget_piece();
                 return Ok(None);
             }
-            let prep = (|| -> Result<_, Error> {
-                self.require_synced()?;
-                let t = hooks::decode_launch(&told).ok_or(Error::Wire)?;
-                self.check_launch(&t.rows, &t.picks, &t.head)?;
-                self.check_state_ops(&t.state_ops)?;
-                if let (Some(lanes), false) = (&mut self.lanes, t.patches.is_empty()) {
-                    lanes.apply(&t.patches);
-                }
-                if !t.copies.is_empty() {
-                    self.ensure_kept_plan()?;
-                    for &(page, copy, sparse) in &t.copies {
-                        if !self.runner.copy_kept_pages(page, &[copy], sparse)? {
-                            return Err(Error::RowPlace);
-                        }
-                    }
-                }
-                self.replay_state_ops(&t.state_ops)?;
-                self.follow_bounded(&t.rows)?;
-                Ok(t)
-            })();
-            let t = match prep {
+            let t = match self.taken(&told) {
                 Ok(t) => t,
                 Err(e) => {
                     if let Some(b) = &mut self.bounded {
@@ -157,6 +166,7 @@ impl Engine {
 
     /// Ends each other rank's `follow`.
     pub fn dismiss(&mut self) -> Result<(), Error> {
+        self.forget_piece();
         self.flush_state_ops()?;
         self.told(&[]).map(|_| ())
     }
@@ -173,7 +183,7 @@ impl Engine {
     }
 
     /// Replays queued state ops before a control transition.
-    fn flush_state_ops(&mut self) -> Result<(), Error> {
+    pub(crate) fn flush_state_ops(&mut self) -> Result<(), Error> {
         if !self.is_lead() {
             return Ok(());
         }
@@ -261,10 +271,8 @@ impl Engine {
                     *x = f32::from(Bf16::from(*x));
                 }
             }
-            if self
-                .round(&encode_visual(SET_VISUAL, slot, visual.as_ref()))
-                .is_err()
-            {
+            let told = encode_visual(SET_VISUAL, slot, visual.as_ref());
+            if self.flush_state_ops().is_err() || self.round(&told).is_err() {
                 return;
             }
         }
@@ -312,6 +320,8 @@ impl Engine {
                 BOUNDED_OPS => self.apply_bounded(rest)?,
                 RESIZE_KV => self.apply_kv_resize(rest)?,
                 KV_MOVES => self.apply_kv_moves(rest)?,
+                SLICE_START => self.follow_start(rest)?,
+                SLICE_NEXT => self.follow_next(rest)?,
                 STATE_OPS => {
                     self.replay_state_ops(&hooks::decode_state_frame(rest).ok_or(Error::Wire)?)?
                 }
@@ -602,6 +612,15 @@ impl Engine {
         h: &Head,
         w: Wants,
     ) -> Result<(), Error> {
+        self.announce_as(LAUNCH.to_le_bytes().to_vec(), (r, p, h, w))
+    }
+
+    /// As `announce`, with the bytes `told` first.
+    pub(crate) fn announce_as(
+        &mut self,
+        mut told: Vec<u8>,
+        (r, p, h, w): (&[Row], &[u32], &Head, Wants),
+    ) -> Result<(), Error> {
         if !self.is_lead() {
             return Ok(());
         }
@@ -615,15 +634,9 @@ impl Engine {
         }
         let patch = self.lanes.as_ref().map(|l| l.pending()).unwrap_or_default();
         let o = self.pending_state_ops.as_ref().ok_or(Error::Wire)?;
-        self.told(&hooks::encode_launch(
-            r,
-            p,
-            h,
-            w,
-            &patch,
-            &self.pending_copies,
-            o,
-        ))?;
+        let launch = hooks::encode_launch(r, p, h, w, &patch, &self.pending_copies, o);
+        told.extend(launch);
+        self.round(&told)?;
         self.pending_copies.clear();
         self.pending_state_ops = Some(Vec::new());
         Ok(())
@@ -799,6 +812,8 @@ impl Engine {
             self.ensure_kept_plan()?;
         }
         if lead && self.is_lead() {
+            // The store reads states that queued work still saves.
+            self.flush_state_ops()?;
             let _ = self.told(&msg.encode())?;
         }
         let (store, run) = (self.kv_store.as_mut().expect("kv_store"), &mut self.runner);
@@ -894,6 +909,11 @@ impl Engine {
         Ok(parts.into_iter().filter_map(f).fold(mine, u32::min) as usize)
     }
 
+    /// Whether `rank_rounds:one_prep` is enabled on 0xe223.
+    pub fn one_prep_knob(&self) -> bool {
+        self.one_prep_agreed
+    }
+
     /// Agrees preparation outcomes across ranks on the sum transport.
     pub(crate) fn agree_prep<T>(&mut self, res: Result<T, Error>) -> Result<T, Error> {
         let local = match &res {
@@ -956,6 +976,8 @@ pub(crate) const RESIZE_KV: u32 = 5;
 const STATE_OPS: u32 = 6;
 pub(crate) const BOUNDED_OPS: u32 = 7;
 pub(crate) const KV_MOVES: u32 = 8;
+pub(crate) const SLICE_START: u32 = 9;
+pub(crate) const SLICE_NEXT: u32 = 10;
 
 /// One word from rank 0 to another rank.
 enum Heard {

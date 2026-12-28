@@ -6,7 +6,7 @@ use tessera_engine_forward::probe::Launch::{Decode, Prefill};
 use tessera_engine_forward::probe::{Lowered, Picked::Owned};
 use tessera_graph::{DType, DimName, Graph, Op, Parts, PathSeg, Stage, trim};
 use tessera_graph_passes::{
-    DEFAULT_MIN_GATHER_ELEMS as MIN_G, MoeShard, OwnOpts, has_owned_router, own_rows_opts,
+    DEFAULT_MIN_GATHER_ELEMS as MIN_G, MoeShard, OwnOpts, Unshard, has_owned_router, own_rows_opts,
     shard_with,
 };
 use tessera_interp::{Tensor, run, run_parts};
@@ -58,8 +58,14 @@ fn tp4_router_rep() {
     let layers = cfg.stack.layers as usize;
     for (g, n) in [(&fl, layers), (&fl_trim, layers - 1)] {
         let sh = tp4(g, DType::Fp8);
-        for opts in [OwnOpts::attn(0, false), OwnOpts::attn(16_000_000, false)] {
-            let (ow, rep) = own_rep(&sh, opts);
+        for elems in [0, 16_000_000] {
+            let (ow, rep) = own_rep(
+                &sh,
+                OwnOpts::attn(Unshard {
+                    elems,
+                    ..Unshard::default()
+                }),
+            );
             assert!(has_owned_router(&ow) && !has_owned_router(&rep));
             assert!(
                 rep.weights
@@ -92,7 +98,8 @@ fn tp4_router_parity() {
         layers: vec![(1, vec![2, 5]), (3, vec![0])],
     });
     let stp = stepper::<Moe>(&sm);
-    let (ow, rep) = own_rep(&tp4(&stp, DType::F32), OwnOpts::attn(0, false));
+    let opts = OwnOpts::attn(Unshard::default());
+    let (ow, rep) = own_rep(&tp4(&stp, DType::F32), opts);
     let sizes = [
         (DimName::Seqs, 2),
         (DimName::Context, 16),

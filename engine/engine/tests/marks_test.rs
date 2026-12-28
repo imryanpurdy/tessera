@@ -168,6 +168,16 @@ fn talk(k: u32) -> Vec<u32> {
 fn snap_floor_waits() {
     use tessera_models::qwen4_exp::{Config as Q4, Moe, stepper as q4};
     let floor = |f: u32| format!("kv:snap_floor_mib={f}");
+    let unsaved = || {
+        let text = tessera_engine::settings::metrics::text();
+        let of = |l: &str| {
+            l.strip_prefix("tessera:kv_unsaved_states_total ")?
+                .parse()
+                .ok()
+        };
+        text.lines().find_map(of).unwrap_or(0_u64)
+    };
+    let before = unsaved();
     for (f, saved) in [(0, true), (u32::MAX, false)] {
         let mut e = opener(q4::<Moe>(&Q4::tiny()), 3, 16, &floor(f))();
         let got = [
@@ -176,6 +186,8 @@ fn snap_floor_waits() {
             e.copy_state(0, 2, true),
         ];
         assert_eq!(got.map(Result::unwrap), [saved, saved, true]);
+        // Only a refused save counts, not a missing load.
+        assert_eq!(unsaved() - before, u64::from(!saved));
     }
     // Zero-byte snapshots pass under any floor.
     let (g, _) = tessera_engine::testing::toy_decoder(4, 64, 5);
