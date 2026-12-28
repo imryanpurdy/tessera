@@ -34,16 +34,20 @@ const PAGE: usize = 2 << 20;
 /// Whether two addresses of a buffer could share memory.
 pub fn shares_page(at: u64, size: usize) -> bool {
     // Some kernels map an update's entry 511 like its first.
-    let at = at as usize;
-    let pages = (at % PAGE + size).div_ceil(PAGE);
-    let head = pages.min(512 - at / PAGE % 512);
-    head == 511 || (pages - head) % 512 == 511
+    let shares = |pages: usize| {
+        let head = pages.min(512 - at as usize / PAGE % 512);
+        head == 511 || (pages - head) % 512 == 511
+    };
+    // A page used in part may not count as one.
+    let end = at as usize % PAGE + size;
+    shares(end / PAGE) || shares(end.div_ceil(PAGE))
 }
 
 /// Size to request from a table's start.
 pub fn unshared_size(size: usize) -> usize {
     // There, only the last table can get 511 entries.
-    let short = size.div_ceil(PAGE) % 512 == 511;
+    let size = size.next_multiple_of(PAGE);
+    let short = size / PAGE % 512 == 511;
     size + if short { PAGE } else { 0 }
 }
 
