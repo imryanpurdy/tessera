@@ -1,0 +1,199 @@
+// Intel Xe2 SIMD16 three-way fused causal conv1d (taps=4, dil=1) + SiLU.
+
+// Explicit four-lane FMA matching host C and Xe2 hardware.
+static inline float4 ct_fma4(float4 a, float4 b, float4 c) {
+    return (float4)(
+        fma(a.s0, b.s0, c.s0),
+        fma(a.s1, b.s1, c.s1),
+        fma(a.s2, b.s2, c.s2),
+        fma(a.s3, b.s3, c.s3));
+}
+
+// Rounds four FP32 lanes through BF16 precision.
+static inline float4 ct_bf4(float4 v) {
+    return (float4)(
+        idl_bf2f(idl_f2bf(v.s0)),
+        idl_bf2f(idl_f2bf(v.s1)),
+        idl_bf2f(idl_f2bf(v.s2)),
+        idl_bf2f(idl_f2bf(v.s3)));
+}
+
+// Applies exact scalar SiLU to four lanes.
+static inline float4 ct_silu4(float4 v) {
+    return (float4)(
+        v.s0 / (1.0f + exp(-v.s0)),
+        v.s1 / (1.0f + exp(-v.s1)),
+        v.s2 / (1.0f + exp(-v.s2)),
+        v.s3 / (1.0f + exp(-v.s3)));
+}
+
+// Loads four tap vectors for four contiguous channels.
+static inline void ct_load_taps(
+    global const void *w_ptr,
+    uint c0,
+    uint w_bf,
+    float4 tw[4]
+) {
+    float4 r0 = idl_ld4(w_ptr, (ulong)c0, w_bf);
+    float4 r1 = idl_ld4(w_ptr, (ulong)(c0 + 1u), w_bf);
+    float4 r2 = idl_ld4(w_ptr, (ulong)(c0 + 2u), w_bf);
+    float4 r3 = idl_ld4(w_ptr, (ulong)(c0 + 3u), w_bf);
+    tw[0] = (float4)(r0.s0, r1.s0, r2.s0, r3.s0);
+    tw[1] = (float4)(r0.s1, r1.s1, r2.s1, r3.s1);
+    tw[2] = (float4)(r0.s2, r1.s2, r2.s2, r3.s2);
+    tw[3] = (float4)(r0.s3, r1.s3, r2.s3, r3.s3);
+}
+
+// Zero-SLM fused Q/K/V ragged causal conv4 + SiLU kernel.
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(64, 1, 1)))
+__kernel void intel_conv_tri(
+    global const void *x0,
+    global const void *w0_buf,
+    global const void *x1,
+    global const void *w1_buf,
+    global const void *x2,
+    global const void *w2_buf,
+    global const uint *slots,
+    global const uint *positions,
+    global const float *st0,
+    global const float *st1,
+    global const float *st2,
+    global void *out0,
+    global void *out1,
+    global void *out2,
+    global float *kp0,
+    global float *kp1,
+    global float *kp2,
+    uint seqs,
+    uint w0,
+    uint w1,
+    uint w2,
+    uint rows,
+    uint flags
+) {
+    uint q0 = w0 >> 2u;
+    uint q1 = w1 >> 2u;
+    uint q2 = w2 >> 2u;
+    uint qid = get_group_id(0) * 64u + get_local_id(0);
+    uint s = get_group_id(1);
+    if (s >= seqs || qid >= q0 + q1 + q2) {
+        return;
+    }
+
+    uint first_r = rows;
+    for (uint r = 0u; r < rows; r++) {
+        if (slots[r] == s) {
+            first_r = r;
+            break;
+        }
+    }
+    if (first_r == rows) {
+        return;
+    }
+
+    global const void *x;
+    global const void *wp;
+    global const float *st;
+    global void *out;
+    global float *kp;
+    uint w;
+    uint c4;
+    uint b;
+    if (qid < q0) {
+        x = x0;
+        wp = w0_buf;
+        st = st0;
+        out = out0;
+        kp = kp0;
+        w = w0;
+        c4 = qid;
+        b = 0u;
+    } else if (qid < q0 + q1) {
+        x = x1;
+        wp = w1_buf;
+        st = st1;
+        out = out1;
+        kp = kp1;
+        w = w1;
+        c4 = qid - q0;
+        b = 1u;
+    } else {
+        x = x2;
+        wp = w2_buf;
+        st = st2;
+        out = out2;
+        kp = kp2;
+        w = w2;
+        c4 = qid - q0 - q1;
+        b = 2u;
+    }
+
+    uint x_bf = (flags >> b) & 1u;
+    uint w_bf = (flags >> (3u + b)) & 1u;
+    uint o_bf = (flags >> (6u + b)) & 1u;
+    uint mid_bf = (flags >> (9u + b)) & 1u;
+    uint out_write = (flags >> 12u) & 1u;
+    uint keep_write = (flags >> 13u) & 1u;
+
+    float4 tw[4];
+    if (out_write) {
+        ct_load_taps(wp, c4 * 4u, w_bf, tw);
+    }
+
+    ulong wq = (ulong)w >> 2u;
+    ulong sbq = (ulong)s * 3ul * wq + (ulong)c4;
+    float4 h0;
+    float4 h1;
+    float4 h2;
+    if (positions[first_r] == 0u) {
+        h0 = (float4)(0.0f);
+        h1 = (float4)(0.0f);
+        h2 = (float4)(0.0f);
+    } else {
+        h0 = vload4((size_t)sbq, st);
+        h1 = vload4((size_t)(sbq + wq), st);
+        h2 = vload4((size_t)(sbq + 2ul * wq), st);
+    }
+
+    uint prev = 0xffffffffu;
+    float4 last = (float4)(0.0f);
+    for (uint r = first_r; r < rows; r++) {
+        if (slots[r] != s) {
+            continue;
+        }
+        uint pos = positions[r];
+        ulong rq = (ulong)r * wq + (ulong)c4;
+        if (pos != prev) {
+            if (pos == 0u && r != first_r) {
+                h0 = (float4)(0.0f);
+                h1 = (float4)(0.0f);
+                h2 = (float4)(0.0f);
+            }
+            float4 cur = idl_ld4(x, rq, x_bf);
+            if (out_write) {
+                float4 acc = ct_fma4(
+                    h0,
+                    tw[0],
+                    ct_fma4(h1, tw[1], ct_fma4(h2, tw[2], cur * tw[3])));
+                if (mid_bf) {
+                    acc = ct_bf4(acc);
+                }
+                last = ct_silu4(acc);
+            }
+            h0 = h1;
+            h1 = h2;
+            h2 = cur;
+            prev = pos;
+        }
+        if (out_write) {
+            idl_st4(out, rq, last, o_bf);
+        }
+    }
+
+    if (keep_write) {
+        vstore4(h0, (size_t)sbq, kp);
+        vstore4(h1, (size_t)(sbq + wq), kp);
+        vstore4(h2, (size_t)(sbq + 2ul * wq), kp);
+    }
+}
