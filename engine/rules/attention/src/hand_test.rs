@@ -34,6 +34,7 @@ fn make_conv(rows: usize, keeping: Keeping) -> HandConv {
         post_scale: 1.0,
         decode_max_rows: 16,
         threads_override: None,
+        bf16: None,
         kernels: &TEST_KERNELS,
     }
 }

@@ -6,11 +6,12 @@ use tessera_linear::io::{epi_accepts, push_epi_reads, weight_x_accepts, x_accept
 use tessera_linear::{MmDims, match_cuda_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Backend, Draft, Kernel, Lanes, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term,
-    Tree,
+    Backend, Compute, Draft, Kernel, Lanes, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T,
+    Term, Tree,
 };
 
-const COMMON: &str = include_str!("common.kernel");
+/// Bf16 helpers and fused epilogues, prepended to linear kernels.
+pub const COMMON: &str = include_str!("common.kernel");
 const DOTS: &str = include_str!("gemv_dots.kernel");
 const SOURCE: &str = include_str!("gemv.kernel");
 pub(crate) const V2_SOURCE: &str = include_str!("gemv_mxfp8_v2.kernel");
@@ -18,6 +19,11 @@ const INTEL_LACKS: &[Backend] = Backend::Intel.others();
 const GUESS: f64 = 1.0e-12;
 const SG_COUNT: usize = 8;
 const MXFP8_V2_KILL: &str = "TESSERA_DISABLE_GEMV_MXFP8_V2";
+const XROWS_KILL: &str = "TESSERA_DISABLE_INTEL_XROWS";
+/// The rule that serves up to `XROWS_MAX_M` rows.
+const XROWS_RULE: &str = "intel_xrows";
+/// One SIMD16 lane serves one `x` row.
+pub(crate) const XROWS_MAX_M: usize = 16;
 
 #[allow(
     clippy::disallowed_methods,
@@ -25,6 +31,24 @@ const MXFP8_V2_KILL: &str = "TESSERA_DISABLE_GEMV_MXFP8_V2";
 )]
 fn mxfp8_v2_enabled() -> bool {
     std::env::var_os(MXFP8_V2_KILL).as_deref() != Some(std::ffi::OsStr::new("1"))
+}
+
+/// Whether the environment keeps `n` by `k` on `intel_gemv`.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "runtime kill switch for the DPAS rows kernel"
+)]
+fn xrows_barred(n: usize, k: usize) -> bool {
+    let set = std::env::var_os(XROWS_KILL).unwrap_or_default();
+    // `1` keeps every shape, `2304x3072,768x3072` keeps those two.
+    let (set, shape) = (set.to_string_lossy(), format!("{n}x{k}"));
+    set == "1" || set.split(',').any(|s| s == shape)
+}
+
+/// Whether this binary links the rule that takes the rows.
+fn xrows_linked() -> bool {
+    let mut rules = tessera_lower::rule::RULES.iter();
+    rules.any(|r| r.keys.contains(&XROWS_RULE))
 }
 
 tessera_lower::knob_table! {
@@ -47,6 +71,21 @@ tessera_lower::knob_table! {
     mxfp8_v2 = 1, chip "0xe223";
     // MXFP8 hands off to XMX tiles at this row count.
     mxfp8_mm_min_m = 17, knob 0..=64;
+}
+
+tessera_lower::knob_table! {
+    kernel "intel_xrows" as RowsLimits;
+    // Whether matmuls of up to 16 rows leave `intel_gemv`.
+    on = 0, knob 0..=1;
+    on = 1, chip "0xe223";
+    // Above 16, only steps of so many rows go whole.
+    max_m = 16, knob 16..=64;
+    max_m = 64, chip "0xe223";
+    // Outputs and inputs of the matmuls that leave.
+    min_n = 2, knob 2..=1_048_576;
+    max_n = 1_048_576, knob 2..=1_048_576;
+    min_k = 64, knob 64..=1_048_576;
+    max_k = 1_048_576, knob 64..=1_048_576;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -325,7 +364,8 @@ fn gemv_shape(k: &IntelGemv) -> Shape {
     )
 }
 
-pub(crate) fn accepts_epi(mode: u32, y_bf16: bool, input: usize, form: &dyn Stored) -> bool {
+/// Whether epilogue operand `input` of `mode` fits `form`.
+pub fn accepts_epi(mode: u32, y_bf16: bool, input: usize, form: &dyn Stored) -> bool {
     let o_bf16 = if per_col(mode) {
         bias_bf16(mode)
     } else {
@@ -388,17 +428,18 @@ fn gemv_launches(k: &IntelGemv, step: &Step) -> Vec<Launch> {
     }]
 }
 
-struct GemvSite {
-    x: T,
-    w: T,
-    m: usize,
-    n: usize,
-    k: usize,
-    x_bf16: bool,
-    y_bf16: bool,
+/// A matmul of a few rows with its schedule.
+pub struct GemvSite {
+    pub x: T,
+    pub w: T,
+    pub m: usize,
+    pub n: usize,
+    pub k: usize,
+    pub x_bf16: bool,
+    pub y_bf16: bool,
+    pub form: &'static dyn Stored,
     sched: Sched,
     kind: GemvForm,
-    form: &'static dyn Stored,
     split: usize,
     reg: bool,
     v2: bool,
@@ -476,7 +517,18 @@ pub(crate) fn scaled_dims(
     )
 }
 
-fn check_gemv(tree: &Tree, mat: T) -> Option<Result<GemvSite, String>> {
+/// Most rows of a matmul that leave `intel_gemv`.
+fn rows_max_m(tree: &Tree, tune: &RowsLimits) -> usize {
+    let most = tune.max_m();
+    let step = tessera_lower::plan_target(tree, most).rows;
+    if tree.chip == "0xe223" && step <= most as u64 {
+        most
+    } else {
+        XROWS_MAX_M
+    }
+}
+
+fn check_gemv(tree: &Tree, mat: T, for_rows: bool) -> Option<Result<GemvSite, String>> {
     let node = tree.node(mat);
     if node.term != Term::Op(Op::Matmul) {
         return None;
@@ -495,7 +547,13 @@ fn check_gemv(tree: &Tree, mat: T) -> Option<Result<GemvSite, String>> {
     let m = elems / k;
     let target = tessera_lower::plan_target(tree, m);
     let tune = Tune::at(&tree.knobs, target);
-    if m == 0 || m > tune.max_m() {
+    let max_rows = if for_rows {
+        let r_tune = RowsLimits::at(&tree.knobs, rows_target(tree));
+        rows_max_m(tree, &r_tune)
+    } else {
+        tune.max_m()
+    };
+    if m == 0 || m > max_rows {
         return None;
     }
     // Cap compiled tile rows at power-of-two <= 16.
@@ -516,9 +574,12 @@ fn check_gemv(tree: &Tree, mat: T) -> Option<Result<GemvSite, String>> {
             )));
         }
     };
-    if !tree.leaf(w) {
-        return Some(Err("intel_gemv requires a leaf weight".into()));
-    }
+    // Rows interleave, so a row prefix starts at the base.
+    let Some(w) = tessera_linear::peel_row_prefix_weight(tree, w, n, k) else {
+        return Some(Err(
+            "intel_gemv requires a leaf weight or its row prefix".into()
+        ));
+    };
     let form = tree.node(w).form;
     let kind = match form.name() {
         "bf16" => GemvForm::Bf16,
@@ -579,12 +640,12 @@ fn check_gemv(tree: &Tree, mat: T) -> Option<Result<GemvSite, String>> {
     };
     // Defer MXFP8 and shallow-K wide-N BF16 to XMX.
     let mm_min = tune.mxfp8_mm_min_m();
-    if (kind == GemvForm::Mxfp8
+    let defer_mxfp8 = !(for_rows && max_rows > XROWS_MAX_M)
+        && kind == GemvForm::Mxfp8
         && mm_min > 0
         && m >= mm_min
-        && crate::mm::mm_site_accepts(tree, mat))
-        || (kind == GemvForm::Bf16 && crate::mm::mm_small_k(tree, mat))
-    {
+        && crate::mm::mm_site_accepts(tree, mat);
+    if defer_mxfp8 || (kind == GemvForm::Bf16 && crate::mm::mm_small_k(tree, mat)) {
         return None;
     }
     // V2 unpacks four 128-K blocks a step in fp16.
@@ -614,7 +675,40 @@ fn check_gemv(tree: &Tree, mat: T) -> Option<Result<GemvSite, String>> {
 }
 
 fn gemv_site(tree: &Tree, mat: T) -> Option<GemvSite> {
-    check_gemv(tree, mat)?.ok()
+    let site = check_gemv(tree, mat, false)?.ok()?;
+    (!takes_rows(tree, mat, &site)).then_some(site)
+}
+
+/// The knob target of `intel_xrows`, equal for every row count.
+pub fn rows_target<'a>(tree: &'a Tree<'_>) -> tessera_lower::module::Target<'a> {
+    tessera_lower::module::Target {
+        rows: 1,
+        chip: &tree.chip,
+    }
+}
+
+/// Whether `intel_xrows` serves `site`, whatever its row count.
+fn takes_rows(tree: &Tree, mat: T, site: &GemvSite) -> bool {
+    let tune = RowsLimits::at(&tree.knobs, rows_target(tree));
+    let kinds = [GemvForm::Mxfp8, GemvForm::Bf16, GemvForm::Int4];
+    tune.on() == 1
+        && site.m <= rows_max_m(tree, &tune)
+        && (tune.min_n()..=tune.max_n()).contains(&site.n)
+        && (tune.min_k()..=tune.max_k()).contains(&site.k)
+        && site.k.is_multiple_of(64)
+        // Pairs of rows end on a whole word.
+        && site.n.is_multiple_of(2)
+        && kinds.contains(&site.kind)
+        // DPAS rounds f32 `x` to bf16, as `intel_mm` does.
+        && tree.compute_at(mat) == Compute::Bf16
+        && !xrows_barred(site.n, site.k)
+        && xrows_linked()
+}
+
+/// The site at `mat` when `intel_gemv` hands it over.
+pub fn rows_site(tree: &Tree, mat: T) -> Option<GemvSite> {
+    let site = check_gemv(tree, mat, true)?.ok()?;
+    takes_rows(tree, mat, &site).then_some(site)
 }
 
 fn propose_intel_gemv(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -648,7 +742,7 @@ fn propose_intel_gemv(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 }
 
 fn why_gemv(tree: &Tree, at: T) -> Option<String> {
-    check_gemv(tree, at)?.err()
+    check_gemv(tree, at, false)?.err()
 }
 
 tessera_device::device_rule!(

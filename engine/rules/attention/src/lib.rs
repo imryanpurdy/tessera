@@ -14,7 +14,7 @@ pub mod group_plan;
 pub mod hand;
 #[cfg(test)]
 mod hand_test;
-mod indexer;
+pub mod indexer;
 mod join_rope;
 mod kv_prep;
 pub mod listed;

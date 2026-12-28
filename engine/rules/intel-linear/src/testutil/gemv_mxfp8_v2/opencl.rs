@@ -1,6 +1,6 @@
 //! The host shim and driver for the V2 kernels.
 
-pub(crate) const FIBER_SHIM: &str = r#"#define _XOPEN_SOURCE 700
+pub const FIBER_SHIM: &str = r#"#define _XOPEN_SOURCE 700
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>

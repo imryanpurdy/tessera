@@ -1,5 +1,9 @@
 use tessera_gpukit::testing;
 use tessera_intel_linear as _;
+use tessera_intel_linear::testutil::conv_bf16::{
+    check_conv_bf16_device, check_conv_bf16_plan, check_conv_bf16_spills,
+};
+use tessera_intel_linear::testutil::conv_host::check_conv_bf16_host;
 use tessera_intel_linear::testutil::{
     Device, across, check_delta_parity, check_step4_cpu, conv_graph, intel_gpu, picks, ragged_delta,
 };
@@ -57,4 +61,25 @@ fn delta_hardware_parity() {
 #[test]
 fn delta_step4_cpu() {
     check_step4_cpu(env!("CARGO_TARGET_TMPDIR").as_ref());
+}
+
+#[test]
+fn conv_bf16_plans_native() {
+    check_conv_bf16_plan();
+    check_conv_bf16_spills();
+}
+
+#[test]
+fn conv_bf16_host_parity() {
+    check_conv_bf16_host();
+}
+
+#[test]
+fn conv_bf16_hardware_parity() {
+    if !testing::intel_requested() {
+        return;
+    }
+    testing::require_gpu();
+    let (settings, plat) = intel_gpu();
+    check_conv_bf16_device(&Device::default().on(plat), &settings);
 }

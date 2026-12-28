@@ -154,6 +154,23 @@ pub fn propose_delta_with(
     Some(vec![Draft::new(kernel, reads, site.out())])
 }
 
+/// The form a site's rows arrive and leave in.
+fn io_form(bf16: bool) -> &'static str {
+    if bf16 { "bf16" } else { "f32" }
+}
+
+/// Slot groups per launch, bf16 up to the row bucket.
+fn slot_groups(seqs: usize, rows: Extent, bf16: bool) -> usize {
+    if bf16 {
+        seqs.min(rows.most().max(1))
+    } else {
+        seqs
+    }
+}
+
+/// bf16 conv source for an entry.
+pub type ConvBf16 = fn(&'static str) -> Source;
+
 /// One backend's causal conv kernels over ragged rows.
 #[derive(Debug)]
 pub struct ConvKernels {
@@ -173,19 +190,19 @@ pub struct ConvKernels {
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = self.kernels.name,
-    source = (self.kernels.source)(self.entry),
+    source = self.bf16.unwrap_or(self.kernels.source)(self.entry),
     order = Order::PerConfig,
     sizes = [self.seqs, self.rows.most(), self.width, self.taps, self.dilation],
     work = self.rows.most() * self.width * self.taps * 2,
     guess = self.kernels.guess,
-    emits = f32_only,
+    emits = form.name() == io_form(self.bf16.is_some()),
     accepts = conv_accepts,
     needs = conv_needs(self),
     launches = conv_launches,
     load = conv_load,
     load_key = load_key((
         (self.seqs, self.rows, self.width, self.taps, self.dilation),
-        (self.w_bf16, self.keeping as u8, self.post_mode),
+        (self.w_bf16, self.keeping as u8, self.post_mode, self.bf16.is_some()),
         (self.decode_max_rows, self.threads_override, self.kernels.name),
     )),
     commit = self.keeping.twin(|keeping| HandConv { keeping, ..*self }),
@@ -204,6 +221,8 @@ pub(crate) struct HandConv {
     pub(crate) post_scale: f32,
     pub(crate) decode_max_rows: usize,
     pub(crate) threads_override: Option<usize>,
+    /// Set on bf16 sites, grouped by active row.
+    pub(crate) bf16: Option<ConvBf16>,
     pub(crate) kernels: &'static ConvKernels,
 }
 
@@ -212,6 +231,7 @@ fn conv_accepts(k: &HandConv, input: usize, form: &dyn Stored) -> bool {
         1 => form.name() == if k.w_bf16 { "bf16" } else { "f32" },
         2 | 3 => !form.narrow(),
         4 if k.post_mode == 5 => form.name() == "bf16",
+        0 | 4 => form.name() == io_form(k.bf16.is_some()),
         _ => form.name() == "f32",
     }
 }
@@ -251,20 +271,21 @@ fn conv_launches(k: &HandConv, step: &Step) -> Vec<Launch> {
         };
         Launch { args, shape }
     };
+    let slots = slot_groups(k.seqs, k.rows, k.bf16.is_some());
     if k.rows.most() <= k.decode_max_rows {
-        return vec![make(2, k.seqs)];
+        return vec![make(2, slots)];
     }
     let scan = make(0, k.rows.most().div_ceil(CONV_ROWS));
     match k.keeping {
-        Keeping::Commits => vec![make(1, k.seqs)],
+        Keeping::Commits => vec![make(1, slots)],
         Keeping::Peeks => vec![scan],
-        Keeping::Stores => vec![scan, make(1, k.seqs)],
+        Keeping::Stores => vec![scan, make(1, slots)],
     }
 }
 
 fn conv_load(k: &HandConv, _len: usize) -> Option<Load> {
     let rows = k.rows.most().max(1);
-    let row_bytes = (4 * rows * k.width) as f64;
+    let row_bytes = (if k.bf16.is_some() { 2 } else { 4 } * rows * k.width) as f64;
     let hist = (k.taps.saturating_sub(1) * k.dilation).max(1);
     let state_bytes = (4 * k.seqs * hist * k.width) as f64;
     let vec_w = (k.width / 4).max(1);
@@ -331,7 +352,7 @@ fn conv_load(k: &HandConv, _len: usize) -> Option<Load> {
 }
 
 /// Matches `Scale(scale, Add(x, Conv(x, ...)))` where the add is unshared.
-fn match_sconv(tree: &Tree, at: T) -> Option<(T, f32)> {
+fn match_sconv(tree: &Tree, at: T, io: &str) -> Option<(T, f32)> {
     let node = tree.node(at);
     let Term::Stage(Stage::Scale(scale)) = node.term else {
         return None;
@@ -340,7 +361,7 @@ fn match_sconv(tree: &Tree, at: T) -> Option<(T, f32)> {
     let &[a, b] = tree.inner(add_id, &Term::Stage(Stage::Add))? else {
         return None;
     };
-    if node.form.name() != "f32" || tree.node(add_id).form.name() != "f32" {
+    if node.form.name() != io || tree.node(add_id).form.name() != io {
         return None;
     }
     for (x, conv_id) in [(a, b), (b, a)] {
@@ -355,17 +376,23 @@ fn match_sconv(tree: &Tree, at: T) -> Option<(T, f32)> {
 }
 
 /// The conv, post mode, scale and residual ending at `at`.
-fn conv_post(kernels: &ConvKernels, tree: &Tree, at: T) -> Option<(T, u32, f32, Option<T>)> {
+fn conv_post(
+    kernels: &ConvKernels,
+    tree: &Tree,
+    at: T,
+    io: &str,
+) -> Option<(T, u32, f32, Option<T>)> {
     let node = tree.node(at);
     if kernels.silu
         && node.term == Term::Stage(Stage::Act(Act::Silu))
-        && node.form.name() == "f32"
+        && node.form.name() == io
         && let [u] = node.args[..]
     {
         if matches!(tree.node(u).term, Term::Op(Op::Conv(_))) {
             return Some((u, 3, 1.0, None));
         }
         if kernels.bias_silu
+            && io == "f32"
             && tree.node(u).form.name() == "f32"
             && let Some(&[a, b]) = tree.inner(u, &Term::Stage(Stage::Add))
         {
@@ -385,13 +412,13 @@ fn conv_post(kernels: &ConvKernels, tree: &Tree, at: T) -> Option<(T, u32, f32, 
             }
         }
     }
-    if node.term == Term::Stage(Stage::Add) && node.form.name() == "f32" && node.args.len() == 2 {
+    if node.term == Term::Stage(Stage::Add) && node.form.name() == io && node.args.len() == 2 {
         let [a, b] = [node.args[0], node.args[1]];
         for (res, s) in [(a, b), (b, a)] {
             if !tree.root(s)
-                && tree.node(res).form.name() == "f32"
+                && tree.node(res).form.name() == io
                 && tree.elements(res) == tree.elements(at)
-                && let Some((cid, sc)) = match_sconv(tree, s)
+                && let Some((cid, sc)) = match_sconv(tree, s, io)
                 && res != cid
             {
                 return Some((cid, 2, sc, Some(res)));
@@ -399,7 +426,7 @@ fn conv_post(kernels: &ConvKernels, tree: &Tree, at: T) -> Option<(T, u32, f32, 
         }
         return None;
     }
-    if let Some((cid, sc)) = match_sconv(tree, at) {
+    if let Some((cid, sc)) = match_sconv(tree, at, io) {
         return Some((cid, 1, sc, None));
     }
     matches!(node.term, Term::Op(Op::Conv(_))).then_some((at, 0, 1.0, None))
@@ -417,7 +444,29 @@ pub fn propose_conv_with(
     at: T,
     tune: impl FnOnce(usize) -> (usize, Option<usize>),
 ) -> Option<Vec<Draft>> {
-    let (conv_id, post_mode, post_scale, res_id) = conv_post(kernels, tree, at)?;
+    propose_conv_forms(kernels, tree, at, tune, None)
+}
+
+/// Stateful conv that also takes bf16 sites with `bf16` sources.
+pub fn propose_conv_bf16(
+    kernels: &'static ConvKernels,
+    tree: &Tree,
+    at: T,
+    bf16: ConvBf16,
+) -> Option<Vec<Draft>> {
+    propose_conv_forms(kernels, tree, at, |_| (16, None), Some(bf16))
+}
+
+fn propose_conv_forms(
+    kernels: &'static ConvKernels,
+    tree: &Tree,
+    at: T,
+    tune: impl FnOnce(usize) -> (usize, Option<usize>),
+    bf16: Option<ConvBf16>,
+) -> Option<Vec<Draft>> {
+    let bf16 = bf16.filter(|_| tree.node(at).form.name() == "bf16");
+    let io = io_form(bf16.is_some());
+    let (conv_id, post_mode, post_scale, res_id) = conv_post(kernels, tree, at, io)?;
     let node = tree.node(conv_id);
     let Term::Op(Op::Conv(c)) = node.term else {
         return None;
@@ -433,8 +482,8 @@ pub fn propose_conv_with(
         return None;
     };
     let dilation = c.dilation as usize;
-    if node.form.name() != "f32"
-        || tree.node(x).form.name() != "f32"
+    if node.form.name() != io
+        || tree.node(x).form.name() != io
         || width == 0
         || !width.is_multiple_of(4)
         || taps < 2
@@ -459,6 +508,7 @@ pub fn propose_conv_with(
         post_scale,
         decode_max_rows,
         threads_override,
+        bf16,
         kernels,
     };
     let reads = [

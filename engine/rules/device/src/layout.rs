@@ -227,6 +227,11 @@ const PLANAR_KINDS: &[Kind] = &[
     ("FORM_MXFP8P", &tessera_mem::mxfp8::MXFP8P, 39),
     ("FORM_MXFP4P", &tessera_mem::mxfp4p::MXFP4P, 69),
     ("FORM_B128_F16", &tessera_mem::form::Block128F16, 70),
+    (
+        "FORM_MXFP4_LINES",
+        &tessera_mem::mxfp4_lines::MXFP4_LINES,
+        72,
+    ),
 ];
 
 fn kinds() -> impl Iterator<Item = &'static Kind> {

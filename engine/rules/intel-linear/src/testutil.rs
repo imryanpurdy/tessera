@@ -137,6 +137,15 @@ pub fn check_relu2_fuses(dev: &Device, rows: u64, pfx: &str) {
 }
 
 pub fn conv_graph(seqs: u64, width: u64, taps: u64, dilation: u64, max_rows: u64) -> Graph {
+    conv_between([seqs, width, taps, dilation, max_rows], |t| t, |t| t)
+}
+
+/// A causal conv with a stage before and one after.
+pub(crate) fn conv_between(
+    [seqs, width, taps, dilation, max_rows]: [u64; 5],
+    before: fn(tessera_trace::Tensor) -> tessera_trace::Tensor,
+    after: fn(tessera_trace::Tensor) -> tessera_trace::Tensor,
+) -> Graph {
     let dims = vec![
         Dim::fixed(Seqs, seqs),
         Dim::fixed(Hidden, width),
@@ -173,8 +182,8 @@ pub fn conv_graph(seqs: u64, width: u64, taps: u64, dilation: u64, max_rows: u64
         ],
         DType::F32,
     ));
-    let out = x.conv_rows(&w, dilation as u32, &state, [&slots, &pos]);
-    m.finish([(Role::Logits, &out)])
+    let out = before(x).conv_rows(&w, dilation as u32, &state, [&slots, &pos]);
+    m.finish([(Role::Logits, &after(out))])
 }
 
 pub fn intel_gpu() -> (Settings, tessera_gpukit::LowerPlatform) {
@@ -951,10 +960,15 @@ fn run_decode_cpu(dir: &std::path::Path, fmt: u32, kpf: u32, body: &str) -> Stri
         .to_string()
 }
 
+pub mod conv_bf16;
+pub mod conv_host;
 mod gemv_harness;
 mod gemv_mxfp8_v2;
+mod host_pair;
 mod mm_harness;
 mod mm_splitk_harness;
+pub mod mm_tall;
+pub mod mm_tall_card;
 pub mod picked;
 pub use gemv_harness::{
     gemv_epi_accepts, gemv_rowchunk_gate, mxfp4_off, mxfp8_v2_gpu_parity, narrow_bf16_checks,
@@ -962,13 +976,13 @@ pub use gemv_harness::{
 };
 pub use gemv_mxfp8_v2::{
     mxfp8_v2_compile_gate, mxfp8_v2_cpu_gate, mxfp8_v2_kill_gate, mxfp8_v2_plan_gate,
-    mxfp8_v2_probe_gate,
+    mxfp8_v2_probe_gate, opencl::FIBER_SHIM,
 };
 pub use mm_harness::{
-    bf16_floor_gap, dpas_hardware_parity, gemv_hardware_parity, gemv_narrow_coop_lowering,
-    mm_smallk_gate, mm_smem_bounds_hold, mxfp8_prefill_dense_tile, mxfp8_scale_fold_exact,
-    n24_picks_narrow_tiles, n24_tile_parity, narrow_tiles_compile_gate, xe2_plan_rows_scope,
-    xe2_selection,
+    bf16_floor_gap, check_ze_limits, dpas_hardware_parity, gemv_hardware_parity,
+    gemv_narrow_coop_lowering, mm_smallk_gate, mm_smem_bounds_hold, mxfp8_prefill_dense_tile,
+    mxfp8_scale_fold_exact, n24_picks_narrow_tiles, n24_tile_parity, narrow_tiles_compile_gate,
+    xe2_plan_rows_scope, xe2_selection,
 };
 pub use mm_splitk_harness::{
     reduce_matches_cpu, splitk_compile_gate, splitk_covers_narrow_tiles, splitk_fills_low_m,
