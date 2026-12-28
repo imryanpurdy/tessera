@@ -285,6 +285,12 @@ pub(crate) fn think_phase(
     }))
 }
 
+/// Id that opens a tool call, if one id does.
+pub(crate) fn call_mark(parser: Option<&ResponseParser>, tokenizer: &Hf) -> Option<u32> {
+    let open = parser?.markers().call_open;
+    open.iter().find_map(|mark| tokenizer.id(mark.trim()))
+}
+
 /// The scoped guide for an answer to `prompt`.
 pub fn guide(
     parser: Option<&ResponseParser>,

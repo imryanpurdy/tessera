@@ -139,6 +139,9 @@ impl Served {
         batched: bool,
         mode: Option<ReloadMode>,
     ) -> (Self, Option<Arc<Tuner>>) {
+        if let Some(c) = &generate.courier {
+            engine.attach_answers(c.flusher(), c.defer_setter());
+        }
         let wake = Wake::default();
         let (tune, live, tuner) = match at {
             Some(at) => {
@@ -191,6 +194,14 @@ impl Served {
         self.tuner.clone()
     }
 
+    /// Post-submit flush hook and defer toggle for courier.
+    pub(in crate::task) fn courier_hooks(&self) -> Option<CourierHooks> {
+        self.generate
+            .courier
+            .as_ref()
+            .map(|c| (c.flusher(), c.defer_setter()))
+    }
+
     /// The job queue. A measure wakes the loop through it.
     pub(in crate::task) fn queue(self, load: &Load) -> Feed<Job> {
         seated(
@@ -201,6 +212,16 @@ impl Served {
             self.tune,
             self.recall,
         )
+    }
+}
+
+/// Post-submit flush hook and live defer toggle for a courier.
+pub(super) type CourierHooks = (Arc<dyn Fn() + Send + Sync>, Arc<dyn Fn(bool) + Send + Sync>);
+
+/// Links saved courier hooks onto `engine`, if present.
+pub(super) fn attach_courier(engine: &mut Engine, hooks: Option<&CourierHooks>) {
+    if let Some((f, d)) = hooks {
+        engine.attach_answers(f.clone(), d.clone());
     }
 }
 
@@ -269,28 +290,26 @@ pub(crate) fn follow_retune(
 
 use super::generate::{check_lowering, warm_spec_cap};
 use crate::start::Options;
-use tessera_engine::Settings;
 
 pub(in crate::task) fn check_retune(
-    (o, settings): (&Options, &Settings),
+    o: &Options,
     engine: &mut Engine,
-    recipe: &Recipe,
     (draft_k, tree_budget): (usize, usize),
 ) -> Result<(), String> {
-    let own = super::draft::own_rows(recipe, settings);
+    let own = engine.own_rows();
     let max_rows = warm_spec_cap(o, engine, draft_k, own).max(tree_budget.min(own));
     check_lowering(o, engine, Some(max_rows))
 }
 
 pub(in crate::task) fn retune_step(
-    (o, settings): (&Options, &Settings),
+    o: &Options,
     (engine, current): (&mut Engine, &mut Recipe),
     recipe: Recipe,
     caps: (usize, usize),
 ) -> (Option<String>, Option<String>) {
     match engine.retune(&recipe) {
         Ok(true) => {
-            let Err(e) = check_retune((o, settings), engine, &recipe, caps) else {
+            let Err(e) = check_retune(o, engine, caps) else {
                 *current = recipe;
                 return (None, None);
             };

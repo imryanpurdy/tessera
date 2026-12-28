@@ -3,7 +3,7 @@
 use super::draft::{
     ADAPTIVE, DraftLinks, SPEC_LEN, auto_batch_adaptive, auto_dflash_adaptive, begin, drive_batch,
     drive_tuned, fine_conf, front, impl_spec_batch, impl_spec_run, load_weights, open_drafter,
-    open_engine, open_target, own_rows, serve, serve_tuned, serving, spec_len, split_links,
+    open_engine, open_target, serve, serve_tuned, serving, spec_len, split_links,
 };
 use super::generate::{
     VISION_PATH, agree_verdict, check_lowering, config_with_vision, kv_ready_with, ready_ranks,
@@ -27,6 +27,7 @@ use tessera_engine::{
     Place, PleConfig, Probe, Recipe, Settings, SpecLen,
 };
 use tessera_tasks::Generate;
+use tessera_tokenize::hf::Hf;
 
 /// Overrides the on-load draft weight quantization policy.
 pub(super) const DRAFT_QUANT: Flag = Flag {
@@ -300,7 +301,7 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
         o.progress,
         "{dev}: loaded target + dfly (k={dk}, slots {slots}) in {secs:.1} s"
     );
-    let own = own_rows(&recipe, s);
+    let own = engine.own_rows();
     let cap = engine
         .chunk(o.max_batch_rows)
         .min(engine.context().min(256));
@@ -466,6 +467,7 @@ fn serve_mtp(
         };
         return followed.map_err(|e| e.to_string());
     }
+    let hooks = served.courier_hooks();
     let _abort = tuner.as_deref().map(Tuner::guard);
     let mut jobs = served.queue(load);
     loop {
@@ -598,6 +600,7 @@ fn serve_mtp(
             err,
         );
         tuner.attach(&mut engine);
+        super::tune::attach_courier(&mut engine, hooks.as_ref());
         if let Some(parked) = parked_profile {
             engine.resume_profile(parked);
         }
@@ -704,6 +707,20 @@ fn mtp_depth(load: &Load) -> usize {
     }
 }
 
+/// Token ids of the shorter draft head, if asked for.
+fn short_head(o: &Options, settings: &Settings) -> Result<Option<Arc<[u32]>>, String> {
+    let copies = !o.ranks.alone() && tessera_bundle::mtp::copies_head(&o.model, &o.config);
+    let rows = match copies {
+        true => Place::draft_rows(settings, &o.knobs()),
+        false => 0,
+    };
+    if rows == 0 {
+        return Ok(None);
+    }
+    let tokenizer = Hf::open_dir(&o.model).map_err(|e| e.to_string())?;
+    Ok(Some(tokenizer.plainest(rows).into()))
+}
+
 pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let (o, depth) = (load.options, mtp_depth(load));
     if let Some(b) = built_in(o)? {
@@ -716,11 +733,17 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
         let cap = (!mtp_auto(load)).then_some(depth);
         return (b.open)(load, settings, cap);
     }
-    super::reject_draft_head(o, "native MTP drafter is headless")?;
+    if !tessera_bundle::mtp::copies_head(&o.model, &o.config) {
+        super::reject_draft_head(o, "native MTP drafter is headless")?;
+    }
     let b = begin(load, &settings, (false, true))?;
     let (target_links, draft_links) = split_links(b.links);
     let at = [o.slots as u64, o.max_model_len as u64];
-    let config = config_with_vision(o, &settings);
+    let mut config = config_with_vision(o, &settings);
+    let ids = short_head(o, &settings)?;
+    if let Some(ids) = &ids {
+        config.set_draft_ids(ids.clone());
+    }
     let pair = phase(&o.progress, "read model", |_| {
         tessera_bundle::mtp::load(&o.model, (at, b.steps), &b.rules, &config, b.manifest)
             .map_err(|e| e.to_string())
@@ -734,6 +757,11 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     });
     let (mut engine, mut target, recipe, reserved) =
         open_target(load, target_links, target, s, &Knobs::default(), res, None)?;
+    if let Some(ids) = ids {
+        let set = engine.set_draft_ids(ids);
+        let needs = "shard:draft_rows needs shard:own_drafts=1 and shard:whole_prefix=1";
+        set.map_err(|e| format!("{needs}: {e}"))?;
+    }
     let mtp_kv = ready_mtp_kv(o, &settings, &mut engine, &mut drafter, &o.progress)?;
     check_mtp_marks(o, &mut engine, &mut drafter)?;
     let secs = b.start.elapsed().as_secs_f64();
@@ -742,12 +770,12 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
         o.progress,
         "{dev}: loaded target + mtp (layer {lyr}, depth {depth}, slots {slots}) in {secs:.1} s"
     );
-    let own = own_rows(&recipe, &settings);
+    let own = engine.own_rows();
     let cap = engine
         .chunk(o.max_batch_rows)
         .min(engine.context().min(256));
     let max_mtp = mtp_warm_rows(slots, depth, own, cap);
-    let max_decode = warm_spec_cap(o, &engine, depth, own);
+    let max_decode = warm_spec_cap(o, &engine, depth, own).min(engine.widest_round());
     check_lowering(o, &mut engine, Some(max_decode))?;
     warm_mtp(o, &mut drafter, max_mtp)?;
     let (batched, tuned) = (
@@ -881,7 +909,7 @@ pub(super) fn open_dual_at(
         engine.device(),
         o.slots,
     );
-    let own = own_rows(&recipe, &settings);
+    let own = engine.own_rows();
     let cap = engine
         .chunk(o.max_batch_rows)
         .min(engine.context().min(256));

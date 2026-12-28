@@ -24,7 +24,7 @@ use tessera_engine::{
     ModeTokens, Pins, Place, PleConfig, PleStore, Probe, Recipe, Request, Settings, Sink, SpecLen,
     SpecStats, Speculate, Steps,
 };
-use tessera_tasks::{Generate, Job, Steer};
+use tessera_tasks::{Courier, Generate, Job, Steer};
 
 super::serve_entry!("generate" given ["--draft"] {
     flags: &[
@@ -277,6 +277,7 @@ pub(super) fn front(
         &target.tokenizer,
     )?;
     let (vision, audio) = open_towers(o, target.vision, target.audio, settings)?;
+    let apart = !o.ranks.follows() && engine.sends_apart();
     let mut g = Generate {
         tokenizer: target.tokenizer,
         template: chat.template,
@@ -287,6 +288,10 @@ pub(super) fn front(
         vision,
         audio,
         loop_guard: tessera_loopguard::Spec::parse_all(&o.loop_guards)?,
+        courier: apart
+            .then(Courier::start)
+            .transpose()
+            .map_err(|e| e.to_string())?,
     };
     if !o.ranks.follows() {
         g.mark_data(target.config.as_deref())
@@ -660,7 +665,7 @@ pub(super) fn open_dflash(
     } else {
         kv_ready(o, &settings, &mut engine, &o.progress)?
     };
-    let own = own_rows(&recipe, &settings);
+    let own = engine.own_rows();
     let max_rows = warm_spec_cap(o, &engine, max_k, own).max(tree_budget.min(own));
     check_lowering(o, &mut engine, Some(max_rows))?;
     warm_drafter(o, &engine, &mut drafter)?;
@@ -734,8 +739,8 @@ fn serve_dflash(
             }
             .map_err(|e| e.to_string())
         };
-        return follow_retune(engine, &mut current, o.max_batch_rows, run, |e, r| {
-            check_retune((o, settings), e, r, caps)
+        return follow_retune(engine, &mut current, o.max_batch_rows, run, |e, _| {
+            check_retune(o, e, caps)
         });
     }
     let _abort = tuner.map(Tuner::guard);
@@ -796,7 +801,7 @@ fn apply_slow_dflash(
     let err = match plan {
         ReloadPlan::TargetOnly => {
             if o.ranks.alone() {
-                let (te, tf) = retune_step((o, settings), (engine, current), asked.recipe, caps);
+                let (te, tf) = retune_step(o, (engine, current), asked.recipe, caps);
                 (fatal, target_done) = (tf, true);
                 te
             } else {
@@ -805,8 +810,8 @@ fn apply_slow_dflash(
                 match engine.agree(Ok(())).map_err(|e| e.to_string())? {
                     Err(e) => Some(e),
                     Ok(()) => {
-                        let (te, tf) = sync_retune(engine, current, asked.recipe, |e, r| {
-                            check_retune((o, settings), e, r, caps)
+                        let (te, tf) = sync_retune(engine, current, asked.recipe, |e, _| {
+                            check_retune(o, e, caps)
                         })?;
                         (fatal, target_done) = (tf, true);
                         te
@@ -968,12 +973,6 @@ pub(super) fn serve_tuned(
         }
     };
     Tuner::track(tuner, step())
-}
-
-/// Rows the target runs on one rank under `recipe`.
-pub(super) fn own_rows(recipe: &Recipe, settings: &Settings) -> usize {
-    let shape = recipe.shape.with_legacy(&settings.legacy_knobs);
-    shape.rank_thresholds().0
 }
 
 fn apply_live(tuner: Option<&Tuner>, recipe: &Recipe, apply: impl FnOnce()) {

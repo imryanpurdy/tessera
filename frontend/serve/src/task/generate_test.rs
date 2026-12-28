@@ -2,9 +2,10 @@ use super::draft::{
     auto_batch_adaptive as ab, auto_dflash_adaptive as ad, auto_sparse_adaptive as asp,
 };
 use super::draft_test::{paged, spec_opts};
-use super::generate::{Opened, check_lowering, draft_recipe, kv_ready, lowering, warm_bucket};
+use super::generate::{Opened, check_lowering, draft_recipe, kv_ready, lowering};
+use super::generate::{warm_bucket, warm_spec_cap};
 use super::tune::reopen;
-use super::{Pick, pick};
+use super::{Pick, pick, warm_rows_with};
 use crate::ranks::Ranks;
 use crate::ranks_test::{Spy, both, finish, pair};
 use crate::start::{Options, flags};
@@ -12,7 +13,9 @@ use std::path::Path;
 use std::sync::Arc;
 use tessera_engine::form::{BF16_FORM, F32_FORM};
 use tessera_engine::progress::{Event, Open, Progress, State};
-use tessera_engine::testing::{float_weights, host_settings, set_budget};
+use tessera_engine::testing::{
+    float_weights, host_settings, loopback_links, set_budget, toy_decoder, two_place,
+};
 use tessera_engine::{Backend, Compute, DType, Dtype, Engine, Pick as DevicePick, Pins, Recipe};
 use tessera_engine::{Error, Memory, Norm, Settings, Site, mla};
 use tessera_models::decoder::{Config, stepper};
@@ -24,6 +27,29 @@ fn pinned(pins: Pins) -> Recipe {
         pins,
         ..Recipe::default()
     }
+}
+
+/// The copies of 16 slots pass 65 rows, so those warm.
+#[test]
+fn split_drafts_warm() {
+    let (g, _) = toy_decoder(1, 512, 3);
+    let warms = |knob: &str| {
+        let mut r = Recipe::default();
+        for k in ["ranks:own_rows=65", knob] {
+            r.shape.parse(k).unwrap();
+        }
+        let ([[sums, _s], [control, _c]], place) = (loopback_links(), two_place(false));
+        let (rules, control) = ((&r, &host_settings()), Box::new(control));
+        let e = Engine::open_ranked(g.clone(), 512, rules, place, sums, control).unwrap();
+        let o = Options {
+            slots: 16,
+            ..Options::default()
+        };
+        let most = warm_spec_cap(&o, &e, 3, e.own_rows());
+        warm_rows_with(16, Some(most), |rows| e.launch_bucket(rows)).contains(&96)
+    };
+    let knobs = ["warm:split_drafts=0", "warm:split_drafts=1"];
+    assert_eq!(knobs.map(warms), [false, true]);
 }
 
 /// Owned flags parse, and the most given flags pick.

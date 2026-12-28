@@ -93,6 +93,11 @@ fn warm_rows_buckets() {
     assert_eq!(crate::task::mtp_warm_rows(16, 3, 64, 256), 64);
     assert_eq!(crate::task::mtp_warm_rows(16, 3, 0, 256), 64);
     assert_eq!(crate::task::mtp_warm_rows(128, 3, 0, 256), 256);
+    // With copies, 16 slots pass 65 rows: bucket 96.
+    assert_eq!(crate::task::spec_warm_rows(16, 3, 65, 15, 256), 64);
+    assert_eq!(crate::task::most_draft_rows(16, 3, 15, 2048), 304);
+    assert_eq!(crate::task::most_draft_rows(1, 3, 15, 2048), 19);
+    assert!(!warm_rows(16, Some(64)).contains(&96) && warm_rows(16, Some(65)).contains(&96));
 }
 /// A plain batch for a speculative one. Fails once stopped.
 struct Plain<'a>(Batch<'a>, &'a AtomicBool, bool);
@@ -137,6 +142,7 @@ fn words() -> Generate {
         vision: None,
         audio: None,
         loop_guard: None,
+        courier: None,
     }
 }
 /// A `--tune` host engine at `shape`, its load and slot.

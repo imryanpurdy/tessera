@@ -574,7 +574,7 @@ pub(crate) fn pick(options: &Options) -> Result<&'static Entry, String> {
 
 pub(crate) use generate::lowering;
 #[cfg(test)]
-pub(crate) use generate::{spec_warm_rows, warm_prefill_rows};
+pub(crate) use generate::{most_draft_rows, spec_warm_rows, warm_prefill_rows};
 #[cfg(test)]
 pub(crate) use mtp::mtp_warm_rows;
 
@@ -717,7 +717,10 @@ pub(super) fn repack_target(
         load.given("--weight-dtype"),
         load.options.head_dtype.as_deref(),
     );
-    tessera_bundle::prepare_bundle(bundle, cfg.overlays, wd, hd, &parts, r.moe())
+    // Without a form of its own it takes the head's.
+    let own = load.options.config.draft_head().or(hd);
+    tessera_bundle::repack_draft_head(bundle, own, &parts, r.moe())
+        .and_then(|b| tessera_bundle::prepare_bundle(b, cfg.overlays, wd, hd, &parts, r.moe()))
         .map_err(|e| e.to_string())
 }
 

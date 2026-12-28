@@ -88,7 +88,7 @@ fn retune_target_paths() {
     let w = (Waker::Seat(seat.asker()), None);
     let t = Tuner::new("m", &eng, &g, 4, &cur, w).reload_mode(ReloadMode::Retune);
     let call = |e: &mut Engine, c: &mut Recipe, a: Asked| {
-        let (err, fatal) = retune_step((&o, &s), (e, c), a.recipe, (4, 8));
+        let (err, fatal) = retune_step(&o, (e, c), a.recipe, (4, 8));
         settle(&t, fatal, |t| t.loaded(e, c, 0.0, err))
     };
     let ok = br#"{"recipe":{"shape":[["spec:tree_budget",8],["attn_res:warps",4]]}}"#;

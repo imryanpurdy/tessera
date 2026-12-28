@@ -592,7 +592,10 @@ pub(crate) fn spawn_worker<F>(
         .stack_size(8 << 20)
         .spawn({
             let (name, fault, failures) = (name.clone(), fault.clone(), failures.clone());
-            move || run_worker(&name, &model, &fault, &failures, work)
+            move || {
+                let _loop = tessera_engine::pulse::PULSE.looping();
+                run_worker(&name, &model, &fault, &failures, work)
+            }
         });
     if let Err(e) = spawned {
         report_fault(&fault, &failures, format!("spawn {name}: {e}"));
@@ -884,8 +887,8 @@ where
     let slots: Vec<Slot> = models.named.iter().map(|(_, s)| s.clone()).collect();
     let _ = ready_models.set(models);
 
-    if let Some(res) = drain.wait_stop(
-        Duration::from_millis(20),
+    if let Some(res) = crate::stop::wait(
+        &drain,
         &failed,
         || {
             if let Some(s) = &session.0

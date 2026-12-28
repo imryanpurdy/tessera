@@ -13,13 +13,14 @@ use tessera_bundle::{Pager, Weights};
 use tessera_engine::kv::KvConfig;
 use tessera_engine::note;
 use tessera_engine::progress::{Progress, Unit};
+use tessera_engine::pulse::PULSE;
 use tessera_engine::turns::{Seated, Turn};
 use tessera_engine::{
     Batch, BoundedKvConfig, DEFAULT_RAM_CAP, Engine, Error, Fair, Graph, Parked, Pins, PleConfig,
     PleStore, Recipe, SavedKv, Settings, Steps,
 };
 use tessera_tasks::api::{Diarize, Recall, Score, Tune};
-use tessera_tasks::{AudioTower, Generate, Guides, Job, Queued, Steer, VisionTower};
+use tessera_tasks::{AudioTower, Courier, Generate, Guides, Job, Queued, Steer, VisionTower};
 use tessera_tokenize::hf::Hf;
 
 /// Explicit sidecar vision checkpoint path.
@@ -329,10 +330,17 @@ pub(super) fn warm_spec_cap(o: &Options, engine: &Engine, draft_k: usize, own: u
     let knob = engine.knob_reader();
     let suf = usize::from(knob("spec", "suffix_min").unwrap_or(4) > 0)
         * knob("spec", "suffix_max").unwrap_or(15);
-    let cap = engine
-        .chunk(o.max_batch_rows)
-        .min(engine.context().min(256));
-    spec_warm_rows(o.slots, draft_k, own, suf, cap)
+    let chunk = engine.chunk(o.max_batch_rows);
+    let cap = chunk.min(engine.context().min(256));
+    let rows = spec_warm_rows(o.slots, draft_k, own, suf, cap);
+    let split = engine.split_draft_rows(most_draft_rows(o.slots, draft_k, suf, chunk));
+    split.map_or(rows, |least| rows.max(least))
+}
+
+/// Most rows of a drafted step, copies in every slot.
+pub(crate) fn most_draft_rows(slots: usize, draft_k: usize, copies: usize, chunk: usize) -> usize {
+    let each = draft_k.saturating_add(copies).saturating_add(1);
+    slots.saturating_mul(each).min(chunk)
 }
 
 /// Reports lowering on rank 0 and warms plans.
@@ -637,7 +645,7 @@ impl Source<'_> {
         p: &Progress,
         lazy: bool,
     ) -> Result<Opened, String> {
-        while seat.next() != Turn::Load {}
+        while PULSE.rest(|| seat.next()) != Turn::Load {}
         for warning in tessera_engine::pressure(&self.settings).warnings() {
             p.note(&warning);
         }
@@ -709,7 +717,7 @@ fn serve(
     let park = |b: Batch| b.park().map_err(|e| e.to_string());
     let step = || -> Result<Stopped, String> {
         loop {
-            match seat.next() {
+            match PULSE.rest(|| seat.next()) {
                 Turn::Step { admit } => batch.admitting(admit),
                 Turn::Leave => return Ok(Stopped::Left(park(batch)?)),
                 Turn::Load => continue,
@@ -835,6 +843,10 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
         &loaded.tokenizer,
     )?;
     let (vision, audio) = open_towers(o, loaded.vision, loaded.audio, &settings)?;
+    let courier =
+        (engine.sends_apart().then(Courier::start).transpose()).map_err(|e| e.to_string())?;
+    let hooks = courier.as_ref().map(|c| (c.flusher(), c.defer_setter()));
+    super::tune::attach_courier(&mut engine, hooks.as_ref());
     let mut generate = Generate {
         steer: Steer::Guided(guides(load, &engine, &loaded.tokenizer, &loaded.stop)?),
         tokenizer: loaded.tokenizer,
@@ -845,6 +857,7 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
         vision,
         audio,
         loop_guard: tessera_loopguard::Spec::parse_all(&o.loop_guards)?,
+        courier,
     };
     let config = loaded.config.as_deref();
     generate.mark_data(config).map_err(|e| e.to_string())?;
@@ -936,6 +949,7 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
         if let Some(tuner) = &tuner {
             tuner.attach(&mut engine);
         }
+        super::tune::attach_courier(&mut engine, hooks.as_ref());
     }
 }
 

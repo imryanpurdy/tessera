@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
+use tessera_engine::pulse::PULSE;
 use tessera_engine::turns::Asker;
 
 /// Chooses the jobs a model starts before each step.
@@ -99,6 +100,10 @@ impl<J> Feed<J> {
 
     /// As `ready`, but waits when idle. `None`: the queue closed.
     pub fn pull(&mut self, busy: bool) -> Option<Vec<J>> {
+        PULSE.rest(|| self.pulled(busy))
+    }
+
+    fn pulled(&mut self, busy: bool) -> Option<Vec<J>> {
         let jobs = self.ready(busy);
         if busy || !jobs.is_empty() {
             return Some(jobs);

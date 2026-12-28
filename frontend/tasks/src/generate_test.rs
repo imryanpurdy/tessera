@@ -1,6 +1,6 @@
 use crate::Error;
 use crate::api::*;
-use crate::generate::{Generate, Queued, STRICT_BYPASSED, STRICT_ENFORCED, Steer};
+use crate::generate::{Courier, Generate, Queued, STRICT_BYPASSED, STRICT_ENFORCED, Steer};
 use crate::guided::Guides;
 use crate::scopes::{think_limit, think_phase};
 use std::sync::{Arc, Mutex, mpsc};
@@ -31,6 +31,7 @@ fn make_queued(file: &[u8], steer: Steer, jobs: mpsc::Sender<crate::generate::Jo
             vision: None,
             audio: None,
             loop_guard: None,
+            courier: None,
         }),
         jobs: Mutex::new(jobs),
         sent: None,
@@ -156,6 +157,84 @@ fn check_stop_token_identity() {
         done(2, 0),
     ];
     assert_eq!(steps, want);
+}
+
+/// With a courier, a stop string still ends its run.
+#[test]
+fn courier_leaves_stops() {
+    let (jobs, queue) = mpsc::channel();
+    let mut queued = make_queued(TINY, Steer::Guided(None), jobs);
+    let g = Arc::get_mut(&mut queued.generate).unwrap();
+    g.courier = Some(Courier::start().unwrap());
+    // The stop string, then what is heard.
+    for (stop, ids, text) in [("", vec![0], "a"), ("a", vec![], "")] {
+        let (sink, steps) = channel();
+        let params = Params {
+            stop: vec![stop.into()],
+            ..Params::default()
+        };
+        queued.generate(vec![0], params, sink).unwrap();
+        let (_, mut engine) = queue.recv().unwrap().into_parts();
+        assert_eq!(engine(Event::Token(0)), text == "a");
+        engine(Event::Done(Reason::Stop));
+        let got = collect(steps, &mut |_| {}).map_err(|e| e.to_string());
+        assert_eq!(got, Ok((ids, text.to_string())));
+    }
+}
+
+/// Every client reads the same steps, courier or not.
+#[test]
+fn courier_streams_alike() {
+    let words = br#"{"model":{"type":"WordLevel","vocab":{"a":0,"b":1,"c":2},"unk_token":"a"},"decoder":{"type":"Fuse"}}"#;
+    // Each client's stop string, steps it stays, and tokens.
+    let clients = [("", 99, 40), ("", 3, 40), ("cab", 99, 40), ("", 99, 2)];
+    let run = |courier: Option<Courier>| -> Vec<Vec<Step>> {
+        let (jobs, queue) = mpsc::channel();
+        let mut queued = make_queued(words, Steer::Guided(None), jobs);
+        Arc::get_mut(&mut queued.generate).unwrap().courier = courier;
+        let heard = clients.map(|(stop, stays, _)| {
+            let (said, heard) = mpsc::channel();
+            let mut left = stays;
+            let sink = move |step| {
+                left -= i32::from(left > 0 && said.send(step).is_ok());
+                left > 0
+            };
+            let params = Params {
+                stop: vec![stop.into()],
+                ..Params::default()
+            };
+            queued.generate(vec![0], params, Box::new(sink)).unwrap();
+            heard
+        });
+        let jobs = queue.try_iter().map(|job| Some(job.into_parts().1));
+        let mut engine: Vec<_> = jobs.collect();
+        for at in 0..40 {
+            for (sink, (_, _, tokens)) in engine.iter_mut().zip(clients) {
+                if at == tokens {
+                    // The engine may drop an answer without an end.
+                    *sink = None;
+                }
+                let Some(send) = sink else {
+                    continue;
+                };
+                if !send(Event::Token(at % 3)) {
+                    send(Event::Done(Reason::Stop));
+                    *sink = None;
+                }
+            }
+        }
+        for mut send in engine.into_iter().flatten() {
+            send(Event::Done(Reason::Length));
+        }
+        heard.map(|steps| steps.iter().collect()).into()
+    };
+    let want = run(None);
+    assert_eq!([0, 1, 3].map(|i| want[i].len()), [41, 3, 2]);
+    assert_eq!(want[2].last(), Some(&done(5, 0)));
+    assert_eq!(run(Some(Courier::start().unwrap())), want);
+    let deferred = Courier::start().unwrap();
+    deferred.set_defer(true);
+    assert_eq!(run(Some(deferred)), want);
 }
 
 /// Thinking limits and phases accept up to four-token markers.

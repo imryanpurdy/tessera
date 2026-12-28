@@ -273,6 +273,17 @@ impl Drain {
         STOP.load(Ordering::Acquire)
     }
 
+    /// Exits without handlers. They would unload drivers still in use.
+    pub fn quit(code: i32) -> ! {
+        #[cfg(unix)]
+        // SAFETY: `_exit` has no preconditions.
+        unsafe {
+            libc::_exit(code)
+        }
+        #[cfg(not(unix))]
+        std::process::exit(code)
+    }
+
     /// Refuses new requests from now on. True the first time.
     pub fn close(&self) -> bool {
         !self.closed.swap(true, Ordering::SeqCst)

@@ -11,6 +11,9 @@ pub(crate) mod recall;
 pub mod start;
 #[cfg(test)]
 mod start_test;
+mod stop;
+#[cfg(test)]
+mod stop_test;
 pub mod task;
 #[cfg(test)]
 mod vision_test;

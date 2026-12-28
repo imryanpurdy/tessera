@@ -16,8 +16,8 @@ use tessera_engine::sums::Sum;
 use tessera_engine::{Engine, Graph, Grid, Knobs, MoeShard, Place, Recipe, Settings};
 use tessera_frontend_comm::mentat::{ClusterSession, MentatConfig, ResolvedCluster, ShapeMode};
 use tessera_frontend_comm::{
-    LinkInfo, Sums, arx_sums, choose_sums, exchange_caps, grid, join, meet, p2p, ports, resident,
-    resolve_link, sockets, sockets_within, sum_wire_flag, sums_flag,
+    LinkInfo, Sums, arx_sums, choose_sums, exchange_caps, grid, join, meet, near, p2p, ports,
+    resident, resolve_link, same_host, sockets, sockets_within, sum_wire_flag, sums_flag,
 };
 use tessera_frontend_settings::MentatEnv;
 
@@ -585,6 +585,10 @@ impl Ranks {
         let link = resolve_link(&mut *met, chosen, &caps, fabric).map_err(|e| e.to_string())?;
         if self.rank == 0 {
             self.log_comms(auto, chosen, &grids, link);
+        }
+        if same_host(&caps) && caps.iter().all(|c| !c.fabric) {
+            let spin = tessera_engine::shared_rounds(settings, knobs);
+            met = near(met, spin).map_err(|e| e.to_string())?;
         }
         let both = connect_links(met, fabric, &grids)?;
         Ok((both, grids, link))

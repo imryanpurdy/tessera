@@ -21,7 +21,12 @@ use tessera_engine::{
 use tessera_loopguard::{Action, Ask, LoopGuard, Spec};
 use tessera_tokenize::hf::Hf;
 
+mod courier;
+#[cfg(test)]
+mod courier_test;
 mod live;
+
+pub use courier::Courier;
 
 tessera_engine::metric_registry!(TOOLS = "tools");
 tessera_engine::metric!(
@@ -92,6 +97,8 @@ pub struct Generate {
     pub audio: Option<Arc<AudioTower>>,
     /// The server's loop guard (`--loop-guard`). None is off.
     pub loop_guard: Option<Spec>,
+    /// Sends answers beside the engine thread, if given.
+    pub courier: Option<Courier>,
 }
 
 /// The guides an engine thread applies.
@@ -301,8 +308,14 @@ impl Generator for Queued {
     ) -> Result<(), Error> {
         let watch = self.watch(&prompt, &visual, &params)?;
         let req = self.generate.request(prompt, &[], visual, &params, 0)?;
+        // A guard or a stop string can end early.
+        let apart = watch.is_none() && params.stop.iter().all(String::is_empty);
         let ans = Answer::new(self.generate.clone(), params, sink, watch);
-        self.line()?.send(Job::new(req, ans.into_sink()))
+        let sink = match self.generate.courier.as_ref().filter(|_| apart) {
+            Some(courier) => courier.carry(ans.into_sink()),
+            None => ans.into_sink(),
+        };
+        self.line()?.send(Job::new(req, sink))
     }
 
     fn speech_priority(&self) -> Option<Box<dyn Send>> {
@@ -443,6 +456,7 @@ impl Generate {
             prompt_logprobs: params.prompt_logprobs,
             think,
             think_phase,
+            call: scopes::call_mark(response, &self.tokenizer),
             visual,
             cancel: params.cancel.clone(),
             ..Request::default()

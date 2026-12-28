@@ -59,12 +59,13 @@ impl Priority {
             return;
         }
         let start = Instant::now();
-        let mut calls = self.calls();
-        let until = calls.next;
-        while calls.open.iter().any(|&id| id < until) {
-            calls = self.done.wait(calls).unwrap_or_else(|e| e.into_inner());
-        }
-        drop(calls);
+        tessera_engine::pulse::PULSE.rest(|| {
+            let mut calls = self.calls();
+            let until = calls.next;
+            while calls.open.iter().any(|&id| id < until) {
+                calls = self.done.wait(calls).unwrap_or_else(|e| e.into_inner());
+            }
+        });
         YIELDS.add(1);
         YIELD_US.add(start.elapsed().as_micros() as u64);
     }
