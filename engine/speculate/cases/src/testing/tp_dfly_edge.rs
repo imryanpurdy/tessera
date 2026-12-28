@@ -3,10 +3,13 @@ use super::drive::{Lockstep, Solo};
 use super::ranks;
 use super::tp_kv_grow::{
     DflyTp, dflash_pair, dflash_rank, dfly_graphs, dfly_pair, dfly_pair_ext, dfly_rank, done_sink,
-    greedy, load_dfly, lockstep, mtp_pair, mtp_rank, open_target, paged_recipe, ramp, rejects,
-    run_dfly_tp, tier,
+    greedy, load_dfly, lockstep, mtp_pair, mtp_rank, open_target, paged_recipe, ramp,
+    ranked_dflash, rejects, run_dfly_tp, tier,
 };
 use crate::testing::run_all;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tessera_engine::comm::{Error as CommError, Sockets, Transport};
 use tessera_engine::testing::{
     collect_ids, float_weights, gen_ids, host_settings, image, open_on, req, two_place,
 };
@@ -153,9 +156,13 @@ pub fn dflash_rejects_shared() {
 }
 /// Host taps for one 4-row synced drafter run.
 fn run_taps(te: &mut Engine, dr: &mut Drafter) -> Result<(), Error> {
-    let taps = vec![0.1f32; 4 * dr.tap_width()];
+    run_tap_rows(te, dr, 4)
+}
+/// The same for `rows` rows.
+fn run_tap_rows(te: &mut Engine, dr: &mut Drafter, rows: usize) -> Result<(), Error> {
+    let taps = vec![0.1f32; rows * dr.tap_width()];
     let w = dr.draft_wants();
-    dr.run_taps_synced(te, 0, 1, 4, 0, TapsIn::Host(&taps), w)
+    dr.run_taps_synced(te, 0, 1, rows, 0, TapsIn::Host(&taps), w)
         .map(drop)
 }
 /// 2-rank sharded DFlash and Engine unembed prep votes avoid deadlock.
@@ -187,6 +194,25 @@ pub fn tp_prep_vote_paths() {
         Err(Error::Run(RunError::OverBudget { .. }))
     ));
     assert!(lead.1.is_err());
+}
+/// A drafter without ranks tells the target's ranks it failed.
+pub fn local_draft_failure_shared() {
+    let (tg, dg) = dflash_pair();
+    let (recipe, settings) = (Recipe::default(), host_settings());
+    let opts = (&recipe, &settings);
+    let open = |rank: u32, s: Sockets, c: Sockets| {
+        let te = open_target(&tg, 197, opts, s, Box::new(c));
+        let mut dr = Drafter::open(dg.clone(), 64, 4, 0, &recipe, &settings).unwrap();
+        dr.load(&float_weights(&dg, 199)).unwrap();
+        dr.runner_mut().base_mut().budget = (rank == 1).then_some(1);
+        (te, dr)
+    };
+    let taps = |(te, dr): &mut (Engine, Drafter)| run_taps(te, dr);
+    let (lead, fol) = ranks(open, taps, taps);
+    for res in [lead, fol] {
+        let full = matches!(res, Err(Error::Run(RunError::OverBudget { .. })));
+        assert!(full, "{res:?}");
+    }
 }
 /// Solo DFly and MTP map shared pages, rejecting tiered.
 pub fn solo_rejects_shared() {
@@ -397,6 +423,48 @@ pub fn tp_submit_fail_sync() {
         "{d_lead:?}"
     );
     assert!(t0.elapsed().as_secs() < 5);
+}
+/// Counts a link's exchanges longer than a vote.
+struct Counted(Sockets, Arc<AtomicUsize>);
+impl Transport for Counted {
+    fn rank(&self) -> u32 {
+        self.0.rank()
+    }
+    fn ranks(&self) -> u32 {
+        self.0.ranks()
+    }
+    fn exchange(&mut self, mine: &[u8]) -> Result<Vec<Vec<u8>>, CommError> {
+        let data = usize::from(mine.len() > 32);
+        self.1.fetch_add(data, Ordering::Relaxed);
+        self.0.exchange(mine)
+    }
+}
+/// Drafters with unlike plans refuse before any step runs.
+pub fn tp_unlike_drafts_refuse() {
+    let (tg, dg) = dflash_pair();
+    let (recipe, settings) = (Recipe::default(), host_settings());
+    let opts = (&recipe, &settings);
+    for rows in [4, 8] {
+        let open = |_, s, c| {
+            let sent = Arc::<AtomicUsize>::default();
+            let [ts, ds] = Drafter::share_transport(Box::new(Counted(s, Arc::clone(&sent))));
+            let te = open_target(&tg, 197, opts, ts, Box::new(c));
+            ((te, ranked_dflash(&dg, Some(199), opts, ds)), sent)
+        };
+        let run = |((te, dr), sent): &mut ((Engine, Drafter), Arc<AtomicUsize>), rows| {
+            sent.store(0, Ordering::Relaxed);
+            (run_tap_rows(te, dr, rows), sent.load(Ordering::Relaxed))
+        };
+        let (lead, fol) = ranks(open, |r| run(r, 4), |r| run(r, rows));
+        for (res, sent) in [lead, fol] {
+            let well = match &res {
+                Ok(()) => rows == 4 && sent > 0,
+                Err(Error::Run(RunError::PlansDiffer(_))) => rows == 8 && sent == 0,
+                Err(_) => false,
+            };
+            assert!(well, "{rows} rows: {res:?}, {sent} sums sent");
+        }
+    }
 }
 /// Solo DFly TP visual request avoids duplicate SET_VISUAL broadcasts.
 pub fn tp_dfly_solo_visual() {

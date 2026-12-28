@@ -823,7 +823,11 @@ impl DraftCore {
                 Err(e)
             }
         };
-        let outputs = agree_entry(&mut *self.runner, &mut sync, prep)?;
+        // Ranked drafters compare their plans here, before any step.
+        let outputs = match self.runner.plan().ranks > 1 {
+            true => agree_runner_prep(&mut *self.runner, prep),
+            false => agree_entry(&mut *self.runner, &mut sync, prep),
+        }?;
         let range = 0..self.runner.plan().steps.len();
         let ran = if wait && !self.behind {
             self.runner.submit(range)

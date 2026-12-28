@@ -24,6 +24,7 @@ kv_cases! {
         dfly_chunk_feed_tail, dflash_rejects_shared, tp_prep_vote_paths, solo_rejects_shared,
         tp_overlap_and_layout, tp_open_early_err, solo_mtp_prompt_cap, tp_submit_fail_sync,
         tp_dfly_solo_visual, solo_target_tiered, tp_solo_cfg_agree, tp_solo_preflight,
+        tp_unlike_drafts_refuse, local_draft_failure_shared,
     ];
     tp_solo_edge => [
         dfly_dense_target_peer, unranked_defer_mid_grow, tp_local_drafter_mismatch,
