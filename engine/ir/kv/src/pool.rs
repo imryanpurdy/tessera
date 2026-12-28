@@ -182,6 +182,13 @@ impl Pool {
         self.run(run).is_ok_and(|r| r.retained)
     }
 
+    /// First rows of `run` whose pages other runs hold too.
+    pub fn shared_rows(&self, run: RunId) -> Result<usize, Error> {
+        let r = self.run(run)?;
+        let pages = r.pages.partition_point(|&p| self.holders(p) > 1);
+        Ok(r.rows.min(pages * self.page))
+    }
+
     pub fn stats(&self) -> Stats {
         let mut stats = Stats {
             size: self.live.len() * self.page,
@@ -265,6 +272,22 @@ impl Pool {
             return true;
         }
         let extra = self.span(worst).saturating_sub(self.span(cur));
+        extra == 0 || self.fits(extra, 0).is_ok()
+    }
+
+    /// Whether these runs all grow without error or copy.
+    pub fn room_for(&self, asks: &[(RunId, usize)]) -> bool {
+        let mut extra = 0;
+        for &(run, rows) in asks {
+            let Ok(at) = self.live_at(run) else {
+                return false;
+            };
+            let r = self.run_at(at);
+            if rows > r.rows && self.copies(r.rows, &r.pages) > 0 {
+                return false;
+            }
+            extra += self.span(rows).saturating_sub(self.span(r.worst));
+        }
         extra == 0 || self.fits(extra, 0).is_ok()
     }
 

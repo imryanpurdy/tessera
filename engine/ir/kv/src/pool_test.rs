@@ -1,4 +1,4 @@
-use crate::{Error, Evict, Oldest, PageCopy, Pool, Tag};
+use crate::{Error, Evict, Oldest, PageCopy, Pool, RunId, Tag};
 
 const T: Tag = Tag(0);
 
@@ -190,4 +190,46 @@ fn widen_all_is_atomic() {
     assert!(pool.can_widen(a, 12));
     pool.widen_all(&[(a, 8)]).unwrap();
     assert_eq!(pool.grow(a, 8).unwrap(), []);
+}
+
+#[test]
+fn room_needs_no_copy() {
+    let mut seen = [0usize; 4];
+    for mut seed in 1..=8u64 {
+        let mut pool = Pool::new(8, 4, Box::new(Oldest::default()));
+        let mut runs = Vec::new();
+        for _ in 0..400 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let pick = (seed >> 33) as usize;
+            let run = runs.get(pick / 8 % runs.len().max(1)).copied();
+            let rows = pick / 64 % 17;
+            let worst = rows.max(pick / 1088 % 17);
+            let _ = match (pick % 8, run) {
+                (0, Some(r)) => pool.release(r).map(|()| runs.retain(|o| *o != r)),
+                (1 | 2, Some(r)) => pool.fork(r, rows, worst).map(|r| runs.push(r)),
+                (3, Some(r)) => pool.truncate(r, rows),
+                (4, Some(r)) => pool.retain(r),
+                (5, Some(r)) => pool.grow(r, rows).map(drop),
+                _ => pool.reserve(T, rows, worst).map(|r| runs.push(r)),
+            };
+            // Each run alone, then every two that follow each other.
+            for n in [1, 2] {
+                for asks in runs.windows(n) {
+                    let ask = |(i, &r): (usize, &RunId)| (r, (rows + 5 * i) % 17);
+                    let asks: Vec<_> = asks.iter().enumerate().map(ask).collect();
+                    let mut grown = pool.clone();
+                    let mut all = grown.widen_all(&asks).is_ok();
+                    for &(r, rows) in &asks {
+                        all = all && grown.grow(r, rows).is_ok_and(|c| c.is_empty());
+                    }
+                    let evicts = grown.stats().kept_runs != pool.stats().kept_runs;
+                    let room = pool.room_for(&asks);
+                    // An eviction may end the need for a copy.
+                    assert!(room == all || (evicts && all), "{asks:?}");
+                    seen[2 * (n - 1) + usize::from(room)] += 1;
+                }
+            }
+        }
+    }
+    assert!(seen.iter().all(|&n| n > 100), "{seen:?}");
 }
