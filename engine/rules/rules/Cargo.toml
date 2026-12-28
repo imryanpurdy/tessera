@@ -13,6 +13,7 @@ tessera-lower = { workspace = true }
 tessera-attention = { workspace = true }
 tessera-cpu = { workspace = true }
 tessera-cuda-attention = { workspace = true }
+tessera-cuda-conv = { workspace = true }
 tessera-cuda-delta = { workspace = true }
 tessera-cuda-dflash = { workspace = true }
 tessera-cuda-ds41 = { workspace = true }
@@ -40,6 +41,7 @@ tessera-fused = { workspace = true }
 tessera-hca = { workspace = true }
 tessera-intel-attention = { workspace = true }
 tessera-intel-linear = { workspace = true }
+tessera-intel-relu2 = { workspace = true }
 tessera-intel-trellis = { workspace = true }
 tessera-kernels = { workspace = true }
 tessera-linear = { workspace = true }
