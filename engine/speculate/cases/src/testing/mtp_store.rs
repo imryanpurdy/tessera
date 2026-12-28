@@ -23,7 +23,7 @@ impl Hooks for Peeks<'_> {
         fn knob(&self, k: &str, n: &str) -> Option<usize>;
         fn vocab(&self) -> Option<usize>;
         fn warm_ple(&mut self, r: Vec<Row>);
-        fn hint_next_ple(&mut self, r: Vec<Row>);
+        fn hint_next_ple_local(&mut self, r: Vec<Row>);
         fn hint_ple_linear(&mut self, r: Vec<Row>);
         fn hint_ple_discard(&mut self, r: Vec<Row>);
         fn fill_local(&mut self, r: &[Row]) -> Result<(), Error>;

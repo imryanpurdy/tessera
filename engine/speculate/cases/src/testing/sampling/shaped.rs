@@ -69,11 +69,11 @@ impl<'a> Shaped<'a> {
 impl Hooks for Shaped<'_> {
     crate::fwd_hooks_common!(@base);
     crate::fwd_hooks_common! { @m
-        fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error>;
-        fn restore_state(&mut self, to: u32, from: u32, snap: u32) -> Result<bool, Error>;
-        fn clear_state_snaps(&mut self, slot: u32, keep: &[u32]);
+        fn copy_state_local(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error>;
+        fn restore_state_local(&mut self, to: u32, from: u32, snap: u32) -> Result<bool, Error>;
+        fn clear_state_snaps_local(&mut self, slot: u32, keep: &[u32]);
         fn snap_room(&self, n: usize) -> bool;
-        fn seed_ple(&mut self, slot: u32, prefix: &[u32]);
+        fn seed_ple_local(&mut self, slot: u32, prefix: &[u32]);
     }
 
     fn lanes(&self) -> Option<&Lanes> {
@@ -92,8 +92,8 @@ impl Hooks for Shaped<'_> {
         Hooks::warm_ple(self.inner, rows);
     }
 
-    fn hint_next_ple(&mut self, rows: Vec<Row>) {
-        Hooks::hint_next_ple(self.inner, rows);
+    fn hint_next_ple_local(&mut self, rows: Vec<Row>) {
+        Hooks::hint_next_ple_local(self.inner, rows);
     }
 
     fn hint_ple_linear(&mut self, rows: Vec<Row>) {

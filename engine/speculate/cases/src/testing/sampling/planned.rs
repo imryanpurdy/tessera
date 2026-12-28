@@ -82,17 +82,17 @@ impl<'a> Planned<'a> {
 impl Hooks for Planned<'_> {
     crate::fwd_hooks_common!(@no_pick);
     crate::fwd_hooks_common! { @m
-        fn grow_kept(&mut self, k: &mut Kept, r: &[Row]) -> Result<(), Error>;
+        fn grow_kept_local(&mut self, k: &mut Kept, r: &[Row]) -> Result<(), Error>;
         fn copy_kept_pages(&mut self, p: usize, c: &[tessera_engine::kv::PageCopy], s: Option<bool>) -> Result<(), Error>;
-        fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error>;
-        fn restore_state(&mut self, to: u32, from: u32, snap: u32) -> Result<bool, Error>;
-        fn clear_state_snaps(&mut self, slot: u32, keep: &[u32]);
+        fn copy_state_local(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error>;
+        fn restore_state_local(&mut self, to: u32, from: u32, snap: u32) -> Result<bool, Error>;
+        fn clear_state_snaps_local(&mut self, slot: u32, keep: &[u32]);
         fn snap_room(&self, n: usize) -> bool;
         fn lanes(&self) -> Option<&Lanes>;
         fn knob(&self, k: &str, n: &str) -> Option<usize>;
         fn vocab(&self) -> Option<usize>;
         fn warm_ple(&mut self, r: Vec<Row>);
-        fn hint_next_ple(&mut self, r: Vec<Row>);
+        fn hint_next_ple_local(&mut self, r: Vec<Row>);
         fn hint_ple_linear(&mut self, r: Vec<Row>);
         fn hint_ple_discard(&mut self, r: Vec<Row>);
         fn fill_local(&mut self, r: &[Row]) -> Result<(), Error>;
