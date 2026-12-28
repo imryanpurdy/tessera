@@ -16,6 +16,14 @@ pub trait Backing: Any {
     fn queue_safe(&self) -> bool {
         self.mapped().is_none()
     }
+    /// Whether the device reads these host bytes in place.
+    fn pinned(&self) -> bool {
+        false
+    }
+    /// Drops the first `bytes` in place, where it can.
+    fn slide(&mut self, _bytes: usize) -> bool {
+        false
+    }
     /// Host to device, `at` bytes in. Synchronous.
     fn upload(&mut self, at: usize, bytes: &[u8]) -> Result<(), Error>;
     /// Device to host, `at` bytes in. Synchronous.

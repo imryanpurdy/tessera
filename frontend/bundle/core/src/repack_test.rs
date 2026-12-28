@@ -268,6 +268,9 @@ fn repacks_head_and_body() {
         let p = repack_weights(b, None, Some(want), &p1, ep).unwrap().pins;
         assert_eq!(p.unwrap().form(&head).name(), want);
     }
+    // An unused form is an error, not a silent wish.
+    let lines = repack_weights(toy(), Some("mxfp8,mxfp4_lines"), None, &p1, ep);
+    assert!(lines.is_err_and(|e| e.to_string().contains("mxfp4_lines")));
     let nat = repack_weights(toy(), Some("mxfp8"), Some("native"), &p1, ep).unwrap();
     assert_eq!(forms(&nat, [&head, &q, &dn]), ["bf16", "mxfp8", "mxfp8"]);
     for wf in ["rocmfp4", "rocmfp4_fast", "rocmfp2", "q8_0", "int4_g32"] {
@@ -364,6 +367,18 @@ fn repacks_moe_modes() {
         assert_eq!(
             forms(&d, [&gate, &up, &down, &o]),
             ["mxfp4p", "mxfp4p", "mxfp4p", "mxfp8p"]
+        );
+        // Lines of two inputs are for `down` only.
+        let mut b = bundle_of(
+            kstep::<Moe>(&c),
+            Weights::Streamed(Box::new(NoStream(vec![]))),
+        );
+        b.pins = Some(p2.clone());
+        let lines = Some("mxfp8p, mxfp4_lines");
+        let d = repack_weights(b, lines, hf, &Parts::even(r), MoeShard::Tp).unwrap();
+        assert_eq!(
+            forms(&d, [&gate, &up, &down, &o]),
+            ["mxfp4", "mxfp4", "mxfp4_lines", "mxfp8p"]
         );
     }
     // Dual repack keeps native bf16 and upgrades stacked wo_a.

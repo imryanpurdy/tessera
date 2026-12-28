@@ -1,6 +1,6 @@
 //! An owned host value: a shape over packed bytes.
 
-use crate::buffer::Buffer;
+use crate::buffer::{Backing, Buffer};
 use crate::layout::Layout;
 use crate::view::{View, ViewMut};
 use crate::{Error, mismatch};
@@ -42,6 +42,28 @@ impl Tensor {
             layout,
             buffer,
         }
+    }
+
+    /// The first bytes of mapped `backing`, filling `shape`.
+    pub fn over(shape: Vec<usize>, dtype: DType, backing: impl Backing) -> Self {
+        let count = shape.iter().product::<usize>();
+        assert!(
+            count * dtype.bytes() <= backing.bytes(),
+            "too little memory"
+        );
+        Self::wrap(shape, dtype, count, Buffer::new(0, backing))
+    }
+
+    /// Takes `shape` from element `skip` on, if memory allows.
+    pub fn reframe(&mut self, skip: usize, shape: Vec<usize>) -> bool {
+        let (count, size) = (shape.iter().product::<usize>(), self.dtype.bytes());
+        let backing = self.buffer.backing_mut();
+        if (skip + count) * size > backing.bytes() || !backing.slide(skip * size) {
+            return false;
+        }
+        self.layout = Layout::contiguous(shape.clone());
+        (self.shape, self.count) = (shape, count);
+        true
     }
 
     /// `bytes` as `dtype` elements, filling `shape`.

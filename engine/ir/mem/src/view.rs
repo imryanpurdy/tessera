@@ -61,6 +61,11 @@ impl<'a> View<'a> {
         self.buffer.zone
     }
 
+    /// Whether the device reads its host bytes in place.
+    pub fn pinned(&self) -> bool {
+        self.buffer.backing().pinned()
+    }
+
     /// Bytes from `at` to the furthest element, as stored.
     pub fn bytes(&self) -> Result<Cow<'a, [u8]>, Error> {
         let span = self.dtype.bytes() * self.layout.span();

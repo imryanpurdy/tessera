@@ -64,6 +64,9 @@ pub mod form;
 mod layout;
 #[cfg(test)]
 mod mem_test;
+pub mod mxfp4_lines;
+#[cfg(test)]
+mod mxfp4_lines_test;
 pub mod mxfp4p;
 pub mod mxfp8;
 #[cfg(test)]

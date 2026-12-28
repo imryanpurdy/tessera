@@ -16,6 +16,19 @@ use tessera_engine::{
     shard_mode,
 };
 
+/// Form of `down` experts for sparse inputs.
+const LINES: &str = "mxfp4_lines";
+
+/// Whether a `--weight-dtype` list asks for `LINES`.
+fn wants_lines(spec: &str) -> bool {
+    spec.split(',').any(|form| form.trim() == LINES)
+}
+
+/// Whether `path` is the last product of experts.
+fn is_down(path: &[PathSeg]) -> bool {
+    matches!(path.last(), Some(PathSeg::Field(f)) if f == "down")
+}
+
 /// Target form and 2D matrix alignment for load-time repacking.
 #[derive(Clone, Copy)]
 pub struct Repack {
@@ -59,6 +72,11 @@ impl Repack {
         Self::named("int4_g32", [16, 256], 0)
     }
 
+    /// Turns MXFP4 `down` experts into a line for each input.
+    fn lines() -> Option<Self> {
+        Self::named(LINES, [128, 32], 32).map(Self::with_sets)
+    }
+
     /// Repack into Q4_0 with its native 32-element block alignment.
     pub fn q4_0() -> Option<Self> {
         Self::named("q4_0", [1, named("q4_0")?.align().max(1)], 0)
@@ -84,7 +102,7 @@ impl Repack {
 }
 
 fn can_repack_into(form: &dyn Load) -> bool {
-    form.packs() || matches!(form.name(), "ec_mxfp8" | "mxfp4p")
+    form.packs() || matches!(form.name(), "ec_mxfp8" | "mxfp4p" | LINES)
 }
 
 /// Fixed 2D or 3D expert matrix shape.
@@ -101,7 +119,7 @@ fn fixed_shape(graph: &Graph, shape: &[DimExpr]) -> Option<MatrixDims> {
 
 /// Whether weights stored in `name` may be repacked into `target`.
 fn is_repackable_into(name: &str, target: &str) -> bool {
-    if target == "mxfp4p" {
+    if matches!(target, "mxfp4p" | LINES) {
         return name == "mxfp4";
     }
     matches!(name, "bf16" | "f32" | "f16" | "fp8_g128")
@@ -167,8 +185,9 @@ fn weight_repack(form: &str) -> Result<Repack, Failure> {
         "mxfp4p" => {
             Repack::named("mxfp4p", [96, 512], 512).ok_or("mxfp4p weight form unavailable".into())
         }
+        LINES => Repack::lines().ok_or("mxfp4_lines weight form unavailable".into()),
         other => Err(format!(
-            "unsupported --weight-dtype `{other}` (use mxfp8, mxfp8p, mxint8, mxint8_soa, q8_0, ec_mxfp8, int4_g32, mxfp4p, rocmfp4, rocmfp4_fast, or rocmfp2)"
+            "unsupported --weight-dtype `{other}` (use mxfp8, mxfp8p, mxint8, mxint8_soa, q8_0, ec_mxfp8, int4_g32, mxfp4p, mxfp4_lines, rocmfp4, rocmfp4_fast, or rocmfp2)"
         )
         .into()),
     }
@@ -234,7 +253,14 @@ fn axis_fits(
         .all(|n| n > 0 && n <= cap && n.is_multiple_of(align) && target.form.shares(shape, axis, n))
 }
 
-const REPACK_3D: &[&str] = &["mxfp8", "mxfp4p", "rocmfp4", "rocmfp4_fast", "rocmfp2"];
+const REPACK_3D: &[&str] = &[
+    "mxfp8",
+    "mxfp4p",
+    LINES,
+    "rocmfp4",
+    "rocmfp4_fast",
+    "rocmfp2",
+];
 
 /// Whether EP outer slices fit `target` alignment and shares.
 fn ep_ok(
@@ -562,21 +588,21 @@ fn repack_matching(
     Ok((weights, pins))
 }
 
-/// Splits single or comma-separated `--weight-dtype` forms into `(dense, planar4)`.
-fn parse_weight_repacks(spec: &str) -> Result<(Option<Repack>, Option<Repack>), Failure> {
-    let (mut dense, mut planar4) = (None, None);
+/// Splits comma-separated `--weight-dtype` forms into `[dense, planar4, lines]`.
+fn parse_weight_repacks(spec: &str) -> Result<[Option<Repack>; 3], Failure> {
+    let mut kinds = [None; 3];
     for raw in spec.split(',') {
         let r = weight_repack(raw.trim())?;
-        let slot = if r.form.name() == "mxfp4p" {
-            &mut planar4
-        } else {
-            &mut dense
+        let kind = match r.form.name() {
+            "mxfp4p" => 1,
+            LINES => 2,
+            _ => 0,
         };
-        if slot.replace(r).is_some() {
+        if kinds[kind].replace(r).is_some() {
             return Err(format!("duplicate --weight-dtype category `{spec}`").into());
         }
     }
-    Ok((dense, planar4))
+    Ok(kinds)
 }
 
 /// Repacks float matmul weights for any graph and weight stream.
@@ -589,7 +615,7 @@ fn repack_graph(
     moe: MoeShard,
 ) -> Result<(crate::Weights, Pins), Failure> {
     let keep_head = head == Some("native");
-    let (dense, planar4) = weight
+    let [dense, planar4, lines] = weight
         .map(parse_weight_repacks)
         .transpose()?
         .unwrap_or_default();
@@ -637,8 +663,12 @@ fn repack_graph(
         .then(|| Repack::named("mxfp4p", [256, 64], 64))
         .flatten();
     let pick_w = |idx: usize, path: &[PathSeg]| -> [Option<Repack>; 2] {
+        let shape = || fixed_shape(graph, &graph.weights[idx].ty.shape.0);
+        if lines.is_some() && is_down(path) && matches!(shape(), Some((Some(_), _))) {
+            return [lines, None];
+        }
         if let Some(p4) = planar4
-            && let Some((Some(_), _)) = fixed_shape(graph, &graph.weights[idx].ty.shape.0)
+            && let Some((Some(_), _)) = shape()
         {
             return match path.last() {
                 Some(PathSeg::Field(f)) if f == "gate" || f == "up" => [Some(p4), p4_128],
@@ -703,6 +733,10 @@ pub(crate) fn repack_bundle(
         parts,
         moe,
     )?;
+    let mut names = (bundle.graph.weights.iter()).map(|w| p.form(&w.path).name());
+    if forms.0.is_some_and(wants_lines) && !names.any(|name| name == LINES) {
+        return Err(format!("no weight of this model can take `{LINES}`").into());
+    }
     (bundle.weights, bundle.pins) = (w, Some(p));
     Ok(bundle)
 }
@@ -743,6 +777,31 @@ pub fn repack_head(
     )
 }
 
+/// Stores the head copy for drafts, if any, in `form`.
+pub fn repack_draft_head(
+    mut bundle: Bundle,
+    form: Option<&str>,
+    parts: &Parts,
+    moe: MoeShard,
+) -> Result<Bundle, Failure> {
+    let path = [PathSeg::Field("draft_head".into())];
+    let copied = bundle.graph.weights.iter().any(|w| w.path == path);
+    let Some(form) = form.filter(|&f| copied && f != "native") else {
+        return Ok(bundle);
+    };
+    let want = head_repack(form)?;
+    let pick = |_: usize, at: &[PathSeg]| [(at == path).then_some(want), None];
+    let (graph, weights) = (&bundle.graph, bundle.weights);
+    let (weights, pins) = repack_matching(graph, weights, bundle.pins, parts, moe, pick)?;
+    let got = pins.form(&path).name();
+    if got != want.form.name() {
+        let why = format!("the head's copy stayed `{got}`");
+        return Err(format!("--draft-head-dtype `{form}` unsupported: {why}").into());
+    }
+    (bundle.weights, bundle.pins) = (weights, Some(pins));
+    Ok(bundle)
+}
+
 /// Repacks a 2D or 3D weight slice across CPU threads.
 pub(crate) fn repack_weight(
     w: Weight,
@@ -754,7 +813,7 @@ pub(crate) fn repack_weight(
         Weight::Floats(_) => target.name() == "f32",
         Weight::Packed(src, _) | Weight::Filed(src, _) => src.name() == target.name(),
     };
-    if !can_repack_into(target) || same || target.name() == "mxfp4p" {
+    if !can_repack_into(target) || same || matches!(target.name(), "mxfp4p" | LINES) {
         return Ok(w);
     }
     let held = match w.held(Reads::default())? {

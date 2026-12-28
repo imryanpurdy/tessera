@@ -14,6 +14,9 @@ mod marker;
 mod offer;
 #[cfg(test)]
 mod offer_test;
+mod picked;
+#[cfg(test)]
+mod picked_test;
 mod pickle;
 #[cfg(test)]
 mod pickle_test;
@@ -33,6 +36,7 @@ pub use marker::{EXLR8_VOCAB, EXLR8_WHOLE, exlr8_index_file, is_exlr8_release};
 pub use offer::{
     Offer, OfferOverlay, RawSpan, Slice, Stored, e4m3_lut, for_row_strips, narrow, words,
 };
+pub use picked::PickedRows;
 pub use quant::{overlay as quant_overlay, wrap as quant_wrap};
 pub use st_write::{StTensor, write_to};
 #[doc(hidden)]

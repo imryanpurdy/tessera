@@ -21,7 +21,7 @@ pub mod testing;
 
 pub use arch::architectures;
 pub use overlay::{apply_overlays, overlays_touch_embed};
-pub use repack::{prepare_bundle, repack_head, repack_hidden};
+pub use repack::{prepare_bundle, repack_draft_head, repack_head, repack_hidden};
 pub use stream::{Loaded, Pager, streamed};
 pub use tessera_overlay::{LoraSpec, OverlayConfig};
 
@@ -29,6 +29,7 @@ use names::Rule;
 use serde::Deserialize;
 use std::error::Error;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tessera_checkpoint::{Offer, Stored};
 use tessera_engine::decoder::Config;
 use tessera_engine::form::{F32_FORM, Load, named};
@@ -290,6 +291,7 @@ pub struct Overrides {
     dense_overlay: Option<PathBuf>,
     embed_shape: Option<arch::Shape>,
     draft_head: Option<String>,
+    draft_ids: Option<Arc<[u32]>>,
 }
 
 impl Overrides {
@@ -362,6 +364,16 @@ impl Overrides {
     /// Explicit draft output head form override, when set.
     pub fn draft_head(&self) -> Option<&str> {
         self.draft_head.as_deref()
+    }
+
+    /// Sets the only head rows drafts read, in order.
+    pub fn set_draft_ids(&mut self, ids: Arc<[u32]>) {
+        self.draft_ids = Some(ids);
+    }
+
+    /// The only head rows drafts read, when set.
+    pub fn draft_ids(&self) -> Option<&Arc<[u32]>> {
+        self.draft_ids.as_ref()
     }
 
     pub fn trusts_template(&self) -> bool {
