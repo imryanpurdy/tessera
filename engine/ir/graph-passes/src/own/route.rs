@@ -1,6 +1,6 @@
 //! MoE router cone on owned rows.
 
-use super::owned;
+use super::{Shared, Unshard, owned};
 use tessera_graph::{Composite, Graph, Op, Placement, Region, Select};
 
 /// Options for row-ownership graph rewrites.
@@ -8,8 +8,8 @@ use tessera_graph::{Composite, Graph, Op, Placement, Region, Select};
 pub struct OwnOpts {
     pub attn: bool,
     pub ple: bool,
-    pub unshard_elems: usize,
-    pub pairs: bool,
+    /// Matmuls that run with whole weights.
+    pub whole: Unshard,
     pub own_router: bool,
 }
 
@@ -18,18 +18,21 @@ impl OwnOpts {
     pub const PLAIN: Self = Self {
         attn: false,
         ple: false,
-        unshard_elems: 0,
-        pairs: false,
+        whole: Unshard {
+            elems: 0,
+            shared: Shared::Off,
+            narrow: false,
+            turn: false,
+        },
         own_router: true,
     };
 
     /// Attention + PLE row ownership (`own_rows_attn_with`) options.
-    pub const fn attn(unshard_elems: usize, pairs: bool) -> Self {
+    pub const fn attn(whole: Unshard) -> Self {
         Self {
             attn: true,
             ple: true,
-            unshard_elems,
-            pairs,
+            whole,
             own_router: true,
         }
     }

@@ -1,6 +1,6 @@
 //! Tensor parallel splits matmuls. Expert parallel splits sets.
 
-mod coalesce;
+pub(crate) mod coalesce;
 mod coalesce_gather;
 #[cfg(test)]
 mod coalesce_gather_test;

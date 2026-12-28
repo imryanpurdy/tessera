@@ -1,7 +1,9 @@
 //! Sibling AllGather coalescing pass.
 
 use super::Fit;
-use super::coalesce::{contains, hoist_cone, insert_before, is_live, redirect, remove_dead};
+use super::coalesce::{
+    contains, entry_needed, hoist_cone, insert_before, is_live, redirect, remove_dead,
+};
 use tessera_graph::{
     DimExpr, Graph, Node, NodeId, Op, Placement, Row, Shape, Stage, TensorType, View, poly,
 };
@@ -231,6 +233,11 @@ pub(super) fn coalesce_gathers(out: &mut Graph, fit: &Fit) {
                     (ag_a < reg.start && reg.start <= pb) || (ag_a < reg.end && reg.end <= pb)
                 })
             {
+                continue;
+            }
+            // A launch runs one entry, so each has its own gather.
+            let (a, b) = (ag_a.0 as usize, ag_b.0 as usize);
+            if entry_needed(out).iter().any(|n| n[a] != n[b]) {
                 continue;
             }
             let Some((cg, re_place)) = pick_gather_groups(out, fit, pa, pb, wa, wb, ga, gb, g_dim)

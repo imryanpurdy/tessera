@@ -171,7 +171,7 @@ fn gathered_residual_splits() {
 }
 
 /// Two `mlp` layers with a norm between them.
-fn two_layers() -> Graph {
+pub(crate) fn two_layers() -> Graph {
     let mut g = graph(&[[Ffn, Hidden], [Hidden, Ffn], [Ffn, Hidden], [Hidden, Ffn]]);
     let mut x = NodeId(0);
     for layer in 0..2 {

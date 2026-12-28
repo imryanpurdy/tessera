@@ -9,6 +9,9 @@ use tessera_graph::{
 mod pairs;
 mod route;
 mod sketch;
+mod turn;
+use pairs::Kept;
+pub use pairs::{Shared, Unshard};
 pub use route::{OwnOpts, has_owned_router};
 pub use sketch::set_own_sketch;
 
@@ -454,17 +457,17 @@ fn enter_regions(
     g: &mut Graph,
     at: usize,
     wire: Option<DType>,
-    own: [&[bool]; 2],
+    own: (&[bool], &Kept),
     own_router: bool,
 ) -> bool {
     let (mut found, mut router_ri) = (None, None);
     for (ri, r) in g.regions.iter().enumerate() {
-        if r.start.0 as usize != at || !splits(ri, r, own[0]) {
+        if r.start.0 as usize != at || !splits(ri, r, own.0) {
             continue;
         }
         let (start, end) = (r.start.0 as usize, r.end.0 as usize);
         let cone = route::moe_router_cone(g, r, own_router);
-        let keep = pairs::own_readers(g, r, own[1], cone.as_deref());
+        let keep = own.1.readers(g, r, cone.as_deref());
         for &i in r.inputs.iter().filter(|&&i| owned(g, i)) {
             if let Some(k) = keep.as_ref() {
                 if (start..end).any(|u| !k[u - start] && g.nodes[u].args.contains(&i)) {
@@ -491,15 +494,15 @@ fn enter_regions(
     let (whole, new) = gathered(g, from, at, at, at as u32, wire);
     let first = at + usize::from(new);
     for ri in 0..g.regions.len() {
-        if g.regions[ri].start.0 as usize != first || !splits(ri, &g.regions[ri], own[0]) {
+        if g.regions[ri].start.0 as usize != first || !splits(ri, &g.regions[ri], own.0) {
             continue;
         }
         let end = g.regions[ri].end.0 as usize;
-        let skip = (g.regions[ri].kind == Composite::Moe)
+        let skip = matches!(g.regions[ri].kind, Composite::Moe | Composite::Mlp)
             .then_some(cone.as_deref())
             .flatten();
         for (k, n) in g.nodes[first..end].iter_mut().enumerate() {
-            if skip.is_some_and(|c| c[k]) {
+            if skip.is_some_and(|c| c.get(k) == Some(&true)) {
                 continue;
             }
             n.args
@@ -568,12 +571,12 @@ pub fn own_rows(g: &Graph) -> Result<Graph, VerifyError> {
 
 /// Row ownership with replicated-cache attention run on owned rows.
 pub fn own_rows_attn(g: &Graph) -> Result<Graph, VerifyError> {
-    own_rows_attn_with(g, 0, false)
+    own_rows_attn_with(g, Unshard::default())
 }
 
 /// Row ownership with attention, small-weight and pair unsharding.
-pub fn own_rows_attn_with(g: &Graph, cap: usize, pairs: bool) -> Result<Graph, VerifyError> {
-    own_rows_opts(g, OwnOpts::attn(cap, pairs))
+pub fn own_rows_attn_with(g: &Graph, whole: Unshard) -> Result<Graph, VerifyError> {
+    own_rows_opts(g, OwnOpts::attn(whole))
 }
 
 /// Row ownership with `opts`. Falls back if attention unsharding fails.
@@ -866,9 +869,12 @@ fn own_rows_with(g: &Graph, opts: OwnOpts) -> Result<Graph, VerifyError> {
         vec![false; out.regions.len()]
     };
     if opts.ple {
-        unshard_ple_matmuls(&mut out, &mut owned_attn, opts.unshard_elems);
+        unshard_ple_matmuls(&mut out, &mut owned_attn, opts.whole.elems);
     }
-    let ups = pairs::unshard_pairs(&mut out, &mut owned_attn, opts.ple && opts.pairs);
+    let kept = pairs::unshard_pairs(&mut out, &mut owned_attn, opts.whole);
+    if opts.whole.turn {
+        turn::turn_columns(&mut out, &mut owned_attn);
+    }
     for n in &mut out.nodes {
         if let Op::Row(r) = &mut n.op
             && n.ty.rank() >= 2
@@ -883,7 +889,7 @@ fn own_rows_with(g: &Graph, opts: OwnOpts) -> Result<Graph, VerifyError> {
     own_embed_outputs(&mut out, &owned_attn);
     let mut at = 0;
     while at < out.nodes.len() {
-        if enter_regions(&mut out, at, wire, [&owned_attn, &ups], opts.own_router)
+        if enter_regions(&mut out, at, wire, (&owned_attn, &kept), opts.own_router)
             || enter_owned_attn(&mut out, at, &owned_attn)
         {
             continue;

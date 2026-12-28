@@ -112,5 +112,30 @@ fn gathers_coalesce() {
         ];
         let s_exp = shard_with(&exp, &parts, &shares_32, MoeShard::Ep, 3_500_000).unwrap();
         assert_eq!(count_ag(&s_exp.graph), 2);
+        // Gathers merge within an entry, never across two.
+        let mut read = build(1536, 576, false, Composite::Attention);
+        let last = read.nodes.pop().unwrap();
+        for (n, cols) in [(n0, 1536u64), (n1, 576)] {
+            read.nodes.push(Node {
+                op: Op::Row(Row(vec![Stage::Act(Act::Sigmoid)])),
+                args: vec![n],
+                ty: TensorType::new(vec![DimExpr::Dim(Rows), DimExpr::Const(cols)], DType::F32),
+                numerics: last.numerics,
+            });
+        }
+        read.regions[0].end = NodeId(5);
+        read.regions[0].outputs = vec![n0, n1];
+        let outs = [5, 6].map(|n| Output {
+            role: Role::Logits,
+            node: NodeId(n),
+        });
+        read.entries[0].outputs = outs.to_vec();
+        let one = shard_with(&read, &parts, &shares_32, MoeShard::Ep, 3_500_000).unwrap();
+        read.entries.push(read.entries[0].clone());
+        for (e, out) in read.entries.iter_mut().zip(outs) {
+            e.outputs = vec![out];
+        }
+        let two = shard_with(&read, &parts, &shares_32, MoeShard::Ep, 3_500_000).unwrap();
+        assert_eq!((count_ag(&one.graph), count_ag(&two.graph)), (1, 2));
     }
 }

@@ -1,5 +1,7 @@
 //! Coalesces two independent MoE `AllReduce` sums into one.
 
+pub(crate) mod heads;
+
 use super::summed_k::is_boundary;
 use super::{Fit, Whole, adopt, insert_sum, overlay_weight, whole_weight};
 use tessera_graph::{
@@ -167,7 +169,8 @@ fn output_roled(g: &Graph) -> Vec<bool> {
     roled
 }
 
-fn entry_needed(g: &Graph) -> Vec<Vec<bool>> {
+/// Which nodes each entry's outputs need.
+pub(super) fn entry_needed(g: &Graph) -> Vec<Vec<bool>> {
     g.entries
         .iter()
         .map(|e| {
