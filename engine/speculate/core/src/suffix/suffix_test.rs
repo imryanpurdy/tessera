@@ -20,6 +20,38 @@ fn suffix_promotes_direct() {
     assert!(st.is_hot());
 }
 
+/// A stream copies longer where a row costs less.
+#[test]
+fn copies_weigh_rows() {
+    let history: Vec<u32> = (0..60).chain(0..20).collect();
+    let copied = |spec: &SpecLen| {
+        let mut st = SuffixState::new(SuffixCfg::default(), &history);
+        let copy = |st: &mut SuffixState| {
+            let drafts = st.peek_bypass(&history, &[], spec, 15);
+            drafts.map_or(0, |d| d.len())
+        };
+        let cold = copy(&mut st);
+        for _ in 0..5 {
+            st.set_direct(6);
+            st.observe(6, 6);
+        }
+        (cold, copy(&mut st))
+    };
+    let boot = SpecLen::fixed(3).with_cost(CostModel::mtp());
+    let chip = boot.tuned(&|_, name| match name {
+        "check_us" => Some(6_200),
+        "row_us" => Some(450),
+        _ => None,
+    });
+    assert_eq!(copied(&boot), (5, 11));
+    assert_eq!(copied(&chip), (6, 15));
+    // Zero keeps the costs of the policy.
+    assert_eq!(
+        boot.tuned(&|_, name| (name == "check_us").then_some(0)),
+        boot
+    );
+}
+
 #[test]
 fn suffix_backs_off() {
     let hist = vec![1, 2, 3, 4, 99, 1, 2];

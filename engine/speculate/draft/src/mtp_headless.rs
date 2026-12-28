@@ -10,9 +10,7 @@ use tessera_lower::{Slot, Wants};
 use tessera_speculate_core::follow::{
     agree_batch_drafts, agree_sums_flag, agree_sums_u32s, sync_adopt,
 };
-use tessera_speculate_core::spec_len::{
-    LoadDepth, ProbeHold, batch_should_chain, prune_batch_depths,
-};
+use tessera_speculate_core::spec_len::{LoadDepth, ProbeHold, batch_chain, prune_batch_depths};
 
 pub(crate) fn all_ranks(target: &mut dyn Hooks, cond: bool) -> Result<bool, Error> {
     if target.rank().is_some() {
@@ -595,6 +593,10 @@ pub fn draft_batch_headless(
         }
     }
     let need_chain = active.iter().any(|&i| caps[i] >= 2);
+    if adaptive || !need_chain {
+        // The check feeds each token and its drafts.
+        target.expect_check(n + active.len());
+    }
     let (ids, lp_opt, mut cur_hid) = step_batch_ext(
         target,
         drafter,
@@ -622,6 +624,7 @@ pub fn draft_batch_headless(
                     step < caps[i]
                         && (!adaptive
                             || n == 1
+                            || specs[i].weighs()
                             || hold == ProbeHold::All
                             || specs[i].cond(step, lps[i].last().copied()) >= 0.25)
                 })
@@ -631,9 +634,8 @@ pub fn draft_batch_headless(
         if adaptive && n > 1 && hold != ProbeHold::All && !next.is_empty() {
             let cur_d: Vec<usize> = out.iter().map(Vec::len).collect();
             let next_ids: Vec<usize> = next.iter().map(|&(_, i)| i).collect();
-            if !batch_should_chain(specs, &cur_d, &lps, &next_ids, load) {
-                next.clear();
-            }
+            let go = batch_chain(specs, &cur_d, &lps, &next_ids, load);
+            next.retain(|(_, i)| go.contains(i));
         }
         if adaptive {
             let ids: Vec<u32> = next.iter().map(|&(_, i)| i as u32).collect();
@@ -658,6 +660,10 @@ pub fn draft_batch_headless(
         let outs = drafter.run_batch(target, &step_spans, wants, !gpu);
         let seq_rows: Vec<usize> = (0..next.len()).collect();
         let need_more = next.iter().any(|&(_, i)| step + 1 < caps[i]);
+        if adaptive || !need_more {
+            let drafted: usize = out.iter().map(Vec::len).sum();
+            target.expect_check(n + drafted + next.len());
+        }
         let (ids, lp_opt, next_hid) = step_batch_ext(
             target,
             drafter,

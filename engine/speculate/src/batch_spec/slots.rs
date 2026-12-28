@@ -1,14 +1,39 @@
 //! Slot restore, retire and release for `BatchCore`.
 
-use super::{ActiveSeq, BatchCore, Snap};
+use super::tuned::last_rows;
+use super::{ActiveSeq, BatchCore, BatchMtp, Snap};
 use crate::spec_loop::fnv_u32;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
-    Error, Kept, KeptGrowSnapshot, Lanes, LanesSnapshot, Pick, Request, Row, Sink, TokenLogprob,
-    VisualPrompt, match_key, release_snaps,
+    ColdCuts, Error, Hooks, Kept, KeptGrowSnapshot, Lanes, LanesSnapshot, Pick, Request, Row, Sink,
+    TokenLogprob, VisualPrompt, cut_start, match_key, release_snaps,
 };
+use tessera_speculate_core::follow::agree_slot_drafts;
 
 impl BatchCore<'_> {
+    /// Whether MTP prefill keeps a sampled prompt's last row.
+    pub(super) fn whole_prompts(&self) -> bool {
+        !self.residual_verify
+    }
+
+    /// Where a prompt's cuts behind `skip` kept rows count from.
+    pub(super) fn cut_start(&self, skip: usize) -> usize {
+        cut_start(skip, self.cuts(false).chunk)
+    }
+
+    /// Where a cold read cuts prompts, if steps are bounded.
+    pub(super) fn cuts(&self, forced: bool) -> ColdCuts {
+        if self.round.step_rows == 0 {
+            return ColdCuts::default();
+        }
+        ColdCuts {
+            chunk: self.prefill_cap(false),
+            last: last_rows(self.target),
+            forced,
+            prompt: 0,
+        }
+    }
+
     pub(super) fn restore_kept(
         &mut self,
         kept: Option<KeptGrowSnapshot>,
@@ -193,6 +218,26 @@ impl BatchCore<'_> {
         (act, ended)
     }
 
+    /// Most drafts per stream by row bounds and `users`.
+    fn round_drafts(&self, streams: usize) -> usize {
+        let rows = match self.check_rows[1] {
+            rows if self.whole_prompts() && rows > 0 => (rows / streams.max(1)).saturating_sub(1),
+            _ => usize::MAX,
+        };
+        rows.min(self.round.drafts(streams))
+            .min(self.round.step_drafts(streams))
+    }
+
+    /// Most drafts per stream in a round of `streams`.
+    pub(crate) fn exact_drafts(&self, streams: usize) -> usize {
+        // More rows lower as prefill and round differently.
+        let lone = match self.check_rows[0] {
+            rows if self.whole_prompts() && streams < 2 && rows > 0 => rows - 1,
+            _ => usize::MAX,
+        };
+        lone.min(self.round_drafts(streams))
+    }
+
     /// Max suffix draft tokens allowed for `seq` across `streams`.
     pub(crate) fn suffix_room(&self, seq: &ActiveSeq, streams: usize) -> usize {
         let per = (self.prefill_chunk.min(self.max_ctx) / streams.max(1)).saturating_sub(1);
@@ -206,7 +251,24 @@ impl BatchCore<'_> {
         seq.room(self.max_ctx)
             .min(self.target.exact_tail_slack())
             .min(per)
+            .min(self.round_drafts(streams))
             .min(tier_cap)
+    }
+}
+
+impl BatchMtp<'_> {
+    /// Cuts an exact round's drafts, then agrees on all.
+    pub(super) fn agree_drafts(&mut self) -> Result<(), Error> {
+        let most = self.core.exact_drafts(self.active.len());
+        let most = most.min(self.end_drafts());
+        for s in &mut self.active {
+            s.seq.drafts.truncate(most);
+        }
+        if most == 0 {
+            return Ok(());
+        }
+        let drafts = self.active.iter().map(|s| s.seq.draft_spec());
+        agree_slot_drafts(self.core.target, drafts)
     }
 }
 
@@ -228,4 +290,29 @@ pub(crate) fn verify_rows<T>(
         seq.verify(&mut rows, k);
     }
     (rows, spans, picks)
+}
+
+/// Asks for sampled rows' best logits, if `target` cuts.
+pub(crate) fn cut_picks<T>(
+    target: &mut dyn Hooks,
+    active: &[T],
+    spans: &[(usize, usize)],
+    picks: &mut [Pick],
+    seq_of: impl Fn(&T) -> &ActiveSeq,
+) {
+    let most = target.row_cut().map_or(0, |c| c.most());
+    if most == 0 {
+        return;
+    }
+    for (item, &(off, k)) in active.iter().zip(spans) {
+        let seq = seq_of(item);
+        // Greedy rows keep the device's top 1.
+        if picks[off] == Pick::Top {
+            continue;
+        }
+        let asks = seq.sampler.cuts(&seq.request, &seq.drafts[..k], most);
+        for (pick, ask) in picks[off..].iter_mut().zip(asks) {
+            *pick = Pick::Cut(ask);
+        }
+    }
 }

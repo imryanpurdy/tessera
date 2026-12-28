@@ -35,6 +35,7 @@ impl<'a> Speculate<'a> {
         let spec = SpecLen::fixed(drafter.max_draft_k(false))
             .with_cost(CostModel::dflash())
             .with_block_draft();
+        drafter.set_after_submit(target.answer_flusher());
         Ok(Self {
             target,
             drafter,

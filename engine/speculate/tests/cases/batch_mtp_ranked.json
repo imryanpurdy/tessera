@@ -15,5 +15,22 @@
       {"prompt": [4, 1, 5, 3], "max_tokens": 7, "cancel_after": 2},
       {"prompt": [8, 3, 7], "max_tokens": 6}
     ]
+  },
+  {
+    "name": "fresh_depths",
+    "model": {"indexed": true, "ffn": 512, "vocab": 128, "seqs": 2},
+    "seeds": [97, 101],
+    "depths": [1, 3],
+    "modes": ["batch"],
+    "ranked": {
+      "moe_tp": true,
+      "follower": {"knobs": [["spec", "depth_probe", 9]]}
+    },
+    "side": {"chunk": {"rows": 3}, "knobs": [["spec", "depth_fresh", 1], ["spec", "depth_probe", 1]]},
+    "asks": [
+      {"prompt": [2, 6, 1, 9], "max_tokens": 8},
+      {"prompt": [4, 1, 5, 3], "max_tokens": 8, "cancel_after": 5},
+      {"prompt": [8, 3, 7], "max_tokens": 9}
+    ]
   }
 ]

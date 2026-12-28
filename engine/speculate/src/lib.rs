@@ -1,5 +1,8 @@
 //! Speculative decoders that draft tokens for a target to verify.
 
+// The table of `spec` knobs expands once an entry.
+#![recursion_limit = "256"]
+
 mod batch_dfly;
 mod batch_dual;
 mod batch_spec;
@@ -19,9 +22,10 @@ pub use mtp_draft::MtpSpeculate;
 pub use spec_len::{CostModel, SpecLen, SpecStats};
 pub use speculate::Speculate;
 pub use tessera_speculate_core::adaptive::ModeTokens;
+pub use tessera_speculate_core::draft_vocab::DraftVocabState;
 use tessera_speculate_core::{draft_vocab, guided_wire, spec_len, suffix};
 use tessera_speculate_draft::solo;
-pub use tessera_speculate_draft::{DflyDrafter, DraftProbe, Drafter, MtpDrafter};
+pub use tessera_speculate_draft::{DflyDrafter, DraftProbe, Drafter, MtpDrafter, MtpSpan};
 pub use tessera_speculate_tree::{MAX_TREE_NODES, parents_from_meta};
 
 #[doc(hidden)]
@@ -32,8 +36,8 @@ pub(crate) use tessera_speculate_core::is_lead;
 
 #[doc(hidden)]
 pub use batch_dual::{
-    KeptPeer, check_ranked_pool, dual_grow_kv_pool, dual_shrink_pool, finish_admit_grow,
-    grow_admit_pool,
+    KeptPeer, check_ranked_pool, dual_ensure_pages, dual_ensure_slot_pages, dual_grow_kv_pool,
+    dual_shrink_pool, finish_admit_grow, grow_admit_pool,
 };
 #[doc(hidden)]
 pub use batch_spec::BatchCore;

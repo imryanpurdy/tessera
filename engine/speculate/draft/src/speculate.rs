@@ -44,6 +44,8 @@ pub struct DraftCore {
     pub label: &'static str,
     pub disk: Option<tessera_kv::KvStore>,
     pub(crate) pressure_steps: u32,
+    /// Launches end behind the host.
+    pub(crate) behind: bool,
     pub managed_pool: bool,
     pub(crate) solo_ctx: Option<usize>,
     pub(crate) solo_rows: Option<usize>,
@@ -126,6 +128,7 @@ impl DraftCore {
             label,
             disk: None,
             pressure_steps: 0,
+            behind: false,
             managed_pool: false,
             solo_ctx: None,
             solo_rows: None,
@@ -207,6 +210,18 @@ macro_rules! draft_methods {
             }
             pub fn attic_bytes(&self) -> u64 {
                 self.core.runner.attic_bytes()
+            }
+            /// Mutable runner handle for device tap staging.
+            pub fn runner_mut(&mut self) -> &mut dyn tessera_run::Run {
+                &mut *self.core.runner
+            }
+            /// Sets the post-submit flush hook on this drafter's runner.
+            pub fn set_after_submit(&mut self, flush: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+                self.core.runner.base_mut().after_submit = flush;
+            }
+            /// Number of drafter launches executed so far.
+            pub fn launches(&self) -> u64 {
+                self.core.launches
             }
             /// Toggles external solo pool growth management on this drafter.
             pub fn set_managed_pool(&mut self, managed: bool) {
@@ -304,11 +319,6 @@ pub struct TapJob<'a> {
 }
 
 impl Drafter {
-    /// Mutable runner handle for device tap staging.
-    pub fn runner_mut(&mut self) -> &mut dyn Run {
-        &mut *self.core.runner
-    }
-
     /// Whether paged KV needs external page mapping.
     pub fn paged_unmanaged(&self) -> bool {
         self.core.paged_unmanaged()
@@ -626,11 +636,6 @@ impl Drafter {
     /// Whether this drafter emits a candidate transition lattice.
     pub fn has_lattice(&self) -> bool {
         self.selector_k.is_some()
-    }
-
-    /// Number of drafter launches executed so far.
-    pub fn launches(&self) -> u64 {
-        self.core.launches
     }
 
     /// Total ingested tap rows and peak drafter context end position.

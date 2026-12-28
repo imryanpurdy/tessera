@@ -7,6 +7,7 @@ use super::{
     DualCfg, admit_kept_queue, alloc_batch_drafts, dual_shrink_pool, dual_with_growth,
     finish_admit_grow, initial_dflash_base, run_dflash_chunks, run_prefill_taps, taps_slice,
 };
+use crate::batch_spec::tuned::last_rows;
 use crate::batch_spec::{ActiveSeq, Admitted, BatchCore, Verified, notify_kept};
 use crate::spec_len::{
     BatchSkip, CostModel, DraftAction, SkipEvent, SpecLen, SpecStats, StepTiming,
@@ -15,8 +16,7 @@ use crate::suffix::SuffixState;
 use std::time::Instant;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
-    EXACT_TAIL_SPLIT, Error, GumbelKey, Hooks, Request, Row, SlotSnaps, TapsBuf, VerifyOut,
-    VerifyRows,
+    Error, GumbelKey, Hooks, Request, Row, SlotSnaps, TapsBuf, VerifyOut, VerifyRows,
 };
 use tessera_speculate_core::dflash_ttt::TttState;
 use tessera_speculate_core::follow::{replay_admit_any, sync_adopt};
@@ -596,6 +596,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         super::check_ranked_pool(target, &(), shape, local)?;
         tessera_speculate_draft::check_dflash_d2t(target, drafter)?;
         drafter.ttt.reset_all();
+        drafter.set_after_submit(target.answer_flusher());
         let (draft_ctx, block, slots) = (drafter.context(), drafter.block(), drafter.slots());
         let (core, mut cfg) = DualCfg::open(
             target,
@@ -627,7 +628,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         if r.core.target.state_period() > 0 {
             return 0;
         }
-        usize::from(r.exact_reuse()) * EXACT_TAIL_SPLIT
+        usize::from(r.exact_reuse()) * last_rows(r.core.target)
     }
     fn yoco_tail(r: &Round<'a, Self>, s: &Prefill<DFlashPre>) -> usize {
         r.yoco_tail_for(s)
@@ -827,6 +828,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             (slot, &request.tokens, limit, told),
             (follower, exact),
         )?;
+        r.core.asked(slot, &request);
         let tokens = &request.tokens;
         r.draft.slot_floor[slot as usize] = 0;
         let adopt_skip = adopt.skip;

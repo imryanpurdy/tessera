@@ -1,11 +1,12 @@
 //! The post-step of one verified slot in a batch.
 
-use super::ActiveSeq;
+use super::{ActiveSeq, BatchMtp};
 use crate::spec_len::SpecStats;
 use crate::spec_loop::fnv_u32;
 use tessera_engine_hooks::sample::{Target, accept};
-use tessera_engine_hooks::{Event, Reason, TokenLogprob, VerifyOut, VerifyRows};
+use tessera_engine_hooks::{Error, Event, Reason, TokenLogprob, VerifyOut, VerifyRows};
 use tessera_speculate_core::guided::{EmitCtx, GuidedVerify, finish_guided_step};
+use tessera_speculate_core::guided_wire::sync_left;
 
 /// How a decoder keeps verified tokens at the end.
 #[derive(Clone, Copy)]
@@ -15,6 +16,10 @@ pub struct KeepRule {
     pub offset: usize,
     /// Count sent tokens, not taken ones: exact reuse.
     pub sent: bool,
+    /// The check stored its rows. An ending slot keeps them.
+    pub stored: bool,
+    /// An ending slot keeps each row plain has fed.
+    pub whole: bool,
 }
 
 impl KeepRule {
@@ -31,6 +36,8 @@ impl KeepRule {
             ranked,
             offset: 0,
             sent: exact && !ranked,
+            stored: false,
+            whole: false,
         }
     }
 }
@@ -46,6 +53,8 @@ pub struct Verified {
     pub fin: bool,
     /// Verify rows to keep, from `off`.
     pub keep_n: usize,
+    /// Rows to keep instead if the client left.
+    pub left_n: usize,
 }
 
 impl Verified {
@@ -84,7 +93,21 @@ impl ActiveSeq {
         (max_ctx, hash): (usize, &mut u32),
         rule: KeepRule,
     ) -> Verified {
-        let dec = match out.rows(off, !self.request.fast_greedy()) {
+        let (host, lps) = (!self.request.fast_greedy(), self.request.logprobs);
+        let dec = if let Some((mut rows, vocab)) = out.take_reads(off, k + 1) {
+            let drafts = &self.drafts[..k];
+            self.sampler.verify_kept_lps(drafts, &mut rows, vocab, lps)
+        } else {
+            self.verified_rows(k, out.rows(off, host))
+        };
+        let committed = commit_of(&self.drafts[..k], (dec.0, dec.1), hash);
+        let spec = (k, dec.0);
+        self.settle((off, k), (dec, committed), (spec, None), (max_ctx, rule))
+    }
+
+    /// Accepts `k` drafts against device ids, draws or logits.
+    fn verified_rows(&mut self, k: usize, rows: VerifyRows<'_>) -> Decoded {
+        match rows {
             VerifyRows::Ids(ids) => {
                 let (a, b) = accept(&self.drafts[..k], Target::Ids(&ids[..1 + k]));
                 (a, b, Vec::new())
@@ -113,10 +136,7 @@ impl ActiveSeq {
                 0,
                 self.request.logprobs,
             ),
-        };
-        let committed = commit_of(&self.drafts[..k], (dec.0, dec.1), hash);
-        let spec = (k, dec.0);
-        self.settle((off, k), (dec, committed), (spec, None), (max_ctx, rule))
+        }
     }
 
     /// Emits `committed`, then keeps history and rows by `rule`.
@@ -155,13 +175,24 @@ impl ActiveSeq {
             }
             _ => self.commit_lps(&committed, &lps, max_ctx),
         };
+        // The anchor's row is right though its client left.
+        let sent = sent.max(usize::from(self.cancelled));
         let fin = done.is_some() || (!rule.ranked && self.cancelled);
         let made = gv.map_or(0, |g| g.fixed)
             + match rule.sent {
                 true => sent,
                 false => self.emitted - prev,
             };
-        let n = match fin {
+        // Followers do not see cancels, so ranks go by the tokens.
+        let known = rule.ranked || !self.cancelled;
+        let whole = rule.whole && done.is_some() && known && self.live.is_none();
+        let made = match (whole, gv.and(self.guided.as_ref())) {
+            (true, Some(g)) => g.taken(),
+            // The row that gave an unsent stop token stays.
+            (true, None) => made + usize::from(done == Some(Reason::Stop)),
+            (false, _) => made,
+        };
+        let n = match fin && !rule.stored {
             true => made.min(accepted + rule.offset),
             false => accepted + rule.offset,
         };
@@ -169,6 +200,7 @@ impl ActiveSeq {
             self.history.push(old_anchor);
         }
         self.history.extend_from_slice(&committed[..n]);
+        let left = if rule.stored { n } else { n.min(sent) };
         Verified {
             off,
             k,
@@ -178,6 +210,70 @@ impl ActiveSeq {
             committed,
             fin,
             keep_n: 1 + n - rule.offset,
+            left_n: 1 + left - rule.offset,
         }
+    }
+
+    /// Settles a step that fed `k` of more queued tokens.
+    pub(crate) fn settle_part(
+        &mut self,
+        (off, k): (usize, usize),
+        hash: &mut u32,
+        rule: KeepRule,
+    ) -> Verified {
+        let queue = self.guided.as_mut().expect("a queue").drain_front(k + 1);
+        let committed = commit_of(&queue[..k], (k, queue[k]), hash);
+        let (old_start, old_anchor) = (self.start, self.anchor);
+        (self.start, self.anchor) = (old_start + committed.len(), committed[k]);
+        self.drafts.clear();
+        if rule.offset == 0 {
+            self.history.push(old_anchor);
+        }
+        self.history
+            .extend_from_slice(&committed[..k + rule.offset]);
+        Verified {
+            off,
+            k,
+            old_start,
+            old_anchor,
+            accepted: k,
+            committed,
+            fin: false,
+            keep_n: 1 + k,
+            left_n: 1 + k,
+        }
+    }
+
+    /// Ends the answer after `rows` of its last check.
+    fn leave(&mut self, v: &mut Verified, rows: usize) {
+        let over = v.keep_n.saturating_sub(rows);
+        self.history.truncate(self.history.len() - over);
+        (v.keep_n, v.fin) = (v.keep_n - over, true);
+    }
+}
+
+impl BatchMtp<'_> {
+    /// Agrees a check. Answers end where their clients left.
+    pub(super) fn agree_check(&mut self, checked: &mut [Verified]) -> Result<(), Error> {
+        if self.core.target.rank().is_none() {
+            return Ok(());
+        }
+        let mut left = Vec::new();
+        for (i, (s, v)) in self.active.iter().zip(&*checked).enumerate() {
+            if s.seq.cancelled {
+                left.extend([i as u32, v.left_n as u32]);
+            }
+        }
+        for at in sync_left(self.core.target, self.core.hash, left)?
+            .as_chunks()
+            .0
+        {
+            let [i, rows] = at.map(|part: u32| part as usize);
+            let (Some(s), Some(v)) = (self.active.get_mut(i), checked.get_mut(i)) else {
+                return Err(Error::Wire);
+            };
+            s.seq.leave(v, rows);
+        }
+        Ok(())
     }
 }

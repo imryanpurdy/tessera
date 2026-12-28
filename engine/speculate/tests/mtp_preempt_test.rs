@@ -3,9 +3,9 @@
 mod common;
 
 use common::{
-    asks, collect_ids, gen_events, gen_ids, greedy_answers, host_settings, ids_of, image,
-    kept_count, mla_cfg, open_drafter, open_engine, open_mtp_on, open_mtp_pair, open_target, ranks,
-    req, run_all, run_each, ssd_stores, submit_all, target_spec, tight_paged,
+    Pair, Shaped, asks, collect_ids, gen_events, gen_ids, greedy_answers, host_settings, ids_of,
+    image, kept_count, mla_cfg, open_drafter, open_engine, open_mtp_on, open_mtp_pair, open_target,
+    ranks, req, run_all, run_each, ssd_stores, submit_all, target_spec, tight_paged,
 };
 use tessera_engine::comm::Sockets;
 use tessera_engine::kv::KvConfig;
@@ -94,15 +94,21 @@ fn batch_mtp_preempts() {
     let prompts = preempt_prompts(page, page + 2, [10, 10, 8]);
     let expected = greedy_answers(&mut baseline, &prompts);
 
-    for headroom in [0usize, 2048] {
+    // The last run drafts for no two answers.
+    for (headroom, late) in [(0usize, 0), (2048, 0), (0, 6)] {
         let mut target = open_engine(&t_graph, &t_weights, ctx, &paged, &settings);
         let mut drafter = open_mtp_on(&m_graph, &m_weights, ctx, (&paged, &settings));
         let mut batch = BatchMtp::new(&mut target, &mut drafter, 2)
             .unwrap()
+            .with_knobs(|kernel, name| match (kernel, name) {
+                ("spec", "late_rows") => Some(late),
+                ("spec", "draft_users" | "late_pages") => Some(late.min(1)),
+                _ => None,
+            })
             .with_prefill_chunk(page / 2 + 1)
             .with_admit_headroom(headroom);
         batch.reuse();
-        let tag = format!("headroom={headroom}");
+        let tag = format!("headroom={headroom} late={late}");
         let most = run_and_check(&mut batch, &prompts, &expected, &tag);
         if headroom == 0 {
             assert!(most > 0, "{tag}: expected a paused answer");
@@ -173,6 +179,47 @@ fn batch_mtp_preempts() {
             }
         }
     }
+}
+
+/// A prompt end that lost its pages starts over later.
+#[test]
+fn joined_end_waits() {
+    // Two pages: the running answer takes both in its middle.
+    let (paged, page, ctx) = tight_paged(2, 2);
+    let pair = Pair::new(3, ctx, "spec:exact_sampled=1").on(paged);
+    let prompts = [(ramp(page - 2, 3, 1), 12), (ramp(page - 2, 5, 2), 1)];
+    let expected = greedy_answers(&mut pair.target(), &prompts);
+    let mut waited = 0;
+    for steps in 0..6 {
+        let (mut te, mut dr) = (pair.target(), pair.drafter());
+        // Behind this wrapper the pool never grows.
+        let mut fixed = Shaped::new(&mut te, vec![0]);
+        let batch = BatchMtp::new(&mut fixed, &mut dr, 2).unwrap();
+        // Drafts would take the pages of the next round early.
+        let mut batch = batch
+            .with_knobs(|k, n| match (k, n) {
+                ("spec", "exact_sampled" | "round_rows" | "late_pages") => Some(1),
+                ("spec", "join_rows") => Some(16),
+                ("spec", "late_rows") => Some(64),
+                _ => None,
+            })
+            .with_admit_headroom(0);
+        batch.reuse();
+        let ask = |i: usize| asks(&prompts[i..=i]);
+        run_and_check(&mut batch, &prompts[1..], &expected[1..], "kept prompt");
+        let running = submit_all(&mut batch, ask(0)).remove(0);
+        (0..steps).for_each(|_| assert!(batch.step().unwrap()));
+        let joined = submit_all(&mut batch, ask(1)).remove(0);
+        assert!(batch.step().unwrap());
+        let mut got: Vec<_> = joined.try_iter().collect();
+        waited += usize::from(kept_count(&got) > 0 && collect_ids(&got).is_empty());
+        while batch.step().unwrap() {}
+        got.extend(joined.try_iter());
+        assert_eq!(collect_ids(&got), expected[1], "{steps} steps");
+        let all: Vec<_> = running.try_iter().collect();
+        assert_eq!(collect_ids(&all), expected[0], "{steps} steps");
+    }
+    assert!(waited > 0, "every prompt end kept its pages");
 }
 
 #[test]

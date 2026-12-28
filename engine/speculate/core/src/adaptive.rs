@@ -695,16 +695,5 @@ pub fn taps_slice(
     rows: usize,
     width: usize,
 ) -> tessera_engine_hooks::TapsIn<'_> {
-    match buf {
-        tessera_engine_hooks::TapsBuf::Device { addr, .. } => {
-            tessera_engine_hooks::TapsIn::Device {
-                addr: *addr + (row_off * width * 4) as u64,
-                rows,
-                stride: 0,
-            }
-        }
-        tessera_engine_hooks::TapsBuf::Host(v) => {
-            tessera_engine_hooks::TapsIn::Host(&v[row_off * width..(row_off + rows) * width])
-        }
-    }
+    buf.as_in().slice(row_off, rows, width)
 }

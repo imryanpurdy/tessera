@@ -2,14 +2,16 @@
 
 use super::admit::Headroom;
 use super::mode::Lone;
-use super::{BatchCore, BatchMtp, DEFAULT_SLICES};
+use super::{BatchCore, BatchMtp, Mtp};
 use crate::batch_dual::round::{Round, SlotDraft};
 use crate::suffix::SuffixCfg;
+use tessera_engine_hooks::{EXACT_TAIL_SPLIT, Hooks, Request, Slicing};
 use tessera_speculate_core::dflash_beam::{
     DEFAULT_CHAIN_CONF as BEAM_CHAIN_CONF, DEFAULT_FORK_GAP as BEAM_FORK_GAP,
     DEFAULT_PASSES as BEAM_PASSES, DEFAULT_WIDTH as BEAM_WIDTH,
 };
 use tessera_speculate_core::dflash_ttt::DEFAULT_EVERY as TTT_EVERY;
+use tessera_speculate_core::round_cfg::RoundCfg;
 use tessera_speculate_core::spec_len::LoadDepth;
 pub use tessera_speculate_core::spec_len::is_live_spec;
 
@@ -22,14 +24,58 @@ tessera_lower::knob_table! {
     // At four streams: 0 normal, 1 off, 2 single.
     batch_depth = 0, knob 0..=2;
     depth_probe = LoadDepth::DEFAULT_PROBE, knob 0..=u64::MAX;
+    // 1 drops old times. One stream may stop drafting.
+    depth_fresh = 0, knob 0..=1;
+    depth_fresh = 1, chip "0xe223";
     suffix_min = SuffixCfg::DEFAULT_MIN, knob 0..=64;
     suffix_max = SuffixCfg::DEFAULT_MAX, knob 0..=u64::MAX;
     suffix_bypass = SuffixCfg::DEFAULT_BYPASS, knob 0..=64;
-    prefill_slices = DEFAULT_SLICES, knob 1..=64;
+    prefill_slices = Slicing::COUNT, knob 1..=64;
+    // Milliseconds of a slice of a timed piece (0 = count).
+    slice_ms = 0, knob 0..=10_000;
+    slice_ms = 20, chip "0xe223";
+    // Rows a long prompt launches behind its last checkpoint.
+    last_rows = EXACT_TAIL_SPLIT, knob 1..=64;
+    // Decode kernels take up to 16 rows.
+    last_rows = 16, chip "0xe223";
     gumbel_coupled = 0, knob 0..=1;
     // 1 draws sampled verify rows and prompt picks as plain.
     exact_sampled = 0, knob 0..=1;
     exact_sampled = 1, chip "0xe223";
+    // Then one stream's verify feeds at most these (0 = any).
+    lone_rows = 0, knob 0..=65_536;
+    // Intel decode kernels take 16 rows.
+    lone_rows = 16, chip "0xe223";
+    // Same bound for a whole round (0 = any).
+    round_rows = 0, knob 0..=65_536;
+    // MTP rounds of more streams draft nothing (0 = any).
+    draft_users = 0, knob 0..=65_536;
+    // 1 stores state in checks of one row a stream.
+    store_plain = 0, knob 0..=1;
+    store_plain = 1, chip "0xe223";
+    // 1 keeps the rows of finished answers as plain does.
+    plain_tails = 0, knob 0..=1;
+    plain_tails = 1, chip "0xe223";
+    // Rows left for a later drafter launch (0 = none).
+    late_rows = 0, knob 0..=4_096;
+    late_rows = 64, chip "0xe223";
+    // Most rows of one answer step (0 = any).
+    step_rows = 0, knob 0..=65_536;
+    // Rows keep their bits in steps of 1 to 64.
+    step_rows = 64, chip "0xe223";
+    // Most of one answer in it (0 = any).
+    slot_rows = 0, knob 0..=65_536;
+    slot_rows = 16, chip "0xe223";
+    // 1 grows pages after the vote where that cannot fail.
+    late_pages = 0, knob 0..=1;
+    late_pages = 1, chip "0xe223";
+    // Prompt ends join checks of at most these (0 = apart).
+    join_rows = 0, knob 0..=65_536;
+    join_rows = 64, chip "0xe223";
+    // Which waiting prompt runs next. 0 takes the oldest.
+    prompt_order = 0, knob 0..=2;
+    // 1 counts rows left and waited, 2 a shared clock.
+    prompt_order = 2, chip "0xe223";
     // Gumbel draft temp cap in millitemps (0 = off).
     draft_temp_cap = 0, knob 0..=10_000;
     dflash_overlap = 1, knob 0..=1;
@@ -48,15 +94,39 @@ tessera_lower::knob_table! {
     tree_gumbel_mix = 0, knob 0..=1000;
     tree_min_prob = 0, knob 0..=1000;
     tree_cost_prune = 0, knob 0..=1;
-    // 0 = auto, 1 = off, 2 = fixed, 3 = adaptive.
-    draft_mode = 0, knob 0..=3;
+    // Auto, off, fixed, adaptive, or 4 at fixed prices.
+    draft_mode = 0, knob 0..=4;
     draft_chain = 1, knob 1..=3;
     chain_conf = 50, knob 0..=100;
     chain_refill = 0, knob 0..=1;
     max_k = 0, knob 0..=15;
+    // Microseconds of a one-row check (0 = the policy's costs).
+    check_us = 0, knob 0..=1_000_000;
+    check_us = 6_200, chip "0xe223";
+    // Of each further row, the first and a later draft.
+    row_us = 0, knob 0..=1_000_000;
+    row_us = 450, chip "0xe223";
+    draft_us = 0, knob 0..=1_000_000;
+    draft_us = 610, chip "0xe223";
+    redraft_us = 0, knob 0..=1_000_000;
+    redraft_us = 580, chip "0xe223";
+    // Mode 4 takes these instead, and measures nothing.
+    price_check = 0, knob 0..=1_000_000;
+    price_check = 4_800, chip "0xe223";
+    price_row = 0, knob 0..=1_000_000;
+    price_row = 550, chip "0xe223";
+    price_draft = 0, knob 0..=1_000_000;
+    price_draft = 1_200, chip "0xe223";
+    price_redraft = 0, knob 0..=1_000_000;
+    price_redraft = 480, chip "0xe223";
+    // Each further stream in a drafter launch.
+    price_wide = 0, knob 0..=1_000_000;
+    price_wide = 50, chip "0xe223";
     lp_scale = 1000, knob 250..=4000;
     cal_prior = 4000, knob 100..=64_000;
     cal_pos_decay = 900, knob 500..=1000;
+    // Some hundred rounds of an answer count.
+    cal_pos_decay = 990, chip "0xe223";
     skip_min = 4, knob 1..=64;
     skip_max = 16, knob 1..=256;
     zero_streak = 5, knob 1..=64;
@@ -79,6 +149,11 @@ pub fn served_knob(
     knobs.read_opt(kernel, name, Some(target), entries)
 }
 
+/// Rows `target` launches behind a long prompt's last checkpoint.
+pub(crate) fn last_rows(target: &dyn Hooks) -> usize {
+    tessera_engine_hooks::last_rows(|kernel, name| target.knob(kernel, name))
+}
+
 /// Reads `kernel:name` from the recipe of the target.
 pub(crate) type Knob<'k> = &'k dyn Fn(&str, &str) -> Option<usize>;
 
@@ -90,13 +165,16 @@ pub(crate) fn draft_temp_cap_of(milli: usize) -> Option<f32> {
 struct Tuned {
     chunk: Option<usize>,
     prefill_rows: Option<usize>,
-    slices: usize,
+    slicing: Slicing,
     pack: bool,
     pool: [usize; 2],
     headroom: usize,
     suffix: SuffixCfg,
     gumbel: bool,
     residual: bool,
+    check_rows: [usize; 2],
+    late_pages: bool,
+    round: RoundCfg,
     draft_temp_cap_milli: usize,
     draft_off: bool,
 }
@@ -107,15 +185,16 @@ impl Tuned {
         Self {
             chunk: knob("batch", "rows").map(|r| r.max(1)),
             prefill_rows: knob("batch", "prefill_rows").map(|r| r.max(1)),
-            slices: knob("spec", "prefill_slices")
-                .unwrap_or(DEFAULT_SLICES)
-                .clamp(1, 64),
+            slicing: Slicing::read(knob),
             pack: knob("spec", "pack_prefill").unwrap_or(1) > 0,
             pool: [percent("grow_percent"), percent("keep_percent")],
             headroom: knob("spec", "headroom_rows").unwrap_or(Headroom::DEFAULT_ROWS),
             suffix: SuffixCfg::from_knob(knob),
             gumbel: knob("spec", "gumbel_coupled").unwrap_or(0) != 0,
             residual: knob("spec", "exact_sampled").unwrap_or(0) == 0,
+            check_rows: ["lone_rows", "round_rows"].map(|n| knob("spec", n).unwrap_or(0)),
+            late_pages: knob("spec", "late_pages") == Some(1),
+            round: RoundCfg::read(knob),
             draft_temp_cap_milli: knob("spec", "draft_temp_cap").unwrap_or(0),
             draft_off: knob("spec", "draft_mode").unwrap_or(0) == 1,
         }
@@ -138,6 +217,22 @@ impl BatchCore<'_> {
         }
     }
 
+    /// Takes settings that all ranks share.
+    pub(crate) fn set_round(&mut self, round: RoundCfg) {
+        self.round = round;
+        if let Some(kept) = &mut self.kept {
+            kept.set_loose(round.plain_tails);
+            kept.set_tool_worth(round.tool_worth);
+        }
+    }
+
+    /// Notes which answer `slot` gives, for its worth later.
+    pub(crate) fn asked(&mut self, slot: u32, request: &Request) {
+        if let Some(kept) = &mut self.kept {
+            kept.asked(slot, request);
+        }
+    }
+
     pub(crate) fn set_headroom(&mut self, rows: usize) {
         self.headroom = rows;
         self.admit = Box::new(Headroom { rows });
@@ -148,11 +243,13 @@ impl BatchCore<'_> {
             self.prefill_chunk = rows;
         }
         self.prefill_rows = t.prefill_rows;
-        (self.prefill_slices, self.pack, self.pool) = (t.slices, t.pack, t.pool);
+        (self.slicing, self.pack, self.pool) = (t.slicing, t.pack, t.pool);
         self.set_headroom(t.headroom);
         self.suffix = t.suffix;
         self.gumbel_coupled = t.gumbel;
-        self.residual_verify = t.residual;
+        (self.residual_verify, self.check_rows) = (t.residual, t.check_rows);
+        self.late_pages = t.late_pages;
+        self.set_round(t.round);
         self.draft_temp_cap_milli = t.draft_temp_cap_milli;
         self.draft_off = t.draft_off;
     }
@@ -184,12 +281,20 @@ impl BatchMtp<'_> {
             }
         }
         self.draft.coalesce_cuts.tune(&knob);
-        self.draft.mode = lone(&knob);
-        let probe = knob("spec", "depth_probe").unwrap_or(LoadDepth::DEFAULT_PROBE);
-        if let Some(load) = &mut self.draft.load {
-            load.set_probe(probe);
-        }
+        self.draft.tune_depth(&knob);
         self
+    }
+}
+
+impl Mtp<'_> {
+    /// Takes the solo mode and the depth rule from `knob`.
+    fn tune_depth(&mut self, knob: Knob) {
+        self.mode = lone(knob);
+        if let Some(load) = &mut self.load {
+            load.set_probe(knob("spec", "depth_probe").unwrap_or(LoadDepth::DEFAULT_PROBE));
+            load.set_fresh(knob("spec", "depth_fresh").unwrap_or(0) != 0);
+            load.set_rest_free(knob("spec", "late_rows").unwrap_or(0) > 0);
+        }
     }
 }
 
@@ -198,7 +303,10 @@ pub(crate) use tessera_speculate_core::pool::Policy;
 /// The knobs `host` runs with on this rank.
 pub(crate) fn policy_of<'a, D: SlotDraft<'a>>(r: &mut Round<'a, D>) -> Policy {
     let lone = r.draft.lone().map_or_else(Lone::default, |l| *l);
-    let probe = r.draft.load().map_or(0, |l| l.probe());
+    let (probe, fresh) = r
+        .draft
+        .load()
+        .map_or((0, false), |l| (l.probe(), l.fresh()));
     let chain_cfg = r.draft.chain().map_or([1, 50, 0], |c| *c);
     let core = &r.core;
     Policy {
@@ -207,6 +315,7 @@ pub(crate) fn policy_of<'a, D: SlotDraft<'a>>(r: &mut Round<'a, D>) -> Policy {
         pool: core.pool,
         lone,
         probe,
+        fresh,
         suffix: core.suffix,
         gumbel: core.gumbel_coupled,
         residual: core.residual_verify,
@@ -214,6 +323,9 @@ pub(crate) fn policy_of<'a, D: SlotDraft<'a>>(r: &mut Round<'a, D>) -> Policy {
         draft_off: core.draft_off,
         headroom: core.headroom,
         chain_cfg,
+        check_rows: core.check_rows,
+        slicing: core.slicing,
+        round: core.round,
     }
 }
 
@@ -224,6 +336,8 @@ pub(crate) fn policy_set<'a, D: SlotDraft<'a>>(policy: Policy, r: &mut Round<'a,
     }
     if let Some(load) = r.draft.load() {
         load.set_probe(policy.probe);
+        load.set_fresh(policy.fresh);
+        load.set_rest_free(policy.round.late_rows > 0);
     }
     if let Some(chain) = r.draft.chain() {
         *chain = policy.chain_cfg;
@@ -237,6 +351,9 @@ pub(crate) fn policy_set<'a, D: SlotDraft<'a>>(policy: Policy, r: &mut Round<'a,
     core.residual_verify = policy.residual;
     core.draft_temp_cap_milli = policy.draft_temp_cap_milli;
     core.draft_off = policy.draft_off;
+    core.check_rows = policy.check_rows;
+    core.slicing = policy.slicing;
+    core.set_round(policy.round);
     if core.headroom != policy.headroom {
         core.set_headroom(policy.headroom);
     }

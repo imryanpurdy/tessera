@@ -695,7 +695,7 @@ impl<'a> Round<'a, DFlash<'a>> {
             .knob("kv", "ring_chunk")
             .unwrap_or(tessera_lower::RING_CHUNK);
         let cap = self.core.prefill_chunk.min(ring_cap).min(max_ctx);
-        let q_cap = (cap / self.active.len().max(1)).saturating_sub(1).max(1);
+        let q_cap = self.core.round.long_queue(cap, self.active.len());
         if self.drain_long_queue(q_cap)? || self.active.is_empty() {
             return Ok(());
         }
@@ -704,7 +704,8 @@ impl<'a> Round<'a, DFlash<'a>> {
                 s.seq.drafts.truncate(bcap.saturating_sub(1));
             }
         }
-        let (batch, head) = sync_batch_plan(self.core.target, &self.active, max_ctx, |s| &s.seq)?;
+        let most = (max_ctx, self.core.round.step_cut());
+        let (batch, head) = sync_batch_plan(self.core.target, &self.active, most, |s| &s.seq)?;
         self.ensure_pages(&batch.rows)?;
         let (s_count, any_spec) = (
             self.active.len(),
@@ -716,7 +717,7 @@ impl<'a> Round<'a, DFlash<'a>> {
             || ((self.core.target.stateful() || bounded) && (any_spec || any_live));
         let cold0 = self.core.target.runner().cold_events();
         let t0 = Instant::now();
-        let mut run = run_guided_head(self.core.target, &batch, head, peek)?;
+        let mut run = run_guided_head(self.core.target, &batch, head, peek, None)?;
         agree_taps(self.core.target, &mut run.raw_taps, self.cfg.tap_width)?;
         let (ranked, rank) = (self.core.target.rank().is_some(), self.core.target.rank());
         let rule = KeepRule::block(ranked, self.exact_reuse());

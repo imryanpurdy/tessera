@@ -1,4 +1,27 @@
 use crate::draft_vocab::*;
+use std::sync::Arc;
+
+/// Three misses in 64 tokens rule a short head out.
+#[test]
+fn short_head_rows() {
+    let odd: Arc<[u32]> = (0..100).map(|i| 2 * i + 1).collect();
+    let mut st = DraftVocabState::listed(&odd, 1000, &[2, 4, 6]);
+    assert_eq!(st.limit(), Some(1000));
+    st.observe(&[1; 61]);
+    assert_eq!(st.limit(), Some(1000));
+    st.observe(&[199]);
+    assert_eq!(st.limit(), Some(100));
+    st.observe(&[200, 202]);
+    assert_eq!(st.limit(), Some(100));
+    st.observe(&[201]);
+    assert_eq!(st.limit(), Some(1000));
+    // Only the last 64 tokens of a prompt count.
+    let prompt: Vec<u32> = (0..500).map(|i| u32::from(i >= 436)).collect();
+    assert_eq!(
+        DraftVocabState::listed(&odd, 1000, &prompt).limit(),
+        Some(100)
+    );
+}
 
 #[test]
 fn vocab_buckets_widen() {

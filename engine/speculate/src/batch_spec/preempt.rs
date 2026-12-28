@@ -3,13 +3,14 @@
 use super::mode::{PrefillPhase, SeqEvent, SeqMode, SeqStep, SlicedPrefill};
 use super::{ActiveSeq, BatchMtp, MtpPre, MtpSeq, MtpSlot, PrefillSeq, admit};
 use crate::batch_dual::{BatchDfSeq, taps_slice};
+use crate::batch_spec::tuned::last_rows;
 use crate::draft_vocab::DraftVocabState;
 use crate::spec_loop::span;
 use crate::suffix::SuffixState;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
-    Error, ExactAdopt, Kept, KeptGrowSnapshot, Lanes, LanesSnapshot, Request, Row, Sink, TapsBuf,
-    TapsSlice, VisualPrompt,
+    ColdCuts, Error, ExactAdopt, Kept, KeptGrowSnapshot, Lanes, LanesSnapshot, Request, Row, Sink,
+    TapsBuf, TapsSlice, VisualPrompt, pad_cut, prefill_len, prompt_tail_split, slot_cut, split_len,
 };
 use tessera_lower::Wants;
 use tessera_speculate_core::guided::GuidedSeq;
@@ -24,6 +25,8 @@ type RestoreSnapshot = (
 pub(crate) struct ResumeState {
     pub(crate) request: Request,
     pub(crate) history: Vec<u32>,
+    /// Where the first reading of its prompt began.
+    pub(crate) begun: usize,
     pub(crate) start: usize,
     pub(crate) anchor: u32,
     pub(crate) emitted: usize,
@@ -35,6 +38,8 @@ pub(crate) struct ResumeState {
 /// Preempted prefill waiting for KV pool room to resume.
 pub(crate) struct PausedPrefill {
     pub(crate) request: Request,
+    /// Where its first reading began.
+    pub(crate) begun: usize,
     pub(crate) sink: Option<Sink>,
     pub(crate) visual: Option<VisualPrompt>,
     pub(crate) guided: Option<GuidedSeq>,
@@ -65,6 +70,7 @@ impl ActiveSeq {
             request,
             sink,
             start,
+            begun: 0,
             anchor,
             drafts: Vec::new(),
             suffix: crate::suffix::SuffixState::default(),
@@ -96,6 +102,7 @@ impl PrefillSeq {
             emitted: 0,
             cancelled: false,
             marks: Vec::new(),
+            turn: None,
         };
         Self {
             slot,
@@ -121,6 +128,7 @@ impl BatchMtp<'_> {
 
     pub(super) fn retire_prefill(&mut self, p: PrefillSeq) {
         let (slot, pos, valid) = (p.slot, p.pos, p.d.mtp_valid);
+        self.draft.starts.line.leave(p.d.turn);
         let src: &[u32] = match &p.d.phase {
             PrefillPhase::Sliced(_) => {
                 self.core.target.clear_slice();
@@ -129,8 +137,12 @@ impl BatchMtp<'_> {
             PrefillPhase::Resumed(r) => &r.history,
             PrefillPhase::Fresh | PrefillPhase::SoloDual => &p.request.tokens,
         };
-        let end = pos.min(src.len());
-        self.retire_slot(slot, src[..end].to_vec(), valid.min(end));
+        // Kept rows with a state name the token behind them.
+        let known = match self.exact() {
+            true => src.get(..=pos).unwrap_or_default(),
+            false => &src[..pos.min(src.len())],
+        };
+        self.retire_slot(slot, known.to_vec(), valid.min(pos));
     }
 
     pub(crate) fn has_paused(&self) -> bool {
@@ -142,6 +154,18 @@ impl BatchMtp<'_> {
             .any(|s| s.d.phase.step() == SeqStep::Sliced)
     }
 
+    /// Whether `rounds` more of the answers fit.
+    fn has_room(&self, rounds: usize) -> bool {
+        // The page an answer writes may be full.
+        let page = self.core.target.lanes().map_or(0, |l| l.page);
+        let each = (self.draft.depth + 1) * rounds + page;
+        let need = (self.active.len() + 1) * each;
+        self.core.kept.as_ref().is_none_or(|k| {
+            let pool = k.totals().pool;
+            pool.size.saturating_sub(pool.active) >= need
+        })
+    }
+
     /// Starts a sliced prefill chunk when active decode waits.
     pub(super) fn start_slice(
         &mut self,
@@ -150,25 +174,18 @@ impl BatchMtp<'_> {
         pos0: usize,
         len: usize,
     ) -> Result<bool, Error> {
-        let base = self.core.prefill_slices.clamp(1, 64);
-        let slices = match len {
-            384.. => base,
-            128.. if base > 1 => base.div_ceil(2).max(2),
-            _ => 1,
-        };
-        if self.active.is_empty() || slices <= 1 || self.core.target.rank().is_some() {
+        if self.active.is_empty() {
             return Ok(false);
         }
-        let need = self
-            .active
-            .len()
-            .saturating_mul(self.draft.depth + 1)
-            .saturating_mul(slices)
-            + 64;
-        if self.core.kept.as_ref().is_some_and(|k| {
-            let p = k.totals().pool;
-            p.size.saturating_sub(p.active) < need
-        }) {
+        let slices = self.core.target.piece_slices(len, self.core.slicing)?;
+        if slices <= 1 {
+            return Ok(false);
+        }
+        // The rank with the fullest pool decides for all.
+        let room = usize::from(self.has_room(slices));
+        if self.core.target.sync_min(room)? == 0 {
+            let why = "the KV pool has too few free rows";
+            self.core.target.whole_piece(len, why);
             return Ok(false);
         }
         match self.core.target.start_slice(rows, slices)? {
@@ -268,6 +285,8 @@ impl BatchMtp<'_> {
     /// Cleans up target slices and staged DFlash buffers on abort.
     pub(crate) fn abort_batch(&mut self) {
         self.core.target.clear_slice();
+        self.drop_sliced();
+        self.drop_late();
         if let Some(p) = &mut self.draft.dual {
             for item in &self.active {
                 p.dflash.drop_stage(item.seq.slot);
@@ -284,6 +303,7 @@ impl BatchMtp<'_> {
         mut history: Vec<u32>,
         mtp_valid: usize,
     ) -> Option<VisualPrompt> {
+        self.part_late(slot);
         self.draft.coalesce_cuts[slot as usize].clear();
         if let Some(p) = &mut self.draft.dual {
             if p.dflash.slots() > 1 {
@@ -533,6 +553,7 @@ impl BatchMtp<'_> {
     pub(crate) fn pause_prefill_seq(&mut self, seq: PrefillSeq) {
         let sliced = matches!(seq.d.phase, PrefillPhase::Sliced(_));
         let pre = seq.d;
+        self.draft.starts.line.leave(pre.turn);
         if sliced {
             self.core.target.clear_slice();
         }
@@ -554,6 +575,7 @@ impl BatchMtp<'_> {
             let visual = self.retire_slot(seq.slot, hist, valid);
             self.draft.paused_prefill.push_front(PausedPrefill {
                 request: seq.request,
+                begun: seq.start_pos,
                 sink: seq.sink,
                 visual,
                 guided: pre.guided,
@@ -566,13 +588,18 @@ impl BatchMtp<'_> {
     }
 
     pub(super) fn pause_active_seq(&mut self, s: MtpSeq) {
+        debug_assert!(!self.draft.late.waits(s.seq.slot), "rows left behind");
         let (mut seq, hist) = (s.seq, s.d.mtp_valid);
         let visual = self.retire_slot(seq.slot, seq.history.clone(), hist);
+        if s.d.first {
+            return self.pause_end(seq, visual);
+        }
         seq.suffix.reset_round();
         self.draft.paused_active.push_front(PausedActive {
             resume: ResumeState {
                 request: seq.request,
                 history: seq.history,
+                begun: seq.begun,
                 start: seq.start,
                 anchor: seq.anchor,
                 emitted: seq.emitted,
@@ -599,11 +626,12 @@ impl BatchMtp<'_> {
         let min_keep = usize::from(!allow_active_last);
         if self.active.len() > min_keep {
             let free = |s: &MtpSeq| s.seq.live.is_none();
-            let idx = self
-                .active
-                .iter()
-                .rposition(|s| free(s) && !self.core.target.has_slot_visual(s.seq.slot))
-                .or_else(|| self.active.iter().rposition(free));
+            let text = |s: &MtpSeq| free(s) && !self.core.target.has_slot_visual(s.seq.slot);
+            // Prompts yield before answers that have tokens.
+            let active = &self.active;
+            let idx = (active.iter().rposition(|s| s.d.first))
+                .or_else(|| active.iter().rposition(text))
+                .or_else(|| active.iter().rposition(free));
             if let Some(idx) = idx {
                 let victim = self.active.remove(idx);
                 self.pause_active_seq(victim);
@@ -615,10 +643,11 @@ impl BatchMtp<'_> {
 
     fn try_admit_paused(
         &mut self,
-        tokens: &[u32],
+        (tokens, prompt): (&[u32], usize),
         reuse_ok: bool,
     ) -> Result<Option<ExactAdopt>, Error> {
         let (paged, exact) = (self.core.target.lanes().is_some(), self.exact());
+        let cuts = self.core.cuts(false);
         let busy = !self.active.is_empty() || !self.prefilling.is_empty();
         if let Some(need) = self
             .core
@@ -632,6 +661,7 @@ impl BatchMtp<'_> {
             return Ok(self.core.free.pop().map(|slot| ExactAdopt::plain(slot, 0)));
         };
         let limit = usize::from(reuse_ok) * tokens.len().saturating_sub(1);
+        kept.set_cuts(ColdCuts { prompt, ..cuts });
         let extra = kept.admit_need(tokens, limit, usize::from(reuse_ok));
         if paged
             && !self
@@ -652,7 +682,7 @@ impl BatchMtp<'_> {
         d_tail: Vec<f32>,
         mtp_valid: usize,
     ) {
-        let draft_vocab = DraftVocabState::new(&resume.history, self.core.target.draft_vocab_cap());
+        let draft_vocab = DraftVocabState::of(&*self.core.target, &resume.history);
         let suffix = resume.suffix;
         let mode = match self.draft.dual.as_ref().filter(|_| self.can_batch_dflash()) {
             None => SeqMode::Shared,
@@ -676,13 +706,12 @@ impl BatchMtp<'_> {
             resume.sampler,
         );
         (act.suffix, act.emitted, act.guided) = (suffix, resume.emitted, resume.guided);
+        act.begun = resume.begun;
         let d = MtpSlot {
             mode,
             d_tail,
-            mtp_valid,
-            draft_lps: Vec::new(),
             draft_vocab,
-            skip: tessera_speculate_core::spec_len::SkipState::default(),
+            ..MtpSlot::new(mtp_valid)
         };
         self.active
             .push(self.seat(act, self.cfg.spec_len.fresh(), d));
@@ -718,28 +747,32 @@ impl BatchMtp<'_> {
         }
         let can_reuse = self.can_reuse();
         while let Some(front) = self.draft.paused_active.front() {
+            let prompt = front.resume.request.tokens.len();
             let (tokens, reuse_req) = (
                 front.resume.history.clone(),
                 can_reuse && front.visual.is_none(),
             );
-            let Some(adopt) = self.try_admit_paused(&tokens, reuse_req)? else {
+            let Some(adopt) = self.try_admit_paused((&tokens, prompt), reuse_req)? else {
                 return Ok(());
             };
             let p = self.draft.paused_active.pop_front().expect("paused");
             let slot = adopt.slot;
+            self.core.asked(slot, &p.resume.request);
             let skip =
                 self.adopt_paused(slot, p.visual, &tokens, adopt, (reuse_req, p.resume.start))?;
             if skip >= p.resume.start {
                 let start = p.resume.start;
                 self.finish_resumed(slot, p.resume, p.sink, Vec::new(), start);
             } else {
-                let s = PrefillSeq::fresh(
+                let begun = p.resume.begun;
+                let mut s = PrefillSeq::fresh(
                     slot,
                     Request::default(),
                     p.sink,
                     (skip, skip),
                     PrefillPhase::Resumed(Box::new(p.resume)),
                 );
+                s.start_pos = begun;
                 self.prefilling.push_back(s);
             }
         }
@@ -748,11 +781,12 @@ impl BatchMtp<'_> {
                 front.request.tokens.clone(),
                 can_reuse && front.visual.is_none() && front.request.prompt_logprobs.is_none(),
             );
-            let Some(adopt) = self.try_admit_paused(&tokens, reuse_req)? else {
+            let Some(adopt) = self.try_admit_paused((&tokens, 0), reuse_req)? else {
                 return Ok(());
             };
             let p = self.draft.paused_prefill.pop_front().expect("paused");
             let slot = adopt.slot;
+            self.core.asked(slot, &p.request);
             let skip =
                 self.adopt_paused(slot, p.visual, &tokens, adopt, (reuse_req, usize::MAX))?;
             let drop_before = if self.can_batch_dflash() {
@@ -768,6 +802,9 @@ impl BatchMtp<'_> {
                 PrefillPhase::Fresh,
             );
             s.prompt_lp_sent = p.prompt_lp_sent;
+            if self.core.round.step_rows > 0 {
+                s.start_pos = p.begun;
+            }
             (s.d.guided, s.d.sampler, s.d.emitted, s.d.cancelled) =
                 (p.guided, p.sampler, p.emitted, p.cancelled);
             self.prefilling.push_back(s);
@@ -782,6 +819,38 @@ impl BatchMtp<'_> {
         self.finish_resumed(seq.slot, *resume, seq.sink, seq.d.d_buf, seq.d.mtp_valid);
     }
 
+    /// Rows of a prompt's next piece.
+    pub(super) fn prompt_piece(&self, (n, start, pos): (usize, usize, usize), fast: bool) -> usize {
+        let tail = usize::from(self.exact()) * last_rows(self.core.target);
+        let chunk = self.core.prefill_cap(!self.active.is_empty());
+        let len = prefill_len(n, pos, chunk, fast || self.core.whole_prompts());
+        split_len(n, pos, len, prompt_tail_split(n, start, tail))
+    }
+
+    /// `len` cut to a padded size, if `batch:pad_cut` asks.
+    pub(super) fn pad_cut(&self, len: usize) -> usize {
+        match self.core.target.knob("batch", "pad_cut") {
+            Some(1..) => pad_cut(len),
+            _ => len,
+        }
+    }
+
+    /// Rows of a paused answer's next piece.
+    fn reread_piece(&self, (start, pos): (usize, usize), answer: &ResumeState) -> usize {
+        let (cut, prompt) = (self.core.round.step_cut(), answer.request.tokens.len());
+        let chunk = self.core.prefill_cap(!self.active.is_empty());
+        let left = (answer.start - pos).min(chunk);
+        match cut.0 {
+            0 => left,
+            _ if pos >= prompt => left.min(slot_cut(cut)),
+            _ => {
+                let fast = answer.request.fast_greedy() && answer.guided.is_none();
+                let len = self.prompt_piece((prompt, start, pos), fast);
+                self.pad_cut(len).min(left)
+            }
+        }
+    }
+
     pub(super) fn prefill_resumed_step(&mut self, mut seq: PrefillSeq) -> Result<(), Error> {
         let PrefillPhase::Resumed(resume) = &seq.d.phase else {
             panic!("prefill is not resumed");
@@ -791,7 +860,8 @@ impl BatchMtp<'_> {
             self.end_resumed(seq);
             return Ok(());
         }
-        let len = (n - pos0).min(self.core.prefill_cap(!self.active.is_empty()));
+        let len = self.reread_piece((seq.start_pos, pos0), resume);
+        self.draft.starts.fed(len);
         let mut rows = Vec::with_capacity(len);
         span(
             &mut rows,

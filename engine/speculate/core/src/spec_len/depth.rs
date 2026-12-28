@@ -1,11 +1,10 @@
 //! Draft depth from measured round times.
 
+use super::timed::Timed;
 use super::{MAX_K, SpecLen, StepTiming};
 use std::collections::BTreeMap;
 use tessera_engine_hooks::{mtp_row_bucket, row_bucket};
 
-/// Weight of a new round time in the running mean.
-const ALPHA: f64 = 0.1;
 /// Wire tag bit for verify-bucket timing observations.
 pub(super) const VERIFY_TAG: u32 = 1 << 30;
 /// Wire tag bit for draft-step timing observations.
@@ -97,14 +96,16 @@ impl StepTiming {
 const REPROBE_SKIPS: u16 = 24;
 /// Gain threshold before dropping an eligible slot to zero.
 const ZERO_HYSTERESIS: f64 = 1.03;
-
-/// Mean ms, samples, and the last round of one key.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Timed {
-    ms: f64,
-    samples: u32,
-    round: u64,
-}
+/// Share of its last time a depth may take now.
+const HOPE: f64 = 0.85;
+/// Rounds between the first two times of a check size.
+const TWICE_GAP: u64 = 16;
+/// Rounds that may ask for one untimed size.
+const TRIES: u8 = 4;
+/// Where a round's kind sits above its stream count.
+const KIND_SHIFT: u32 = 12;
+/// The highest kind of round with times of its own.
+const MAX_KIND: usize = 3;
 
 /// Controls post-draft pruning during timing or zero-slot probes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,7 +189,7 @@ fn pred_verify_pts(pts: &[(usize, f64)], vb: usize) -> f64 {
 }
 
 /// Round milliseconds by active streams and MTP draft depth.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LoadDepth {
     /// Rounds after which an unused depth is timed again.
     probe: u64,
@@ -199,6 +200,14 @@ pub struct LoadDepth {
     slot_skips: BTreeMap<u32, u16>,
     send_draft: bool,
     pending: Option<(u32, f64)>,
+    /// Drops old times, and lets one stream stop drafting.
+    fresh: bool,
+    /// How the last check's rows were read.
+    kind: usize,
+    /// Rounds without drafts leave the drafter alone.
+    rest_free: bool,
+    /// Tries to time a check size, and the last round.
+    tried: BTreeMap<(usize, usize), (u8, u64)>,
 }
 
 impl LoadDepth {
@@ -209,14 +218,47 @@ impl LoadDepth {
     pub fn new(probe: usize) -> Self {
         Self {
             probe: probe as u64,
-            rounds: 0,
-            ms: BTreeMap::new(),
-            v_ms: BTreeMap::new(),
-            d_ms: BTreeMap::new(),
-            slot_skips: BTreeMap::new(),
-            send_draft: false,
-            pending: None,
+            ..Self::default()
         }
+    }
+
+    /// Prices rounds without drafts by their check alone.
+    pub fn set_rest_free(&mut self, on: bool) {
+        self.rest_free = on;
+    }
+
+    /// Whether old times are dropped and kinds are kept apart.
+    pub fn fresh(&self) -> bool {
+        self.fresh
+    }
+
+    /// Switches the rule. The other rule's times go.
+    pub fn set_fresh(&mut self, on: bool) {
+        if on != self.fresh {
+            let rest_free = self.rest_free;
+            *self = Self::new(self.probe());
+            (self.fresh, self.rest_free) = (on, rest_free);
+        }
+    }
+
+    /// Names the kind of the current round, zero by default.
+    pub fn set_kind(&mut self, kind: usize) {
+        self.kind = kind.min(MAX_KIND);
+    }
+
+    /// The time key of `streams` in rounds of this kind.
+    fn at(&self, streams: usize) -> usize {
+        let kind = if self.fresh { self.kind } else { 0 };
+        streams | (kind << KIND_SHIFT)
+    }
+
+    /// The share of `t` its key could take by now.
+    fn hope(&self, t: &Timed) -> f64 {
+        if !self.fresh {
+            return HOPE;
+        }
+        let age = self.rounds.saturating_sub(t.round) as f64 / self.probe.max(1) as f64;
+        HOPE.powf(age.max(1.0))
     }
 
     /// The probe interval. Zero keeps the fixed depth.
@@ -248,10 +290,11 @@ impl LoadDepth {
         if streams == 0 {
             return cap;
         }
+        let (at, least) = (self.at(streams), usize::from(!self.fresh));
         let mut best: Option<(usize, f64)> = None;
         let mut partial: Option<usize> = None;
-        for depth in (1..=cap).rev() {
-            let Some(t) = self.ms.get(&(streams, depth)) else {
+        for depth in (least..=cap).rev() {
+            let Some(t) = self.ms.get(&(at, depth)) else {
                 continue;
             };
             if t.samples < 2 {
@@ -264,7 +307,7 @@ impl LoadDepth {
                 best = Some((depth, rate));
             }
         }
-        let Some((best_d, _)) = best else {
+        let Some((best_d, best_rate)) = best else {
             if let Some(d) = partial {
                 return d;
             }
@@ -282,15 +325,20 @@ impl LoadDepth {
             }
             return prior.0;
         };
-        let needs_probe = |d: usize| match self.ms.get(&(streams, d)) {
+        let worth = |d: usize, t: &Timed| {
+            let tokens: f64 = specs.clone().map(|s| s.ratio(d, None, d).0).sum();
+            !self.fresh || tokens >= best_rate * t.ms * self.hope(t)
+        };
+        let needs_probe = |d: usize| match self.ms.get(&(at, d)) {
             None => true,
-            Some(t) => t.samples < 2 || self.rounds.saturating_sub(t.round) > self.probe,
+            Some(t) if t.samples < 2 => true,
+            Some(t) => self.rounds.saturating_sub(t.round) > self.probe && worth(d, t),
         };
         if needs_probe(best_d) {
             return best_d;
         }
         for neighbor in [best_d + 1, best_d.saturating_sub(1)] {
-            if neighbor >= 1 && neighbor <= cap && neighbor != best_d && needs_probe(neighbor) {
+            if (least..=cap).contains(&neighbor) && neighbor != best_d && needs_probe(neighbor) {
                 return neighbor;
             }
         }
@@ -300,7 +348,8 @@ impl LoadDepth {
     fn verify_pts(&self, streams: usize) -> (Vec<(usize, f64)>, Option<f64>) {
         let mut draft = Vec::new();
         let mut zero = None;
-        for (&(_, vk), t) in self.v_ms.range((streams, 0)..=(streams, usize::MAX)) {
+        let at = self.at(streams);
+        for (&(_, vk), t) in self.v_ms.range((at, 0)..=(at, usize::MAX)) {
             if (vk & 1) != 0 {
                 draft.push((vk >> 1, t.ms));
             } else if (vk >> 1) == row_bucket(streams) {
@@ -317,7 +366,7 @@ impl LoadDepth {
         draft_pts: &[(usize, f64)],
         zero_ms: Option<f64>,
     ) -> f64 {
-        if let Some(t) = self.v_ms.get(&(streams, vk)) {
+        if let Some(t) = self.v_ms.get(&(self.at(streams), vk)) {
             return t.ms;
         }
         let vb = vk >> 1;
@@ -354,10 +403,11 @@ impl LoadDepth {
         } else {
             9.0
         };
-        let step0_none = self
-            .d_ms
-            .get(&(draft_key(0, jobs), 0))
-            .map_or(step0_head * 0.45, |t| t.ms);
+        let rest = self.d_ms.get(&(draft_key(0, jobs), 0));
+        let step0_none = match self.rest_free {
+            true => 0.0,
+            false => rest.map_or(step0_head * 0.45, |t| t.ms),
+        };
         let (mut unit_sum, mut unit_cnt) = (0.0f64, 0usize);
         let (mut unit_all, mut unit_all_cnt) = (0.0f64, 0usize);
         for (&(key, rows), t) in &self.d_ms {
@@ -413,10 +463,24 @@ impl LoadDepth {
     }
 
     fn needs_v_probe(&self, streams: usize, vk: usize) -> bool {
-        match self.v_ms.get(&(streams, vk)) {
+        match self.v_ms.get(&(self.at(streams), vk)) {
             None => true,
             Some(t) => t.samples < 2 || self.rounds.saturating_sub(t.round) > self.probe,
         }
+    }
+
+    /// Counts a try to time `at`, unless enough failed.
+    fn try_time(&mut self, at: (usize, usize)) -> bool {
+        let (rounds, probe) = (self.rounds, self.probe);
+        let (tries, last) = self.tried.entry(at).or_insert((0, rounds));
+        if rounds - *last > probe {
+            *tries = 0;
+        }
+        let more = *tries < TRIES;
+        if more {
+            (*tries, *last) = (*tries + 1, rounds);
+        }
+        more
     }
 
     /// Updates per-slot zero-draft streaks from actual kept drafts.
@@ -453,7 +517,8 @@ impl LoadDepth {
             return (vec![d], ProbeHold::None);
         }
         self.rounds += 1;
-        if !self.on() || avails.iter().any(|&a| a > MAX_K) {
+        let weigh = specs.iter().all(|s| s.weighs());
+        if weigh || !self.on() || avails.iter().any(|&a| a > MAX_K) {
             return (avails.to_vec(), ProbeHold::None);
         }
         let max_avail = if uniform {
@@ -580,11 +645,12 @@ impl LoadDepth {
             .max_by(|a, b| a.1.2.total_cmp(&b.1.2))
             .map(|(i, _)| i)
             .unwrap_or(0);
-        let best_rate = buckets[best_pos].2;
+        let (at, best_rate) = (self.at(n), buckets[best_pos].2);
         let min_probe_vb = row_bucket(n + n / 2);
+        let enough = if self.fresh { 1 } else { 2 };
         let measured = buckets
             .iter()
-            .filter(|e| self.v_ms.get(&(n, e.0)).is_some_and(|t| t.samples >= 2))
+            .filter(|e| (self.v_ms.get(&(at, e.0))).is_some_and(|t| t.samples >= enough))
             .count();
 
         let mut probe_order: Vec<usize> = Vec::new();
@@ -604,6 +670,13 @@ impl LoadDepth {
             }
         }
 
+        // Sizes timed once, and the rounds since then.
+        let once = |l: &Self, vk| {
+            let t = l.v_ms.get(&(at, vk)).filter(|t| l.fresh && t.samples == 1);
+            t.map(|t| l.rounds - t.round)
+        };
+        probe_order.extend((0..buckets.len()).filter(|&p| once(self, buckets[p].0).is_some()));
+
         let mut chosen = buckets[best_pos].3.clone();
         let dropped = chosen
             .iter()
@@ -613,7 +686,8 @@ impl LoadDepth {
         if dropped > 0
             && let Some((act_rate, ref act_k)) = best_all_active
         {
-            let frac = dropped as f64 / eligible_n.max(1) as f64;
+            let part = dropped as f64 / eligible_n.max(1) as f64;
+            let frac = if self.fresh { 1.0 } else { part };
             let hyst = 1.0 + ((ZERO_HYSTERESIS - 1.0) * frac).max(0.002);
             if best_rate < act_rate * hyst {
                 chosen = act_k.clone();
@@ -627,12 +701,20 @@ impl LoadDepth {
             if pos != best_pos && has_d && (vk >> 1) < min_probe_vb {
                 continue;
             }
-            if !self.needs_v_probe(n, vk) {
+            // One slow spell must not give both times.
+            let again = once(self, vk);
+            let soon = pos != best_pos && again.is_some_and(|age| age < TWICE_GAP);
+            if soon || !self.needs_v_probe(n, vk) {
                 continue;
             }
-            let opt_ms = 0.85 * self.pred_verify_vk(n, vk, &v_pts, v0_ms)
-                + self.pred_draft_shape(&curve, draft_shape(ks));
-            if pos == best_pos || measured < 2 || (sum_e / opt_ms) >= best_rate {
+            let hope = self.v_ms.get(&(at, vk)).map_or(HOPE, |t| self.hope(t));
+            let shape = draft_shape(ks);
+            let old = self.d_ms.get(&shape).filter(|_| self.fresh);
+            let opt_ms = hope * self.pred_verify_vk(n, vk, &v_pts, v0_ms)
+                + old.map_or(1.0, |t| self.hope(t)) * self.pred_draft_shape(&curve, shape);
+            let look = pos == best_pos || measured < 2 || again.is_some();
+            // Copied text or a full pool can change the size.
+            if (look || (sum_e / opt_ms) >= best_rate) && (!self.fresh || self.try_time((at, vk))) {
                 chosen = ks.clone();
                 verify_probe = has_d;
                 zero_probe = !has_d;
@@ -645,6 +727,11 @@ impl LoadDepth {
         {
             if uniform {
                 chosen.fill(1);
+            } else if self.fresh {
+                // One wide round costs less than many narrow ones.
+                for (d, &a) in chosen.iter_mut().zip(avails) {
+                    *d = (*d).max(a.min(1));
+                }
             } else {
                 chosen[idx] = 1;
             }
@@ -661,7 +748,7 @@ impl LoadDepth {
 
     /// Keeps the time of one steady round for `take`.
     pub fn time(&mut self, streams: usize, depth: usize, ms: f64) {
-        let key = streams * (MAX_K + 1) + depth;
+        let key = self.at(streams) * (MAX_K + 1) + depth;
         self.pending = u32::try_from(key).ok().map(|key| (key, ms));
     }
 
@@ -676,15 +763,18 @@ impl LoadDepth {
     ) {
         if streams == 1 {
             if let (Some(&d), Some(dms)) = (depths.first(), draft_ms)
-                && d >= 1
+                && (d >= 1 || self.fresh)
                 && verify_rows == 1 + d
             {
                 self.time(1, d, verify_ms + dms);
             }
             return;
         }
+        // No draft time in a round that drafted nothing.
+        let draft_ms = draft_ms.filter(|&ms| ms > 0.0);
         let vk = verify_key(row_bucket(verify_rows), verify_rows > streams);
-        let v_need = self.v_ms.get(&(streams, vk)).is_none_or(|t| t.samples < 3);
+        let at = self.at(streams);
+        let v_need = self.v_ms.get(&(at, vk)).is_none_or(|t| t.samples < 3);
         let shape = draft_shape(depths);
         let d_need = draft_ms.is_some() && self.d_ms.get(&shape).is_none_or(|t| t.samples < 3);
         let pick_draft = match (draft_ms, v_need, d_need) {
@@ -702,8 +792,8 @@ impl LoadDepth {
             self.pending = Some((key, dms));
             return;
         }
-        if streams <= 0x3FFF && vk <= 0xFFFF {
-            let key = VERIFY_TAG | ((streams as u32) << 16) | (vk as u32);
+        if at <= 0x3FFF && vk <= 0xFFFF {
+            let key = VERIFY_TAG | ((at as u32) << 16) | (vk as u32);
             self.pending = Some((key, verify_ms));
         }
     }
@@ -713,17 +803,25 @@ impl LoadDepth {
         self.pending.take()
     }
 
-    fn record(map: &mut BTreeMap<(usize, usize), Timed>, at: (usize, usize), ms: f64, round: u64) {
-        let t = map.entry(at).or_insert(Timed {
-            ms,
-            samples: 0,
-            round: 0,
-        });
-        // The first round of a shape can include warm-up.
-        let weight = if t.samples < 2 { 1.0 } else { ALPHA };
-        t.ms += weight * (ms - t.ms);
-        t.samples += 1;
-        t.round = round;
+    /// Adds one time. New costs drop or rescale the others.
+    fn record(
+        map: &mut BTreeMap<(usize, usize), Timed>,
+        at: (usize, usize),
+        ms: f64,
+        (round, keep): (u64, Option<u64>),
+        rescale: bool,
+    ) {
+        let t = map.entry(at).or_insert(Timed::guess(ms, round));
+        let Some(by) = t.add(ms, round, keep) else {
+            return;
+        };
+        if !rescale {
+            map.retain(|&k, _| k == at);
+            return;
+        }
+        for (_, t) in map.iter_mut().filter(|(k, _)| **k != at) {
+            *t = Timed::guess(t.ms * by, t.round);
+        }
     }
 
     /// Adds a round time from `take` on each rank.
@@ -731,21 +829,24 @@ impl LoadDepth {
         if !ms.is_finite() || ms <= 0.0 {
             return;
         }
+        let now = (self.rounds, self.fresh.then_some(self.probe));
         if (key & DRAFT_TAG) != 0 {
             let raw = key & !DRAFT_TAG;
             let at = ((raw >> 16) as usize, (raw & 0xFFFF) as usize);
-            Self::record(&mut self.d_ms, at, ms, self.rounds);
+            // Draft times keep their shape: rescale them.
+            Self::record(&mut self.d_ms, at, ms, now, true);
             return;
         }
         if (key & VERIFY_TAG) != 0 {
             let raw = key & !VERIFY_TAG;
             let at = ((raw >> 16) as usize, (raw & 0xFFFF) as usize);
-            Self::record(&mut self.v_ms, at, ms, self.rounds);
+            Self::record(&mut self.v_ms, at, ms, now, false);
+            self.tried.remove(&at);
             return;
         }
         let key = key as usize;
         let at = (key / (MAX_K + 1), key % (MAX_K + 1));
-        Self::record(&mut self.ms, at, ms, self.rounds);
+        Self::record(&mut self.ms, at, ms, now, false);
     }
 }
 
@@ -801,7 +902,9 @@ fn best_prefix_rate(
     let verify_ms = |rows: usize, has_d: bool| {
         let vb = row_bucket(rows);
         let v_hi = raw_verify_ms(vb, has_d);
-        if !has_d || rows >= vb || vb <= 9 {
+        // Fresh times are of whole buckets, however full.
+        let whole = load.is_some_and(LoadDepth::fresh);
+        if whole || !has_d || rows >= vb || vb <= 9 {
             return v_hi;
         }
         let prev = prev_bucket(vb);
@@ -853,6 +956,9 @@ pub fn prune_batch_depths(
             super::DraftAction::Run
         };
         return vec![specs[0].choose_for(act, lp, depths[0], depths[0])];
+    }
+    if let Some(keep) = super::worth::prune(specs, depths, lps) {
+        return keep;
     }
     let mut keep = best_prefix_rate(specs, depths, lps, load).0;
     if let ProbeHold::Slot(idx) = hold

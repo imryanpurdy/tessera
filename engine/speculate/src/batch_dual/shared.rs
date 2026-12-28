@@ -210,7 +210,10 @@ fn restore_kept_snapshot(
     (kept, target, peer_lanes): KeptCopySnapshot,
 ) {
     if let (Some(snapshot), Some(kept)) = (kept, core.kept.as_mut()) {
+        // The pool may have grown since.
+        let pages = kept.pool_pages();
         kept.restore_grow(snapshot);
+        kept.expand(pages);
     }
     if let (Some(snapshot), Some(lanes)) = (target, core.target.lanes_mut()) {
         lanes.restore(snapshot);
@@ -220,41 +223,57 @@ fn restore_kept_snapshot(
     }
 }
 
+/// Grows this rank's pages and copies shared ones it writes.
+fn grow_and_copy(
+    core: &mut BatchCore<'_>,
+    peer: &mut impl KeptPeer,
+    grow: &mut impl FnMut(
+        &mut Kept,
+        &mut Lanes,
+        Option<&mut Lanes>,
+    ) -> Result<Vec<tessera_kv::PageCopy>, Error>,
+) -> Result<(), Error> {
+    let (Some(kept), Some(lanes)) = (&mut core.kept, core.target.lanes_mut()) else {
+        return Ok(());
+    };
+    let page = lanes.page;
+    let copies = grow(kept, lanes, peer.peer_lanes_mut())?;
+    if !copies.is_empty() {
+        core.target.copy_kept_pages(page, &copies, None)?;
+        if peer.peer_lanes().is_some() {
+            peer.peer_copy_pages(page, &copies)?;
+        }
+    }
+    Ok(())
+}
+
 fn sync_kept_copies(
     core: &mut BatchCore<'_>,
     peer: &mut impl KeptPeer,
     live_taps: Option<(&mut TapsBuf, usize)>,
+    room: impl Fn(&Kept) -> bool,
     mut grow: impl FnMut(
         &mut Kept,
         &mut Lanes,
         Option<&mut Lanes>,
     ) -> Result<Vec<tessera_kv::PageCopy>, Error>,
 ) -> Result<(), Error> {
-    let mut rollback = None;
+    let (late, mut rollback) = (core.late_pages, None);
     let res = dual_with_growth_taps(core, peer, live_taps, |core, peer| {
+        // Another rank had no room, so this vote starts over.
+        if let Some(snapshot) = rollback.take() {
+            restore_kept_snapshot(core, peer, snapshot);
+        }
+        // This rank cannot fail, so it grows after the vote.
+        if core.kept.as_ref().is_none_or(|kept| late && room(kept)) {
+            return Ok(());
+        }
         rollback = Some((
             core.kept.as_ref().map(Kept::grow_snapshot),
             core.target.lanes().map(Lanes::snapshot),
             peer.peer_lanes().map(Lanes::snapshot),
         ));
-        let res: Result<(), Error> = (|| {
-            let (Some(kept), Some(page)) = (&mut core.kept, core.target.lanes().map(|l| l.page))
-            else {
-                return Ok(());
-            };
-            let copies = grow(
-                kept,
-                core.target.lanes_mut().expect("target lanes"),
-                peer.peer_lanes_mut(),
-            )?;
-            if !copies.is_empty() {
-                core.target.copy_kept_pages(page, &copies, None)?;
-                if peer.peer_lanes().is_some() {
-                    peer.peer_copy_pages(page, &copies)?;
-                }
-            }
-            Ok(())
-        })();
+        let res = grow_and_copy(core, peer, &mut grow);
         if res.is_err()
             && let Some(snapshot) = rollback.take()
         {
@@ -262,20 +281,22 @@ fn sync_kept_copies(
         }
         res
     });
-    if res.is_err()
-        && let Some(snapshot) = rollback
-    {
-        restore_kept_snapshot(core, peer, snapshot);
+    match rollback {
+        Some(snapshot) if res.is_err() => restore_kept_snapshot(core, peer, snapshot),
+        None if res.is_ok() => grow_and_copy(core, peer, &mut grow)?,
+        _ => {}
     }
     res
 }
 
-pub(crate) fn dual_ensure_pages(
+/// Grows target and peer pages for `rows` if all agree.
+pub fn dual_ensure_pages(
     core: &mut BatchCore<'_>,
     peer: &mut impl KeptPeer,
     rows: &[Row],
 ) -> Result<(), Error> {
-    sync_kept_copies(core, peer, None, |kept, tl, mut dl| {
+    let room = |kept: &Kept| kept.room_for_rows(rows);
+    sync_kept_copies(core, peer, None, room, |kept, tl, mut dl| {
         kept.grow_rows_with(rows, |s, p| {
             tl.set(s, p);
             if let Some(d) = dl.as_deref_mut() {
@@ -285,14 +306,16 @@ pub(crate) fn dual_ensure_pages(
     })
 }
 
-pub(crate) fn dual_ensure_slot_pages(
+/// Grows one slot's pages to `need` rows on every rank.
+pub fn dual_ensure_slot_pages(
     core: &mut BatchCore<'_>,
     peer: &mut impl KeptPeer,
     slot: u32,
     need: usize,
     live_taps: Option<(&mut TapsBuf, usize)>,
 ) -> Result<(), Error> {
-    sync_kept_copies(core, peer, live_taps, |kept, tl, dl| {
+    let room = |kept: &Kept| kept.room_for(&[(slot, need)]);
+    sync_kept_copies(core, peer, live_taps, room, |kept, tl, dl| {
         let (changed, copies) = kept.grow(slot, need)?;
         if let Some(p) = changed {
             tl.set(slot, p);

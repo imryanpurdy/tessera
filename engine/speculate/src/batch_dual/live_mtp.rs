@@ -362,7 +362,7 @@ impl<'a> LiveDraft<'a> for Mtp<'a> {
         match &r.active[at].d.mode {
             SeqMode::Solo(_) => r.demote_solo(),
             SeqMode::BatchDf(_) => r.flush_df_mtp(at, None),
-            SeqMode::Shared => Ok(()),
+            SeqMode::Shared => r.write_late(),
         }
     }
     fn live_back(r: &mut BatchMtp<'a>, mut s: Slot<MtpSlot>) {

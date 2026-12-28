@@ -795,7 +795,7 @@ impl DraftCore {
         };
         let outputs = agree_entry(&mut *self.runner, &mut sync, prep)?;
         let range = 0..self.runner.plan().steps.len();
-        let ran = if wait {
+        let ran = if wait && !self.behind {
             self.runner.submit(range)
         } else {
             self.runner.queue(range)
@@ -831,11 +831,29 @@ impl DraftCore {
         wants: Wants,
         wait: bool,
     ) -> Result<Vec<Slot>, Error> {
-        if let Some(target) = target.filter(|t| t.rank().is_some()) {
-            let mut sync = |code| target.sync_min(code);
-            return self.exec_entry_with(Some(&mut sync), 0, feeds, d2d, sizes, wants, wait);
+        // Nobody reads this one, so the next piece may start.
+        let ahead = target.as_ref().is_some_and(|t| t.runs_ahead());
+        self.behind = wait && ahead && wants == Wants::NONE && self.order_writes(true);
+        let ran = match target.filter(|t| t.rank().is_some()) {
+            Some(target) => {
+                let mut sync = |code| target.sync_min(code);
+                self.exec_entry_with(Some(&mut sync), 0, feeds, d2d, sizes, wants, wait)
+            }
+            None => self.exec_entry_with(None, 0, feeds, d2d, sizes, wants, wait),
+        };
+        if std::mem::take(&mut self.behind) {
+            self.order_writes(false);
+            debug_assert!(ran.as_ref().is_ok_and(Vec::is_empty) || ran.is_err());
+            // Behind this mark its graphs are free again.
+            let marked = self.runner.ahead().map_or(Ok(0), |a| a.mark());
+            return ran.and_then(|slots| Ok(marked.map(|_| slots)?));
         }
-        self.exec_entry_with(None, 0, feeds, d2d, sizes, wants, wait)
+        ran
+    }
+
+    /// Lets writes take turns behind queued work, where they can.
+    fn order_writes(&mut self, on: bool) -> bool {
+        self.runner.ahead().map(|a| a.order(on)).is_some()
     }
 }
 

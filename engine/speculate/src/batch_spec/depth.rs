@@ -1,19 +1,58 @@
 //! Load-aware MTP draft depth for batched rounds.
 
 use super::mode::Mode;
-use super::{BatchMtp, DraftJob, SpecLen};
+use super::{BatchMtp, DraftJob, KeepRule, MtpSeq, SpecLen};
+use crate::draft_vocab::DraftVocabState;
 use crate::spec_len::SpecStats;
+use crate::suffix::SuffixState;
 use std::time::Instant;
+use tessera_engine_hooks::{Error, Pick};
+use tessera_speculate_core::follow::sync_adopt;
 use tessera_speculate_core::spec_len::{
     DraftAction, ProbeHold, SkipEvent, StepTiming, batch_cap, is_single_timing_tag,
 };
+
+/// Rounds whose rows are picked on the card.
+const PICKED: usize = 0;
+/// Rounds with a row that the host reads whole.
+const WHOLE: usize = 1;
+/// Rounds with guided answers.
+pub(crate) const GUIDED: usize = 2;
+
+/// The kind of round that reads its rows by `picks`.
+pub(crate) fn kind_of(picks: &[Pick]) -> usize {
+    let whole = |p: &Pick| match p {
+        Pick::Cut(ask) => ask.whole(),
+        p => *p == Pick::Host,
+    };
+    if picks.iter().any(whole) {
+        WHOLE
+    } else {
+        PICKED
+    }
+}
 
 /// A round's start, paused count, and target cold-event count.
 pub(crate) type Mark = (Instant, usize, u64);
 
 impl BatchMtp<'_> {
+    /// Initial draft state for a completed prompt.
+    pub(crate) fn fresh_drafts(&self, act: &mut MtpSeq) {
+        act.spec = self.cfg.spec_len.fresh();
+        act.d.draft_vocab = DraftVocabState::of(&*self.core.target, &act.seq.history);
+        act.seq.suffix = SuffixState::new(self.core.suffix, &act.seq.history);
+    }
+
     pub(crate) fn batch_cap(&self, streams: usize) -> usize {
         batch_cap(self.draft.batch_depth, streams)
+    }
+
+    /// The most drafts of one stream, by `spec:max_k` too.
+    pub(crate) fn depth_cap(&self) -> usize {
+        match self.draft.dual {
+            Some(_) => self.draft.depth,
+            None => self.draft.depth.min(self.cfg.spec_len.max_k()),
+        }
     }
 
     /// Hash of anchors, drafts, and accept counts so far.
@@ -32,6 +71,36 @@ impl BatchMtp<'_> {
         self.draft.load.as_ref().is_some_and(|l| l.on())
     }
 
+    /// Whether a check stores its state, else whether it peeks.
+    pub(crate) fn stores(&self, single: bool, drafted: bool) -> (bool, bool) {
+        let live = self.active.iter().any(|s| s.seq.live.is_some());
+        let exact = self.exact();
+        // The one row of an undrafted stream always stays.
+        let stored = exact && single && !live && self.core.round.store_plain;
+        let stateful = self.core.target.stateful();
+        (
+            stored,
+            !stored && (exact || (stateful && (drafted || live))),
+        )
+    }
+
+    /// This round's rule for the tails of ending answers.
+    pub(crate) fn keep_rule(&self, stored: bool) -> KeepRule {
+        let (ranked, exact) = (self.core.target.rank().is_some(), self.exact());
+        KeepRule {
+            stored,
+            whole: exact && self.core.round.plain_tails,
+            ..KeepRule::mtp(ranked, exact)
+        }
+    }
+
+    /// Keeps the times of each kind of round apart.
+    pub(crate) fn note_kind(&mut self, kind: usize) {
+        if let Some(load) = &mut self.draft.load {
+            load.set_kind(kind);
+        }
+    }
+
     /// Marks the start of a verify round.
     pub(crate) fn mark(&self) -> Mark {
         let paused = self.draft.paused_active.len() + self.draft.paused_prefill.len();
@@ -42,9 +111,14 @@ impl BatchMtp<'_> {
         )
     }
 
-    /// Per-slot draft caps for `jobs`, bounded by each slot's room.
-    pub(crate) fn depths_for(&mut self, jobs: &[DraftJob]) -> (Vec<usize>, ProbeHold) {
-        let avails: Vec<usize> = jobs.iter().map(|j| j.avail).collect();
+    /// Per-slot draft caps for `jobs` among `streams`.
+    pub(crate) fn depths_for(
+        &mut self,
+        jobs: &[DraftJob],
+        streams: usize,
+    ) -> (Vec<usize>, ProbeHold) {
+        let most = self.core.exact_drafts(streams);
+        let avails: Vec<usize> = jobs.iter().map(|j| j.avail.min(most)).collect();
         if jobs.len() == 1 && self.cfg.spec_len.is_adaptive() {
             let item = &mut self.active[jobs[0].active_idx];
             if self.draft.dual.is_none() && item.spec.allow_zero() && avails[0] > 0 {
@@ -84,7 +158,9 @@ impl BatchMtp<'_> {
         kept_any: bool,
         draft_ms: Option<f64>,
     ) {
-        let next_peek = self.exact() || (self.core.target.stateful() && kept_any);
+        // The next check stores too if nothing was drafted.
+        let stored = self.stores(!kept_any, kept_any).0;
+        let next_peek = !stored && (self.exact() || (self.core.target.stateful() && kept_any));
         let clean = draft_ms.filter(|_| !self.core.target.stateful() || peek == next_peek);
         if streams == 1 && self.cfg.spec_len.is_adaptive() {
             if self.mark().1 == paused && crate::is_lead(&*self.core.target) {
@@ -125,10 +201,10 @@ impl BatchMtp<'_> {
         survivors: usize,
         depths: &[usize],
         hold: ProbeHold,
-    ) -> Result<(f64, Vec<usize>, bool), tessera_engine_hooks::Error> {
+    ) -> Result<(f64, Vec<usize>, bool), Error> {
         if self.draft.dual.is_some() && self.draft.mode.tail(survivors + self.prefilling.len()) {
             let read = self.read_dual_d_taps(raw_taps, rows_len);
-            let d_all = tessera_speculate_core::follow::sync_adopt(self.core.target, read)?;
+            let d_all = sync_adopt(self.core.target, read)?;
             let peer = self.draft.peer();
             for job in jobs {
                 let seq = &mut self.active[job.active_idx];
@@ -158,9 +234,12 @@ impl BatchMtp<'_> {
                 (false, survivors),
                 |j| (j.active_idx, j.job()),
             );
-            let (ex, kp) = tessera_speculate_core::follow::sync_adopt(self.core.target, chunk)?;
+            let (ex, kp) = sync_adopt(self.core.target, chunk)?;
             executed.extend(ex);
             kept.extend(kp);
+        }
+        for job in jobs {
+            self.active[job.active_idx].spec.note_drafts(&executed);
         }
         let dms = d0.elapsed().as_secs_f64() * 1e3;
         if crate::is_lead(&*self.core.target) {

@@ -3,7 +3,7 @@
 use tessera_engine_hooks::guide::{Rules, settle};
 use tessera_engine_hooks::sample::{Sampler, emit_token, send_done};
 use tessera_engine_hooks::{
-    Allowed, Event, Guide, Hooks, Reason, Request, Row, Sink, TokenLogprob,
+    Allowed, Event, Guide, Hooks, Reason, Request, Row, Sink, TokenLogprob, share_rows, slot_cut,
 };
 
 /// Upper bound on speculative tokens plus fast-forwarded forced spans.
@@ -130,6 +130,8 @@ pub struct GuidedSeq {
     remote: bool,
     queue: Vec<u32>,
     next: Rules,
+    /// Verified tokens the last check took, without forced ones behind.
+    taken: usize,
 }
 
 impl GuidedSeq {
@@ -154,6 +156,7 @@ impl GuidedSeq {
             remote: false,
             queue: Vec::new(),
             next: (Allowed::Any, Vec::new()),
+            taken: 0,
         })
     }
 
@@ -167,6 +170,7 @@ impl GuidedSeq {
             remote: true,
             queue: Vec::new(),
             next: (Allowed::Any, Vec::new()),
+            taken: 0,
         }
     }
 
@@ -361,6 +365,7 @@ impl GuidedSeq {
             }
             let lp = lps.get_mut(lp_idx).and_then(Option::take);
             lp_idx += 1;
+            self.taken = i + 1;
             if let Some(reason) = self.take_one(plan.tokens[i], lp, logprobs, &mut take_tok) {
                 return Some(reason);
             }
@@ -369,7 +374,13 @@ impl GuidedSeq {
             self.queue.drain(..ff_pos);
         }
         let bonus_lp = lps.get_mut(lp_idx).and_then(Option::take);
+        self.taken = accepted + 1;
         self.take_one(bonus, bonus_lp, logprobs, take_tok)
+    }
+
+    /// Verified tokens up to the last one the guide took.
+    pub fn taken(&self) -> usize {
+        self.taken
     }
 }
 
@@ -447,6 +458,13 @@ pub struct GuidedVerify {
     pub fixed: usize,
 }
 
+impl GuidedVerify {
+    /// Whether some of `seq`'s forced tokens wait longer.
+    pub fn leaves(&self, seq: Option<&GuidedSeq>) -> bool {
+        seq.is_some_and(|g| self.fixed < g.queue().len())
+    }
+}
+
 /// Packed verify batch for guided and mixed active slots.
 pub struct GuidedBatch {
     pub plans: Vec<GuidedVerify>,
@@ -511,15 +529,34 @@ pub(crate) fn batch_from_plans(
     }
 }
 
-/// Packs guided and unguided active slots into one verify batch.
-pub fn pack_guided_batch(target: &dyn Hooks, slots: &[GuidedSlot<'_>]) -> GuidedBatch {
+/// Packs active slots into one batch, bounded by `cut`.
+pub fn pack_guided_batch(
+    target: &dyn Hooks,
+    slots: &[GuidedSlot<'_>],
+    cut: (usize, usize),
+) -> GuidedBatch {
     let mut plans = Vec::with_capacity(slots.len());
     let mut cursors = Vec::with_capacity(slots.len());
-    for s in slots {
+    let queued = |s: &GuidedSlot<'_>| s.guided.map_or(0, |g| g.queue().len());
+    let queues: Vec<usize> = slots.iter().map(queued).collect();
+    let feeds = share_rows(&queues, cut);
+    // Drafting slots share the rows that forced tokens leave.
+    let drafting = |s: &&GuidedSlot<'_>| queued(s) == 0 && !s.drafts.is_empty();
+    let left = (cut.0).saturating_sub(slots.len() + feeds.iter().sum::<usize>());
+    let most = match cut.0 {
+        0 => usize::MAX,
+        _ => (left / slots.iter().filter(drafting).count().max(1)).min(slot_cut(cut) - 1),
+    };
+    for (s, &feed) in slots.iter().zip(&feeds) {
         let gv = match s.guided {
+            // The next queued token follows, so nothing is picked.
+            Some(g) if feed < g.queue().len() => GuidedVerify {
+                plan: WalkPlan::fixed(g.queue()[..feed].to_vec(), (Allowed::Any, Vec::new())),
+                fixed: feed,
+            },
             Some(g) => {
                 let fixed = g.queue().len();
-                let max_block = s.room.min(MAX_FF_BLOCK);
+                let max_block = s.room.min(MAX_FF_BLOCK).min(most);
                 let drafts = (!s.drafts.is_empty()).then_some(s.drafts);
                 let plan = g.plan(
                     target,
@@ -533,7 +570,7 @@ pub fn pack_guided_batch(target: &dyn Hooks, slots: &[GuidedSlot<'_>]) -> Guided
                 GuidedVerify { plan, fixed }
             }
             None => {
-                let k = s.drafts.len().min(s.room);
+                let k = s.drafts.len().min(s.room).min(most);
                 GuidedVerify {
                     plan: WalkPlan::unguided(s.drafts[..k].to_vec()),
                     fixed: 0,

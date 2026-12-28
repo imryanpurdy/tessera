@@ -134,7 +134,13 @@ pub trait SlotDraft<'a>: Sized {
     fn prefill_cancelled(p: &Prefill<Self::Pre>) -> bool {
         p.request.is_cancelled()
     }
+    /// Gives the drafter the rows its kept slots lack.
+    fn catch_up(_r: &mut Round<'a, Self>) -> Res<()> {
+        Ok(())
+    }
     fn drop_parked(_r: &mut Round<'a, Self>) {}
+    /// Adds what picks the next prompt to the ranks' hash.
+    fn hash_order(_r: &Round<'a, Self>, _hash: &mut u32) {}
     /// Cleans up after a failed round.
     fn abort(_r: &mut Round<'a, Self>) {}
     /// Applies a live `SpecLen` update broadcast by rank 0.
@@ -615,7 +621,9 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
 
     /// Verifies every active slot, then drafts the next round.
     pub fn verify_round(&mut self) -> Result<(), Error> {
+        let most = self.core.round.step_drafts(self.active.len());
         for s in &mut self.active {
+            s.seq.drafts.truncate(most);
             if let Some(bcap) = self.core.target.bounded_chunk_cap(s.seq.slot) {
                 s.seq.drafts.truncate(bcap.saturating_sub(1));
             }

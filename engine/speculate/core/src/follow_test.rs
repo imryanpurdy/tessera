@@ -2,10 +2,11 @@ use crate::adaptive::ModeTokens;
 use crate::admit::mode::Lone;
 use crate::follow::{BATCH_GROW_TAG, bad_markers, decode_grow, decode_told, encode_grow};
 use crate::pool::{Admitted, Policy, WireMsg, decode_msg, encode_round};
+use crate::round_cfg::RoundCfg;
 use crate::spec_len::SpecLen;
 use crate::suffix::SuffixCfg;
 use tessera_engine_comm::{Reader, Writer};
-use tessera_engine_hooks::{Error, ExactAdopt, Request, ThinkLimit, TokenSeq};
+use tessera_engine_hooks::{Error, ExactAdopt, Request, Slicing, ThinkLimit, TokenSeq};
 
 fn decode_grow_msg(bytes: &[u8]) -> Option<(usize, usize, bool)> {
     let mut r = Reader(bytes);
@@ -83,6 +84,7 @@ fn grow_and_request_codec() {
         pool: [150, 200],
         lone: Lone { least: 3, near: 3 },
         probe: 7,
+        fresh: false,
         suffix: SuffixCfg {
             min_len: 5,
             max_k: 12,
@@ -94,6 +96,9 @@ fn grow_and_request_codec() {
         draft_off: false,
         headroom: 512,
         chain_cfg: [1, 50, 0],
+        check_rows: [16, 48],
+        slicing: Slicing { count: 7, ms: 35 },
+        round: RoundCfg::default(),
     };
     let rt = |p: Policy| {
         let mut w = Writer(Vec::new());
@@ -105,6 +110,7 @@ fn grow_and_request_codec() {
     let capped = Policy {
         gumbel: true,
         residual: true,
+        fresh: true,
         draft_temp_cap_milli: 500,
         ..sent
     };
@@ -116,6 +122,22 @@ fn grow_and_request_codec() {
     rt(off);
     rt(Policy {
         prefill_rows: 32,
+        ..off
+    });
+    // Each setting of a round takes its own value.
+    let names = "draft_users join_rows
+        late_rows step_rows slot_rows prompt_order tool_worth store_plain plain_tails";
+    let round = |set: &dyn Fn(&str) -> bool| {
+        let at = |n: &str| names.split_whitespace().position(|name| name == n);
+        RoundCfg::read(&|_, name| Some(at(name).filter(|_| set(name))? + 1))
+    };
+    for name in names.split_whitespace() {
+        let only = round(&|n| n == name);
+        assert_ne!(only, RoundCfg::default(), "{name}");
+        rt(Policy { round: only, ..off });
+    }
+    rt(Policy {
+        round: round(&|_| true),
         ..off
     });
 }
@@ -140,6 +162,7 @@ fn round_wire_codec() {
         pool: [150, 4],
         lone: Lone::default(),
         probe: 16,
+        fresh: false,
         suffix: SuffixCfg::OFF,
         gumbel: false,
         residual: false,
@@ -147,6 +170,9 @@ fn round_wire_codec() {
         draft_off: false,
         headroom: 64,
         chain_cfg: [1, 50, 0],
+        check_rows: [16, 48],
+        slicing: Slicing { count: 7, ms: 35 },
+        round: RoundCfg::default(),
     };
     let (spec, toks) = (SpecLen::fixed(2), ModeTokens::default());
     for frame in [

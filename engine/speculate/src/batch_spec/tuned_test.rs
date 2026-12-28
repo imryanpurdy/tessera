@@ -1,15 +1,18 @@
 use super::BatchCore;
 use super::admit::Ask;
+use super::depth::kind_of;
 use super::mode::{Flight, Mode};
 use super::tuned::lone;
 use crate::dual::DualSelector;
 use crate::spec_len::SpecLen;
 use tessera_engine::testing::open_engine;
+use tessera_engine_hooks::{Pick, Request, sample::Sampler};
 use tessera_lower::{Reader, Writer};
 use tessera_lower::{Recipe, Settings};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::shared::Swiglu;
 use tessera_speculate_core::adaptive::ModeTokens;
+use tessera_speculate_core::round_cfg::RoundCfg;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 
@@ -77,6 +80,35 @@ fn knobs_set_policies() {
     assert_eq!(sdec.mode_tokens(), mtoks);
 }
 
+/// Rows for log-probabilities read whole, cut or not.
+#[test]
+fn whole_rows_kind() {
+    let kind = |logprobs, most| {
+        let mut ask = Request::default();
+        (ask.sampling.temperature, ask.sampling.min_p, ask.logprobs) = (1.0, 0.1, logprobs);
+        let cuts = Sampler::of(&ask).cuts(&ask, &[7], most);
+        kind_of(&cuts.into_iter().map(Pick::Cut).collect::<Vec<_>>())
+    };
+    assert_eq!([kind(None, 128), kind(Some(5), 128)], [0, 1]);
+}
+
+/// Rounds of more than `spec:draft_users` streams draft nothing.
+#[test]
+fn drafts_by_users() {
+    let caps = |set: &[(&str, usize)]| {
+        let knob = |_: &str, name: &str| set.iter().find(|s| s.0 == name).map(|s| s.1);
+        let round = RoundCfg::read(&knob);
+        [1, 2, 3, 4, 5, 8, 9, 40].map(|streams| round.drafts(streams))
+    };
+    const ANY: usize = usize::MAX;
+    assert_eq!(caps(&[]), [ANY; 8]);
+    assert_eq!(caps(&[("draft_users", 1)]), [ANY, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        caps(&[("draft_users", 8)]),
+        [ANY, ANY, ANY, ANY, ANY, ANY, 0, 0]
+    );
+}
+
 /// Served `spec` knobs: recipe, then the chip table.
 #[test]
 fn served_spec_knobs() {
@@ -87,6 +119,45 @@ fn served_spec_knobs() {
     let none = tessera_lower::Knobs::default();
     assert_eq!(at(&none, "0xe223", "spec", "exact_sampled"), Some(1));
     assert_eq!(at(&none, "0x1234", "spec", "exact_sampled"), None);
+    let prices = [
+        ("check_us", 6_200),
+        ("row_us", 450),
+        ("draft_us", 610),
+        ("redraft_us", 580),
+        ("price_check", 4_800),
+        ("price_row", 550),
+        ("price_draft", 1_200),
+        ("price_redraft", 480),
+        ("price_wide", 50),
+    ];
+    for (name, us) in prices {
+        assert_eq!(at(&none, "0xe223", "spec", name), Some(us), "{name}");
+    }
+    assert_eq!(at(&none, "0x1234", "spec", "check_us"), None);
+    assert_eq!(at(&none, "0xe223", "spec", "lone_rows"), Some(16));
+    assert_eq!(at(&none, "0x1234", "spec", "lone_rows"), None);
+    assert_eq!(at(&none, "0xe223", "spec", "slice_ms"), Some(20));
+    assert_eq!(at(&none, "0x1234", "spec", "slice_ms"), None);
+    assert_eq!(at(&none, "0xe223", "spec", "prompt_order"), Some(2));
+    assert_eq!(at(&none, "0x1234", "spec", "prompt_order"), None);
+    assert_eq!(at(&none, "0xe223", "spec", "depth_fresh"), Some(1));
+    assert_eq!(at(&none, "0x1234", "spec", "depth_fresh"), None);
+    assert_eq!(at(&none, "0xe223", "spec", "cal_pos_decay"), Some(990));
+    assert_eq!(at(&none, "0x1234", "spec", "cal_pos_decay"), None);
+    assert_eq!(at(&none, "0xe223", "spec", "plain_tails"), Some(1));
+    assert_eq!(at(&none, "0x1234", "spec", "plain_tails"), None);
+    for name in ["late_rows", "join_rows", "step_rows"] {
+        assert_eq!(at(&none, "0xe223", "spec", name), Some(64), "{name}");
+        assert_eq!(at(&none, "0x1234", "spec", name), None, "{name}");
+    }
+    assert_eq!(at(&none, "0xe223", "spec", "slot_rows"), Some(16));
+    assert_eq!(at(&none, "0x1234", "spec", "slot_rows"), None);
+    assert_eq!(at(&none, "0xe223", "spec", "late_pages"), Some(1));
+    assert_eq!(at(&none, "0x1234", "spec", "late_pages"), None);
+    // Servers choose these themselves.
+    for name in ["draft_users", "round_rows"] {
+        assert_eq!(at(&none, "0xe223", "spec", name), None, "{name}");
+    }
     for (spec, want) in [("spec:exact_sampled=0", 0), ("spec:exact_sampled=1", 1)] {
         let mut set = tessera_lower::Knobs::default();
         set.parse(spec).unwrap();

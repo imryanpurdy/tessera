@@ -10,30 +10,34 @@ use crate::suffix::{SuffixCfg, SuffixState};
 use std::collections::VecDeque;
 use tessera_engine_hooks::sample::{Sampler, commit_tokens};
 use tessera_engine_hooks::{
-    EXACT_TAIL_SPLIT, Error, Event, ExactAdopt, Hooks, Kept, Marks, Reason, Request, Row, Sink,
-    SlotSnaps, TapsBuf, TapsIn, TokenLogprob, coalesce_len, mark_len, pad_cut, prompt_tail_split,
-    split_len,
+    Error, Event, ExactAdopt, Hooks, Kept, Marks, Reason, Request, Row, Sink, Slicing, SlotSnaps,
+    TapsBuf, TapsIn, TokenLogprob, coalesce_len, mark_len,
 };
 use tessera_engine_settings::metrics::LoadGauge;
 use tessera_lower::Wants;
 use tessera_speculate_core::dflash_ttt::TttState;
-use tessera_speculate_core::follow::{agree_slot_drafts, agree_sums_u32s, sync_adopt};
+use tessera_speculate_core::follow::{agree_sums_u32s, sync_adopt};
 use tessera_speculate_core::guided::GuidedSeq;
+use tessera_speculate_core::round_cfg::RoundCfg;
 use tessera_speculate_core::spec_len::{LoadDepth, SkipEvent, SkipState, StepTiming};
 use tessera_speculate_draft::MtpDrafter;
 
 pub(crate) mod admit;
 mod depth;
 pub(crate) mod guided;
+mod join;
+mod late;
 mod marks;
 
 /// Default maximum rows per prefill chunk.
 pub(crate) const DEFAULT_CHUNK: usize = tessera_engine_settings::FAST_MAX_ROWS;
-/// Default slices for prefill chunks beside active decode.
-pub(crate) const DEFAULT_SLICES: usize = 7;
 
 pub mod mode;
 use mode::{Mode, PrefillPhase, SeqMode};
+#[cfg(test)]
+mod join_test;
+#[cfg(test)]
+mod late_test;
 mod packed;
 mod preempt;
 mod slots;
@@ -57,7 +61,8 @@ pub struct BatchCore<'a> {
     pub prefill_chunk: usize,
     /// Prompt row cap while answers decode (`batch:prefill_rows`).
     pub prefill_rows: Option<usize>,
-    pub(crate) prefill_slices: usize,
+    /// How prompt pieces pause while answers wait.
+    pub(crate) slicing: Slicing,
     /// Whether several prompts may share one prefill launch.
     pub(crate) pack: bool,
     pub max_ctx: usize,
@@ -73,6 +78,11 @@ pub struct BatchCore<'a> {
     pub(crate) gumbel_coupled: bool,
     /// Verify redraws from residual weights, not plain draws.
     pub(crate) residual_verify: bool,
+    /// Most rows of a lone exact check, then a round.
+    pub(crate) check_rows: [usize; 2],
+    /// Whether pages grow after the vote where they can.
+    pub late_pages: bool,
+    pub(crate) round: RoundCfg,
     pub(crate) draft_temp_cap_milli: usize,
     pub(crate) draft_off: bool,
     pub hash: u32,
@@ -106,7 +116,7 @@ impl<'a> BatchCore<'a> {
             target,
             prefill_chunk: DEFAULT_CHUNK,
             prefill_rows: None,
-            prefill_slices: DEFAULT_SLICES,
+            slicing: Slicing::default(),
             pack: true,
             max_ctx,
             waiting: VecDeque::new(),
@@ -119,6 +129,9 @@ impl<'a> BatchCore<'a> {
             suffix: SuffixCfg::default(),
             gumbel_coupled: false,
             residual_verify: true,
+            check_rows: [0; 2],
+            late_pages: false,
+            round: RoundCfg::default(),
             draft_temp_cap_milli: 0,
             draft_off: false,
             hash: FNV_SEED,
@@ -147,6 +160,7 @@ impl<'a> BatchCore<'a> {
                     .with_slack(sl)
                     .with_rewind_stride(st),
             );
+            self.set_round(self.round);
             self.free.clear();
         }
         true
@@ -200,7 +214,7 @@ impl<'a> BatchCore<'a> {
     }
 }
 
-pub(crate) use slots::verify_rows;
+pub(crate) use slots::{cut_picks, verify_rows};
 pub(crate) use tessera_engine_hooks::prefill_len;
 pub(crate) use tessera_engine_hooks::{retire_finished, retire_from};
 
@@ -211,6 +225,8 @@ pub struct ActiveSeq {
     pub sink: Option<Sink>,
     /// Next target position (prompt length plus emitted tokens).
     pub start: usize,
+    /// Where the first reading of its prompt began.
+    pub(crate) begun: usize,
     /// Last committed token, verified at row 0 next round.
     pub anchor: u32,
     /// Current round's proposed draft tokens.
@@ -294,6 +310,8 @@ pub struct MtpPre {
     pub(crate) emitted: usize,
     pub(crate) cancelled: bool,
     pub(crate) marks: Vec<usize>,
+    /// Its place in the order of waiting prompts.
+    pub(crate) turn: Option<u64>,
 }
 
 pub(crate) type PrefillSeq = Prefill<MtpPre>;
@@ -309,6 +327,8 @@ pub struct MtpSlot {
     pub(crate) draft_lps: Vec<f32>,
     /// Adaptive draft vocab prefix tracker.
     pub(crate) draft_vocab: DraftVocabState,
+    /// The next check gives the first token.
+    pub(crate) first: bool,
     /// Solo zero-draft skip cooldown state.
     pub(crate) skip: SkipState,
 }
@@ -334,6 +354,8 @@ pub struct Mtp<'a> {
     pub(crate) load: Option<LoadDepth>,
     pub(crate) single_timing: StepTiming,
     pub(crate) live_mtp: Vec<usize>,
+    pub(crate) late: late::Late,
+    pub(crate) starts: join::Starts,
     pub(crate) live_df: Vec<tessera_engine_hooks::LiveDf>,
 }
 
@@ -344,7 +366,7 @@ impl<'a> Mtp<'a> {
     pub(crate) fn init(
         target: &'a mut dyn Hooks,
         drafter: &'a mut MtpDrafter,
-        dual: Option<DualPeer<'a>>,
+        mut dual: Option<DualPeer<'a>>,
         depth: usize,
         max_ctx: usize,
         local: Result<(), Error>,
@@ -365,6 +387,11 @@ impl<'a> Mtp<'a> {
         crate::batch_dual::check_mtp_pool(target, drafter, depth, dual.as_ref(), local)?;
         if let Some(lanes) = drafter.lanes_mut() {
             lanes.reset();
+        }
+        let flush = target.answer_flusher();
+        drafter.set_after_submit(flush.clone());
+        if let Some(p) = &mut dual {
+            p.dflash.set_after_submit(flush);
         }
         let spec_len = SpecLen::fixed(depth)
             .with_cost(CostModel::mtp())
@@ -390,6 +417,8 @@ impl<'a> Mtp<'a> {
             marks: None,
             evicted: Vec::new(),
             live_mtp: vec![0; slots],
+            late: late::Late::default(),
+            starts: join::Starts::default(),
             live_df: vec![Default::default(); slots],
         };
         Ok((core, cfg, draft))
@@ -493,10 +522,12 @@ impl<'a> SlotDraft<'a> for Mtp<'a> {
         }
         Ok(0)
     }
-    /// Each round with a prompt runs a prefill step.
+    /// Runs one prefill step, unless starting answers go first.
     fn interleave(r: &mut BatchMtp<'a>) -> Res<()> {
-        if !r.prefilling.is_empty() {
+        if !r.starts_first() && !r.prefilling.is_empty() {
+            r.order_prompts();
             Self::prefill(r)?;
+            r.join_ends();
         }
         Ok(())
     }
@@ -526,11 +557,18 @@ impl<'a> SlotDraft<'a> for Mtp<'a> {
         r.retire_prefill(p);
     }
     fn prefill_cancelled(p: &PrefillSeq) -> bool {
-        p.request.is_cancelled()
+        p.d.cancelled
+            || p.request.is_cancelled()
             || matches!(&p.d.phase, PrefillPhase::Resumed(r) if r.request.is_cancelled())
+    }
+    fn catch_up(r: &mut BatchMtp<'a>) -> Res<()> {
+        r.write_late()
     }
     fn drop_parked(r: &mut BatchMtp<'a>) {
         r.drop_parked();
+    }
+    fn hash_order(r: &BatchMtp<'a>, hash: &mut u32) {
+        r.hash_starts(hash);
     }
     fn abort(r: &mut BatchMtp<'a>) {
         r.abort_batch();
@@ -558,6 +596,7 @@ impl MtpSlot {
             mtp_valid,
             draft_lps: Vec::new(),
             draft_vocab: DraftVocabState::default(),
+            first: false,
             skip: SkipState::default(),
         }
     }
@@ -575,14 +614,6 @@ impl BatchMtp<'_> {
         }
     }
 
-    /// Initial draft state for a completed prompt.
-    pub(crate) fn fresh_drafts(&self, act: &mut MtpSeq) {
-        act.spec = self.cfg.spec_len.fresh();
-        let cap = self.core.target.draft_vocab_cap();
-        act.d.draft_vocab = DraftVocabState::new(&act.seq.history, cap);
-        act.seq.suffix = SuffixState::new(self.core.suffix, &act.seq.history);
-    }
-
     /// Builds a prefilled answer. True when it ended.
     pub(crate) fn accept_mtp(
         &mut self,
@@ -592,13 +623,14 @@ impl BatchMtp<'_> {
     ) -> (MtpSeq, MtpPre, bool) {
         let core = &mut self.core;
         let (mut act, ended) = core.accept_prefill(p.slot, p.request, p.sink, sampler, anchor);
+        act.begun = p.start_pos;
         act.history.push(act.anchor);
         let d = MtpSlot::new(p.d.mtp_valid);
         (self.seat(act, SpecLen::fixed(1), d), p.d, ended)
     }
 
     /// Advances the head prefilling sequence by one chunk.
-    fn prefill_step(&mut self) -> Result<(), Error> {
+    pub(crate) fn prefill_step(&mut self) -> Result<(), Error> {
         let seq = self.prefilling.pop_front().expect("prefill seq");
         let slot = seq.slot;
         let res = self.run_prefill_seq(seq);
@@ -619,19 +651,10 @@ impl BatchMtp<'_> {
             PrefillPhase::Fresh | PrefillPhase::SoloDual => {}
         }
         let (n, pos0) = (seq.request.tokens.len(), seq.pos);
-        let split = prompt_tail_split(
-            n,
-            seq.start_pos,
-            usize::from(self.exact()) * EXACT_TAIL_SPLIT,
-        );
-        let fast = Mtp::fast(&seq);
-        let chunk = self.core.prefill_cap(!self.active.is_empty());
-        let pad_cut_on = self.core.target.knob("batch", "pad_cut").unwrap_or(0) > 0;
-        let len = prefill_len(n, pos0, chunk, fast);
-        let len = split_len(n, pos0, len, split);
+        let len = self.prompt_piece((n, seq.start_pos, pos0), Mtp::fast(&seq));
         let len = coalesce_len(&self.draft.coalesce_cuts[seq.slot as usize], pos0, len);
-        let len = mark_len(&seq.d.marks, pos0, len);
-        let len = if pad_cut_on { pad_cut(len) } else { len };
+        let len = self.pad_cut(mark_len(&seq.d.marks, pos0, len));
+        self.draft.starts.fed(len);
         let dual_widths = self.draft.dual.as_ref().map(|p| (p.d_width, p.m_width));
         let mut rows = Vec::with_capacity(len);
         span(
@@ -675,12 +698,10 @@ impl BatchMtp<'_> {
                     .any(|s| s.request.prompt_logprobs.is_some())
             {
                 let next_pos = pos0 + len;
-                let nlen = prefill_len(n, next_pos, chunk, fast);
-                let nlen = split_len(n, next_pos, nlen, split);
+                let nlen = self.prompt_piece((n, seq.start_pos, next_pos), Mtp::fast(&seq));
                 let nlen =
                     coalesce_len(&self.draft.coalesce_cuts[seq.slot as usize], next_pos, nlen);
-                let nlen = mark_len(&seq.d.marks, next_pos, nlen);
-                let nlen = if pad_cut_on { pad_cut(nlen) } else { nlen };
+                let nlen = self.pad_cut(mark_len(&seq.d.marks, next_pos, nlen));
                 if nlen > 0 {
                     let mut next = Vec::with_capacity(nlen);
                     span(
@@ -816,12 +837,9 @@ impl BatchMtp<'_> {
             return self.verify_and_draft_guided();
         }
         let mark = self.mark();
-        agree_slot_drafts(
-            self.core.target,
-            self.active.iter().map(|s| s.seq.draft_spec()),
-        )?;
+        self.agree_drafts()?;
         self.fit_suffix_rows();
-        let (rows, spans, picks) = loop {
+        let (rows, spans, mut picks) = loop {
             let (rows, spans, picks) = verify_rows(&self.active, self.core.max_ctx, |s| &s.seq);
             match self.ensure_pages(&rows) {
                 Ok(()) => break (rows, spans, picks),
@@ -834,19 +852,22 @@ impl BatchMtp<'_> {
                 Err(e) => return Err(e),
             }
         };
+        cut_picks(self.core.target, &self.active, &spans, &mut picks, |s| {
+            &s.seq
+        });
+        self.note_kind(depth::kind_of(&picks));
         let held = self.load_on();
         let drafted = spans.iter().any(|&(_, k)| k > 0);
-        let any_live = self.active.iter().any(|s| s.seq.live.is_some());
-        let peek = self.exact() || (self.core.target.stateful() && (drafted || any_live));
+        let (stored, peek) = self.stores(!drafted, drafted);
         let step = self.step_verify_batch(&rows, &picks, peek);
         let (mut out, raw_taps) = sync_adopt(self.core.target, step)?;
-        let rule = KeepRule::mtp(self.core.target.rank().is_some(), self.exact());
-        let mut round = MtpRound::new(self.active.len(), rows.len(), false);
-        for (i, &(off, k)) in spans.iter().enumerate() {
-            let Slot { seq, spec, d, .. } = &mut self.active[i];
+        let rule = self.keep_rule(stored);
+        let mut checked = Vec::with_capacity(spans.len());
+        for (s, &(off, k)) in self.active.iter_mut().zip(&spans) {
+            let Slot { seq, spec, d, .. } = s;
             let ctx = (self.core.max_ctx, &mut self.core.hash);
             let v = seq.verified((off, k), &mut out, ctx, rule);
-            let live_slot = seq.live.is_some().then_some(seq.slot);
+            spec.note_check(spans.len(), rows.len(), v.accepted + 1);
             let next_avail = self.draft.depth.min(seq.room(self.core.max_ctx));
             if k > 0 {
                 let (mk, ma) = seq.suffix.observe(k, v.accepted);
@@ -859,17 +880,23 @@ impl BatchMtp<'_> {
                 d.draft_lps.clear();
                 d.skip.step(SkipEvent::Verified(spec, next_avail, 0, 0));
             }
-            if let Some(slot) = live_slot {
+            checked.push(v);
+        }
+        self.agree_check(&mut checked)?;
+        let mut round = MtpRound::new(self.active.len(), rows.len(), false);
+        for (i, v) in checked.into_iter().enumerate() {
+            let seq = &self.active[i].seq;
+            if seq.live.is_some() {
                 let tap = (v.keep_n > 0).then_some((
                     &raw_taps,
-                    off + v.keep_n - 1,
+                    v.off + v.keep_n - 1,
                     self.draft.tap_width(),
                 ));
-                self.core.note_live_verify(slot, v.old_start + 1 + k, tap)?;
+                self.core
+                    .note_live_verify(seq.slot, v.old_start + 1 + v.k, tap)?;
             }
             self.route_verified(i, v, true, &mut round);
         }
-        agree_sums_u32s(self.core.target, &[self.core.hash])?;
         self.finish_round(
             round,
             (mark, peek, drafted),
@@ -878,46 +905,17 @@ impl BatchMtp<'_> {
         )
     }
 
-    /// Sorts verified slot `i`: finished, drafting, or MTP rows only.
-    fn route_verified(&mut self, i: usize, mut v: Verified, can_spec: bool, round: &mut MtpRound) {
-        let Slot { seq, d, .. } = &mut self.active[i];
-        d.draft_vocab.observe(&v.committed);
-        v.mark(&mut round.keep);
-        let (off, old_start) = (v.off, v.old_start as u32);
-        let avail = if self.core.draft_off {
-            0
-        } else {
-            self.draft.depth.min(seq.room(self.core.max_ctx))
-        };
-        if v.fin {
-            round.finished[i] = true;
-            v.committed.truncate(v.keep_n);
-            round.ends.push((i, off, old_start, v.committed));
-        } else if can_spec && avail > 0 {
-            round.jobs.push(DraftJob {
-                active_idx: i,
-                slot: seq.slot,
-                old_start,
-                new_start: seq.start,
-                committed: v.committed,
-                tap_row_off: off,
-                avail,
-            });
-        } else if round.flush_idle {
-            round.flush.push((i, off, old_start, v.committed));
-        } else {
-            round.ends.push((i, off, old_start, v.committed));
-        }
-    }
-
     /// Commits kept rows, writes MTP rows, drafts survivors, and retires.
     fn finish_round(
         &mut self,
-        round: MtpRound,
+        mut round: MtpRound,
         (mark, peek, has_spec): (depth::Mark, bool, bool),
         mut raw_taps: TapsBuf,
         (rows, streams): (usize, usize),
     ) -> Result<(), Error> {
+        let survivors = round.finished.iter().filter(|&&f| !f).count();
+        let (depths, hold) = self.depths_for(&round.jobs, survivors);
+        let left = self.leave_rows(&mut round, (&depths, survivors), &raw_taps)?;
         let MtpRound {
             mut jobs,
             finished,
@@ -927,31 +925,34 @@ impl BatchMtp<'_> {
             ..
         } = round;
         if peek {
-            let c = self.core.target.commit_rows(&keep);
-            sync_adopt(self.core.target, c)?;
+            let kept = self.core.target.commit_rows(&keep);
+            sync_adopt(self.core.target, kept)?;
         }
         let verify_ms = mark.0.elapsed().as_secs_f64() * 1e3;
         let verify_cold = self.core.target.runner().cold_events() != mark.2;
         if has_spec && crate::is_lead(&*self.core.target) {
             SpecStats::record_verify_ms(verify_ms);
         }
+        self.open_ends(&finished)?;
+        if !left || survivors < finished.len() {
+            self.write_late()?;
+        }
         self.write_ends(ends, &raw_taps)?;
         if !flush.is_empty() {
             self.flush_mtp_active(&flush, &raw_taps)?;
         }
-        let survivors = finished.iter().filter(|&&f| !f).count();
         let flight = mode::Flight {
             active: survivors,
             prefilling: self.prefilling.len(),
         };
-        let (depths, hold) = self.depths_for(&jobs);
         let promote = jobs.len() == 1
             && self.draft.dual.as_ref().is_some_and(|p| {
                 let seq = &self.active[jobs[0].active_idx].seq;
                 let left = seq.request.max_tokens.saturating_sub(seq.emitted);
                 seq.start + p.block <= self.core.max_ctx && self.draft.mode.promote(flight, left)
             });
-        let (mut draft_ms, mut drafted_depths, mut kept_any) = (None, depths.clone(), false);
+        let (mut draft_ms, mut kept_any) = (left.then_some(0.0), false);
+        let mut drafted_depths = depths.clone();
         if promote {
             let job = jobs.remove(0);
             let sp = self.split_dual_taps(raw_taps, rows);

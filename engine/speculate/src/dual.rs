@@ -41,6 +41,9 @@ impl<'a> DualSpeculate<'a> {
             .with_cost(CostModel::dual_mtp())
             .with_mtp_seeds();
         crate::spec_loop::drop_all_stages(dflash);
+        let flush = target.answer_flusher();
+        dflash.set_after_submit(flush.clone());
+        mtp.set_after_submit(flush);
         Ok(Self {
             target,
             dflash,

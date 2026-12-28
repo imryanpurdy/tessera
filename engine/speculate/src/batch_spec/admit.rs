@@ -18,8 +18,8 @@ impl BatchMtp<'_> {
         let (reuse, exact) = (self.can_reuse(), self.exact());
         let t = &*self.core.target;
         let (paged, st) = (t.lanes().is_some(), t.stateful());
-        let on =
-            reuse && paged && self.draft.dual.is_none() && t.rank().is_none() && (!st || exact);
+        let lone = t.rank().is_none() && self.core.round.step_rows == 0;
+        let on = reuse && paged && self.draft.dual.is_none() && lone && (!st || exact);
         let (mut start, mut pregrow) = (0, true);
         while start < self.core.waiting.len() {
             let busy = !self.active.is_empty() || !self.prefilling.is_empty() || !out.is_empty();
@@ -55,6 +55,7 @@ impl BatchMtp<'_> {
             }
             let cfg = CoalesceCfg::mtp(on, exact, st)
                 .with_pregrow(pregrow)
+                .with_cuts(self.core.cuts(false))
                 .with_visual_reuse(self.core.visual_reuse);
             let (c, cuts) = (&mut self.core, &mut self.draft.coalesce_cuts);
             let q = (c.kept.as_mut(), &mut c.free, &c.waiting, start);
@@ -111,8 +112,9 @@ impl BatchMtp<'_> {
                 {
                     Err(Error::Guided)
                 } else {
+                    let cuts = self.core.cuts(item.guided);
                     replay_mtp_admit(
-                        self.core.kept.as_mut(),
+                        self.core.kept.as_mut().map(|k| k.set_cuts(cuts)),
                         self.core.target,
                         (item.slot, &item.request.tokens, item.adopt.skip),
                         (follower, reuse, exact),
@@ -122,6 +124,7 @@ impl BatchMtp<'_> {
                             item.adopt = r;
                         }
                         owned = true;
+                        self.core.asked(item.slot, &item.request);
                         let (t, mut ad) = (&item.request.tokens, std::mem::take(&mut item.adopt));
                         let ev = evicted
                             .iter()
@@ -196,6 +199,7 @@ impl BatchMtp<'_> {
                     PrefillPhase::Fresh
                 },
             );
+            seq.start_pos = self.core.cut_start(skip);
             seq.d.marks = marks;
             seq.d.sampler = guided.is_some().then_some(sampler);
             seq.d.guided = guided;

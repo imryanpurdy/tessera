@@ -6,8 +6,8 @@ use crate::spec_len::SpecStats;
 use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::sample::{Sampler, take_lp};
 use tessera_engine_hooks::{
-    EXACT_TAIL_SPLIT, Error, Event, ExactAdopt, Hooks, Kept, Lanes, Reason, Request, Row,
-    SlotSnaps, TapsBuf, TokenLogprob, TokenSeq, match_key, prompt_tail_split, release_snaps,
+    Error, Event, ExactAdopt, Hooks, Kept, Lanes, Reason, Request, Row, SlotSnaps, TapsBuf,
+    TokenLogprob, TokenSeq, last_rows, match_key, prompt_tail_split, release_snaps,
 };
 
 /// Frees a follower kept row and its snapshots.
@@ -408,14 +408,15 @@ impl SoloKept {
         adopted.map(|_| self.skip)
     }
 
-    /// Exact tail split offset when stateful reuse is active.
-    pub fn exact_split(&self) -> usize {
-        usize::from(self.exact) * EXACT_TAIL_SPLIT
+    /// Exact tail split offset on `target` when stateful reuse is active.
+    pub fn exact_split(&self, target: &dyn Hooks) -> usize {
+        let last = last_rows(|kernel, name| target.knob(kernel, name));
+        usize::from(self.exact) * last
     }
 
-    /// Stateful split offset for `n` prompt rows.
-    pub fn split(&self, n: usize) -> usize {
-        prompt_tail_split(n, self.skip, self.exact_split())
+    /// Stateful split offset for `n` prompt rows on `target`.
+    pub fn split(&self, target: &dyn Hooks, n: usize) -> usize {
+        prompt_tail_split(n, self.skip, self.exact_split(target))
     }
 
     /// Checkpoints slot zero after `end` of `n` prompt rows.

@@ -2,6 +2,7 @@
 
 use super::SpecLen;
 use super::length::{ADAPTIVE, FIXED, LENGTHS, SKIP_MAX, SKIP_MIN, ZERO_STREAK_SKIP};
+use super::worth::Worth;
 
 /// Tunable cooldown thresholds for `k = 0` skip-drafting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,7 +36,8 @@ impl SpecLen {
                 out.conf_prior = false;
                 out.levels = LENGTHS[FIXED].levels(out.max_k);
             }
-            3 => {
+            // Both choose by confidence, 4 by fixed prices.
+            3 | 4 => {
                 out.length = ADAPTIVE;
                 out.conf_prior = true;
                 out.allow_zero = true;
@@ -57,6 +59,31 @@ impl SpecLen {
                 }
             }
         }
+        let ms = |name| {
+            let us = knob("spec", name).filter(|&us| us > 0)?;
+            Some(us as f64 / 1e3)
+        };
+        // Fixed prices have names of their own.
+        let fixed = knob("spec", "draft_mode") == Some(4);
+        let names = match fixed && ms("price_check").is_some() {
+            true => ["price_check", "price_row", "price_draft", "price_redraft"],
+            false => ["check_us", "row_us", "draft_us", "redraft_us"],
+        };
+        if let Some(base_ms) = ms(names[0]) {
+            // Parts without a time of their own keep their share.
+            let mut cost = self.seed_cost;
+            let share = base_ms / cost.base_ms;
+            let steps = cost.draft_each_ms > 0.0;
+            let draft = |name, now: f64| ms(name).filter(|_| steps).unwrap_or(now * share);
+            cost.draft_round_ms = draft(names[2], cost.draft_round_ms);
+            cost.draft_each_ms = draft(names[3], cost.draft_each_ms);
+            cost.per_row_ms = ms(names[1]).unwrap_or(cost.per_row_ms * share);
+            cost.base_ms = base_ms;
+            out.seed_cost = cost;
+        }
+        let wide = ms("price_wide").unwrap_or(0.0);
+        out.worth = fixed.then(|| Worth::new(out.seed_cost, wide));
+        out.refresh_timing();
         out.lp_scale_milli = knob("spec", "lp_scale")
             .unwrap_or(self.lp_scale_milli as usize)
             .clamp(250, 4000) as u32;
@@ -85,24 +112,40 @@ impl SpecLen {
 }
 
 /// Speculation knobs safe to swap without relowering or reopen.
+// Not `exact_sampled`: engines cut graphs for it.
 const LIVE_SPEC: &[&str] = &[
     "headroom_rows",
     "solo_least",
     "tail_answers",
     "depth_probe",
+    "depth_fresh",
     "suffix_min",
     "suffix_max",
     "suffix_bypass",
     "prefill_slices",
+    "slice_ms",
     "gumbel_coupled",
-    "exact_sampled",
+    "lone_rows",
+    "round_rows",
+    "step_rows",
+    "slot_rows",
     "draft_temp_cap",
     "pack_prefill",
+    "late_pages",
     "draft_mode",
     "draft_chain",
     "chain_conf",
     "chain_refill",
     "max_k",
+    "check_us",
+    "row_us",
+    "draft_us",
+    "redraft_us",
+    "price_check",
+    "price_row",
+    "price_draft",
+    "price_redraft",
+    "price_wide",
     "lp_scale",
     "cal_prior",
     "cal_pos_decay",

@@ -139,3 +139,27 @@ fn prose_skip_recovery() {
     }
     assert!(spec.rate(1) > 0.90 && spec.choose(None, 7, 0) == 7);
 }
+
+/// Named times replace the policy's, a block keeps its share.
+#[test]
+fn chip_times_weigh_drafters() {
+    let tuned = |cost, times: [usize; 4]| {
+        let names = ["check_us", "row_us", "draft_us", "redraft_us"];
+        let at = |name: &str| names.iter().position(|n| *n == name);
+        let spec = SpecLen::fixed(3).with_cost(cost);
+        spec.tuned(&|_, name| at(name).map(|i| times[i])).cost
+    };
+    let of = |c: CostModel| [c.base_ms, c.per_row_ms, c.draft_round_ms, c.draft_each_ms];
+    let near = |cost, want: [f64; 4]| {
+        let got = of(cost);
+        let same = got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9);
+        assert!(same, "{got:?} {want:?}");
+    };
+    let (mtp, chip) = (CostModel::mtp(), [6_200, 450, 610, 580]);
+    near(tuned(mtp, chip), [6.2, 0.45, 0.61, 0.58]);
+    let pass = 6.0 * 6.2 / 44.0;
+    near(tuned(CostModel::dflash(), chip), [6.2, 0.45, pass, 0.0]);
+    // A check alone scales the others.
+    near(tuned(mtp, [22_000, 0, 0, 0]), [22.0, 4.0, 1.25, 1.0]);
+    near(tuned(mtp, [0, 450, 610, 580]), of(mtp));
+}

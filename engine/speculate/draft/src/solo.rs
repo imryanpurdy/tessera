@@ -11,13 +11,14 @@ use tessera_engine_hooks::sample::{
 };
 use tessera_engine_hooks::{
     Error, Event, GumbelKey, Head, Hooks, Reason, Request, TapsBuf, TokenLogprob, pad_cut,
-    prefill_len, split_len, yoco_tail_split,
+    prefill_len, slot_cut, split_len, yoco_tail_split,
 };
 use tessera_speculate_core::guided::{GuidedSeq, MAX_FF_BLOCK};
 use tessera_speculate_core::guided_wire::{
     PrefillOut, VerifyOutRow, pick_guided_anchor, solo_plan, sync_admit_raw, sync_one,
     sync_outcomes, sync_prefill,
 };
+use tessera_speculate_core::round_cfg::RoundCfg;
 use tessera_speculate_tree::{MAX_TREE_NODES, SpecTree, TreeConfig};
 use tree::verify_tree_round;
 use wire::{decode_req, encode_req};
@@ -377,7 +378,8 @@ fn run_solo_inner<D: SoloDraft>(
             None => raw_step.min(n).max(1),
         };
         let need_taps = request.max_tokens.saturating_sub(st.sim_emitted) > 1;
-        let (mut pos, split) = drafter.kept().map_or((0, 0), |k| (k.skip, k.split(n)));
+        let kept = drafter.kept();
+        let (mut pos, split) = kept.map_or((0, 0), |k| (k.skip, k.split(target, n)));
         if pos == 0 {
             target.reset_bounded(0);
         }
@@ -472,7 +474,7 @@ fn run_solo_inner<D: SoloDraft>(
             } else {
                 eff_tail
             };
-            let exact = drafter.kept().map_or(0, |k| k.exact_split());
+            let exact = drafter.kept().map_or(0, |k| k.exact_split(target));
             loop {
                 let bcap = target.bounded_chunk_cap(0).unwrap_or(usize::MAX);
                 let take = prefill_len(n, pos, step, greedy).min(bcap);
@@ -603,9 +605,11 @@ fn run_solo_inner<D: SoloDraft>(
         let ring_cap = target
             .knob("kv", "ring_chunk")
             .unwrap_or(tessera_lower::RING_CHUNK);
+        let own_rows = slot_cut(RoundCfg::read(&|k, n| target.knob(k, n)).step_cut());
         let q_cap = spec_req
             .chunk
             .unwrap_or(tessera_lower::FAST_MAX_ROWS)
+            .min(own_rows)
             .min(ring_cap)
             .min(pool.max_ctx)
             .saturating_sub(1)
@@ -748,7 +752,8 @@ fn run_solo_inner<D: SoloDraft>(
             let unguided_cap = remaining
                 .saturating_sub(1)
                 .min(pool.max_ctx.saturating_sub(start + 1))
-                .min(bcap.saturating_sub(1));
+                .min(bcap.saturating_sub(1))
+                .min(own_rows - 1);
             let max_block = unguided_cap.min(MAX_FF_BLOCK);
             let min_left = request.min_tokens.saturating_sub(st.sim_emitted);
             let ban_stop = request.think.is_none();

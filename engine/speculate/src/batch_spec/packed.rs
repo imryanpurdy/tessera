@@ -1,24 +1,23 @@
 //! Several prompts prefilled in one launch of the target.
 
+use super::tuned::last_rows;
 use super::{BatchMtp, DraftJob, Mtp, PrefillPhase, PrefillSeq};
 use crate::batch_dual::round::{PromptLpHost, run_prompt_lp};
 use crate::batch_dual::{PackedSlice, pack_prefill, run_prefill_taps, taps_slice};
 use std::collections::VecDeque;
 use tessera_engine_hooks::sample::Sampler;
-use tessera_engine_hooks::{EXACT_TAIL_SPLIT, Error, Request, Row, TapsBuf, prompt_tail_split};
+use tessera_engine_hooks::{Error, Request, Row, TapsBuf, prompt_tail_split};
 use tessera_lower::Wants;
 use tessera_speculate_core::follow::agree_sums_u32s;
 use tessera_speculate_core::spec_len::ProbeHold;
 use tessera_speculate_draft::MtpJob;
 
-/// Slot, fed rows, length and greedy flag for `pack_prefill`.
-fn info(s: &PrefillSeq) -> (u32, usize, usize, bool) {
-    (
-        s.slot,
-        s.pos,
-        s.request.tokens.len(),
-        s.request.fast_greedy(),
-    )
+/// Slot, fed rows, length and unsplit flag for `pack_prefill`.
+fn info(whole: bool) -> impl Fn(&PrefillSeq) -> (u32, usize, usize, bool) + Copy {
+    move |s| {
+        let unsplit = whole || s.request.fast_greedy();
+        (s.slot, s.pos, s.request.tokens.len(), unsplit)
+    }
 }
 
 /// The prompt of `s`.
@@ -88,10 +87,11 @@ impl BatchMtp<'_> {
     /// One packed launch, its drafter writes and its checkpoints.
     fn pack_round(&mut self, ended: &mut Vec<u32>) -> Result<(), Error> {
         let (exact, width) = (self.exact(), self.draft.drafter.hidden());
-        let tail_split = usize::from(exact) * EXACT_TAIL_SPLIT;
+        let tail_split = usize::from(exact) * last_rows(self.core.target);
         let split =
             |s: &PrefillSeq| prompt_tail_split(s.request.tokens.len(), s.start_pos, tail_split);
         let budget = self.core.prefill_cap(!self.active.is_empty());
+        let info = info(self.core.whole_prompts());
         // Up to half the budget stays with the oldest prompt.
         let mut head = VecDeque::from([self.prefilling.pop_front().expect("prefill seq")]);
         let (mut rows, mut packed) =
@@ -105,6 +105,7 @@ impl BatchMtp<'_> {
             s
         }));
         self.ensure_pages(&rows)?;
+        self.draft.starts.fed(rows.len());
         let n_of = |s: &PrefillSeq| s.request.tokens.len();
         // Sampled or logprob answers pick their anchor on the host.
         let (ids, mut taps, logits) = if packed
@@ -183,7 +184,7 @@ impl BatchMtp<'_> {
             let avail = if self.core.draft_off {
                 0
             } else {
-                self.draft.depth.min(act.seq.room(self.core.max_ctx))
+                self.depth_cap().min(act.seq.room(self.core.max_ctx))
             };
             if done || avail == 0 {
                 let last = sub_taps(taps, off, width);
@@ -238,7 +239,7 @@ struct MtpHost;
 
 impl<'a> PromptLpHost<'a, Mtp<'a>> for MtpHost {
     fn tail_split(r: &BatchMtp<'a>) -> usize {
-        usize::from(r.exact()) * EXACT_TAIL_SPLIT
+        usize::from(r.exact()) * last_rows(r.core.target)
     }
     fn need_taps(_req: &Request) -> bool {
         true
@@ -261,7 +262,10 @@ impl<'a> PromptLpHost<'a, Mtp<'a>> for MtpHost {
             }
         }
     }
-    fn retire(r: &mut BatchMtp<'a>, seq: PrefillSeq, _end: usize) {
+    fn retire(r: &mut BatchMtp<'a>, seq: PrefillSeq, end: usize) {
+        if end < seq.request.tokens.len() {
+            r.draft.starts.line.leave(seq.d.turn);
+        }
         r.retire_slot(seq.slot, seq.request.tokens, seq.d.mtp_valid);
     }
     fn feed(
@@ -270,6 +274,7 @@ impl<'a> PromptLpHost<'a, Mtp<'a>> for MtpHost {
         (pos0, len): (usize, usize),
         taps: Option<TapsBuf>,
     ) -> Result<PrefillSeq, Error> {
+        r.draft.starts.fed(len);
         r.finish_chunk(&mut seq, pos0, len, taps.expect("taps requested"))?;
         Ok(seq)
     }

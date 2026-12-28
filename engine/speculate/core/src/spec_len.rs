@@ -14,18 +14,25 @@ mod batch;
 mod batch_test;
 mod depth;
 #[cfg(test)]
+mod depth_sim_test;
+#[cfg(test)]
 mod depth_test;
 mod length;
 #[cfg(test)]
 mod length_test;
 mod taps;
+mod timed;
 mod timing;
 mod tuned;
+mod worth;
+#[cfg(test)]
+mod worth_test;
 
 pub use length::{DFlashState, DFlashTiming, DraftAction, SkipCooldown, SkipEvent, SkipState};
 pub use taps::{StagedTaps, TapAccum};
 pub use timing::StepTiming;
 pub use tuned::{SkipCfg, batch_cap, is_live_spec};
+pub use worth::batch_chain;
 
 tessera_engine_settings::declare_registry!(SPEC = "speculative");
 tessera_engine_settings::declare_metric!(
@@ -40,22 +47,20 @@ tessera_engine_settings::declare_metric!(
     ACCEPTED in SPEC = Counter "tessera:spec_accepted_tokens_total",
     "Draft tokens accepted by the target model."
 );
-macro_rules! spec_source {
-    ($s:ident = $sn:literal, $sh:literal; $d:ident = $dn:literal, $dh:literal; $a:ident = $an:literal, $ah:literal) => {
-        tessera_engine_settings::declare_metric!($s in SPEC = Counter $sn, $sh);
-        tessera_engine_settings::declare_metric!($d in SPEC = Counter $dn, $dh);
-        tessera_engine_settings::declare_metric!($a in SPEC = Counter $an, $ah);
+macro_rules! spec_counters {
+    ($($id:ident = $name:literal, $help:literal;)*) => {
+        $(tessera_engine_settings::declare_metric!($id in SPEC = Counter $name, $help);)*
     };
 }
-spec_source!(
+spec_counters!(
     DRAFTER_STEPS = "tessera:spec_drafter_steps_total", "Verify steps with model-drafter tokens.";
     DRAFTER_DRAFTED = "tessera:spec_drafter_draft_tokens_total", "Model-drafter tokens verified by the target model.";
-    DRAFTER_ACCEPTED = "tessera:spec_drafter_accepted_tokens_total", "Model-drafter tokens accepted by the target model."
+    DRAFTER_ACCEPTED = "tessera:spec_drafter_accepted_tokens_total", "Model-drafter tokens accepted by the target model.";
 );
-spec_source!(
+spec_counters!(
     SUFFIX_STEPS = "tessera:spec_suffix_steps_total", "Verify steps with suffix-matched draft tokens.";
     SUFFIX_DRAFTED = "tessera:spec_suffix_draft_tokens_total", "Suffix-matched draft tokens verified by the target model.";
-    SUFFIX_ACCEPTED = "tessera:spec_suffix_accepted_tokens_total", "Suffix-matched draft tokens accepted by the target model."
+    SUFFIX_ACCEPTED = "tessera:spec_suffix_accepted_tokens_total", "Suffix-matched draft tokens accepted by the target model.";
 );
 tessera_engine_settings::declare_metric!(
     SUFFIX_BYPASS_STEPS in SPEC = Counter "tessera:spec_suffix_bypass_steps_total",
@@ -65,22 +70,21 @@ tessera_engine_settings::declare_metric!(
     SKIP_STEPS in SPEC = Counter "tessera:spec_skip_steps_total",
     "Draft steps skipped by adaptive skip-drafting."
 );
-tessera_engine_settings::declare_metric!(
-    DRAFT_US in SPEC = Counter "tessera:spec_draft_us_total",
-    "Cumulative drafter forward time in microseconds."
-);
-tessera_engine_settings::declare_metric!(
-    VERIFY_US in SPEC = Counter "tessera:spec_verify_us_total",
-    "Cumulative target verify time in microseconds."
+spec_counters!(
+    DRAFT_US = "tessera:spec_draft_us_total", "Cumulative drafter forward time in microseconds.";
+    VERIFY_US = "tessera:spec_verify_us_total", "Cumulative target verify time in microseconds.";
+    DRAFT_PASSES = "tessera:spec_draft_passes_total", "Drafter passes counted in `tessera:spec_draft_us_total`.";
+    VERIFY_PASSES = "tessera:spec_verify_passes_total", "Target passes counted in `tessera:spec_verify_us_total`.";
 );
 tessera_engine_settings::declare_metric!(
     TREE_NODES in SPEC = Counter "tessera:spec_tree_nodes_total",
     "Speculative tree draft nodes verified by the target model."
 );
 
-fn add_ms(metric: &tessera_engine_settings::metrics::Metric, ms: f64) {
+fn add_ms([us, passes]: [&tessera_engine_settings::metrics::Metric; 2], ms: f64) {
     if ms.is_finite() && ms > 0.0 {
-        metric.add((ms * 1e3).round() as u64);
+        us.add((ms * 1e3).round() as u64);
+        passes.add(1);
     }
 }
 
@@ -156,12 +160,12 @@ impl SpecStats {
 
     /// Records drafter forward time (in milliseconds) in microsecond metrics.
     pub fn record_draft_ms(ms: f64) {
-        add_ms(&DRAFT_US, ms);
+        add_ms([&DRAFT_US, &DRAFT_PASSES], ms);
     }
 
     /// Records target verify time (in milliseconds) in microsecond metrics.
     pub fn record_verify_ms(ms: f64) {
-        add_ms(&VERIFY_US, ms);
+        add_ms([&VERIFY_US, &VERIFY_PASSES], ms);
     }
 
     /// Records verified speculative tree draft nodes in Prometheus metrics.
@@ -351,6 +355,8 @@ pub struct SpecLen {
     pub(super) lp_scale_milli: u32,
     /// Cooldown thresholds for `k = 0` skip-drafting.
     pub(super) skip: SkipCfg,
+    /// Fixed prices that set draft counts instead, if any.
+    worth: Option<worth::Worth>,
 }
 
 impl SpecLen {
@@ -385,6 +391,7 @@ impl SpecLen {
             block_draft: false,
             lp_scale_milli: 1000,
             skip: SkipCfg::default(),
+            worth: None,
         }
     }
 
@@ -511,14 +518,23 @@ impl SpecLen {
         tail.max(self.verify_tbl[VERIFY_SLOTS - 1])
     }
 
+    /// Measured times, none where prices are fixed.
+    fn times(&self) -> StepTiming {
+        match self.weighs() {
+            true => StepTiming::default(),
+            false => self.timing,
+        }
+    }
+
     fn refresh_timing(&mut self) {
-        self.cost = if self.timing.has_measurements() {
-            self.timing.fit_cost(self.seed_cost, self.block_draft)
+        let times = self.times();
+        self.cost = if times.has_measurements() {
+            times.fit_cost(self.seed_cost, self.block_draft)
         } else {
             self.seed_cost
         };
-        self.verify_tbl = self.timing.verify_table(self.seed_cost);
-        self.verify_curve = self.timing.fit_curve(self.seed_cost);
+        self.verify_tbl = times.verify_table(self.seed_cost);
+        self.verify_curve = times.fit_curve(self.seed_cost);
     }
 
     /// Effective drafting latency for `drafted` tokens.
@@ -527,7 +543,7 @@ impl SpecLen {
             return 0.0;
         }
         if self.block_draft
-            && let Some(d) = self.timing.draft_ms()
+            && let Some(d) = self.times().draft_ms()
         {
             return d;
         }
@@ -647,6 +663,7 @@ impl SpecLen {
             bn: [[0.0; BUCKETS]; MAX_K + 1],
             bk: [[0.0; BUCKETS]; MAX_K + 1],
             obs_steps: 0,
+            worth: self.worth.map(|w| w.fresh()),
             ..self.clone()
         }
     }
@@ -792,11 +809,17 @@ impl SpecLen {
         if limit == 0 {
             return (0, 0.0);
         }
+        if let Some(w) = &self.worth {
+            return worth::pick(self, w, lp, (limit, drafted));
+        }
         LENGTHS[self.length].pick(self, lp, limit, drafted)
     }
 
     /// Whether chaining another MTP draft past `n` improves rate.
     pub fn more(&self, lp: Option<&[f32]>, n: usize) -> bool {
+        if let Some(w) = &self.worth {
+            return worth::more(self, w, lp, n);
+        }
         LENGTHS[self.length].more(self, lp, n)
     }
 
@@ -843,7 +866,8 @@ impl SpecLen {
         let levels: Vec<u32> = self.levels.iter().map(|&k| k as u32).collect();
         let flags = u32::from(self.conf_prior)
             | (u32::from(self.allow_zero) << 1)
-            | (u32::from(self.block_draft) << 2);
+            | (u32::from(self.block_draft) << 2)
+            | (u32::from(self.weighs()) << 3);
         w.u32(self.length as u32)
             .u32(self.max_k as u32)
             .u32s(&levels)
@@ -865,6 +889,9 @@ impl SpecLen {
             .u32(self.skip.min as u32)
             .u32(self.skip.max as u32)
             .u32(u32::from(self.skip.zero_streak));
+        if let Some(worth) = &self.worth {
+            w.f64(worth.wide_ms);
+        }
     }
 
     /// Decodes static policy settings sent by rank 0.
@@ -923,8 +950,12 @@ impl SpecLen {
             max: smax,
             zero_streak,
         };
-        s.verify_tbl = s.timing.verify_table(s.seed_cost);
-        s.verify_curve = s.timing.fit_curve(s.seed_cost);
+        if (flags & 8) != 0 {
+            s.worth = Some(worth::Worth::new(s.seed_cost, r.f64()?));
+        }
+        let times = s.times();
+        s.verify_tbl = times.verify_table(s.seed_cost);
+        s.verify_curve = times.fit_curve(s.seed_cost);
         Some(s)
     }
 }

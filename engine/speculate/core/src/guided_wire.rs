@@ -1,12 +1,12 @@
 //! Cross-rank sync wire for guided speculative decoding.
 
-use crate::follow::{fnv_u32, sync_adopt};
+use crate::follow::{agree_sums_u32s, fnv_u32, sync_adopt};
 use crate::guided::{
     EmitCtx, GuidedBatch, GuidedSeq, GuidedVerify, batch_from_plans, settle_admitted,
 };
 use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::sample::plan::WalkPlan;
-use tessera_engine_hooks::sample::{Sampler, Sampling, Target, accept};
+use tessera_engine_hooks::sample::{Ask, RowRead, Sampler, Sampling, Target, accept};
 use tessera_engine_hooks::{
     Allowed, Error, Head, Hooks, Reason, Request, Row, Sink, TapsBuf, TokenLogprob, decode_head,
     encode_head,
@@ -18,6 +18,7 @@ const PREFILL_TAG: u32 = 12;
 const BATCH_TAG: u32 = 13;
 const OUTCOME_TAG: u32 = 14;
 const PLAN_TAG: u32 = 15;
+const LEFT_TAG: u32 = 16;
 
 fn is_lead(target: &dyn Hooks) -> bool {
     target.rank().is_none_or(|r| r == 0)
@@ -131,6 +132,32 @@ fn unpack_bools(r: &mut Reader, len: usize) -> Option<Vec<bool>> {
         out.push(((words[i / 32] >> (i % 32)) & 1) != 0);
     }
     Some(out)
+}
+
+/// Agrees `hash` across ranks and tells rank 0's `left`.
+pub fn sync_left(target: &mut dyn Hooks, hash: u32, left: Vec<u32>) -> Result<Vec<u32>, Error> {
+    // A `left` with entries takes a round of its own.
+    let news = u64::MAX;
+    let mine = if left.is_empty() { hash.into() } else { news };
+    let (lo, hi) = target.agree_sums_range(mine)?;
+    if hi != news {
+        let same = (lo == hi).then_some(left);
+        return same.ok_or_else(|| tessera_run::Error::OutputsDisagree.into());
+    }
+    let told = told_step(target, || {
+        let mut w = Writer(Vec::new());
+        w.u32(LEFT_TAG).u32s(&left);
+        w.0
+    })?;
+    agree_sums_u32s(target, &[hash])?;
+    let Some(bytes) = told else {
+        return Ok(left);
+    };
+    let mut r = Reader(&bytes);
+    match (r.u32(), r.u32s()) {
+        (Some(LEFT_TAG), Some(left)) if r.is_empty() => Ok(left),
+        _ => Err(Error::Wire),
+    }
 }
 
 /// Syncs initial guided admission settlement across ranks.
@@ -568,12 +595,19 @@ pub struct GuidedRun {
     dev_greedy: bool,
     picked_ids: Vec<u32>,
     picked_logits: Vec<f32>,
+    /// Picked rows read as asked, in place of the logits.
+    reads: Vec<RowRead>,
     vocab: usize,
     pub raw_taps: TapsBuf,
     p_off: usize,
 }
 
 impl GuidedRun {
+    /// Passes over the unused picks of one slot.
+    pub fn skip_slot(&mut self, p_cnt: usize) {
+        self.p_off += p_cnt;
+    }
+
     /// Decodes accepted count, bonus token, and logprobs for one slot.
     pub fn decode_slot(
         &mut self,
@@ -594,6 +628,15 @@ impl GuidedRun {
             let post = gv.plan.expand_ids(&self.picked_ids[p_off..p_off + p_cnt]);
             let (a, b) = accept(&gv.plan.tokens, Target::Ids(&post));
             (a, b, Vec::new())
+        } else if !self.reads.is_empty() {
+            let (rows, vocab) = (&mut self.reads[p_off..p_off + p_cnt], self.vocab);
+            let (plan, lps) = (&gv.plan, req.logprobs);
+            if is_guided {
+                let hold = (&req.stop[..], req.min_tokens.saturating_sub(emitted));
+                sampler.verify_plan_kept(plan, gv.fixed, hold, rows, vocab, lps)
+            } else {
+                sampler.verify_kept_lps(&plan.tokens, rows, vocab, lps)
+            }
         } else {
             let vocab = self.vocab;
             let slice = &mut self.picked_logits[p_off * vocab..(p_off + p_cnt) * vocab];
@@ -635,16 +678,18 @@ pub fn batch_head(
     }
 }
 
-/// Runs target launch or logits for a synced guided batch.
+/// Runs a synced guided batch and reads rows as asked.
 pub fn run_guided_head(
     target: &mut dyn Hooks,
     batch: &GuidedBatch,
     head: Option<Head>,
     peek: bool,
+    asks: Option<&[Ask]>,
 ) -> Result<GuidedRun, Error> {
     let any_spec = batch.plans.iter().any(|p| p.plan.has_spec());
     let dev_greedy = head.is_some();
     let full_diag = dev_greedy && any_spec;
+    let mut reads = Vec::new();
     let launched = if let Some(head) = head {
         let all_picks: Vec<u32>;
         let picks = if full_diag {
@@ -656,6 +701,13 @@ pub fn run_guided_head(
         target
             .launch_local(&batch.rows, picks, head, true, peek)
             .map(|(ids, taps)| (ids, Vec::new(), 0, taps.expect("taps requested")))
+    } else if let Some(asks) = asks {
+        target
+            .logits_asked(&batch.rows, &batch.pick_rows, asks, (true, peek))
+            .map(|(rows, vocab, taps)| {
+                reads = rows;
+                (Vec::new(), Vec::new(), vocab, taps.expect("taps requested"))
+            })
     } else {
         target
             .logits_local(&batch.rows, &batch.pick_rows, true, peek)
@@ -667,6 +719,7 @@ pub fn run_guided_head(
         dev_greedy,
         picked_ids,
         picked_logits,
+        reads,
         vocab,
         raw_taps,
         p_off: 0,

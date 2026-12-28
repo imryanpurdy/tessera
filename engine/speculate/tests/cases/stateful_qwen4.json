@@ -60,6 +60,25 @@
     "asks": [{"prompt": [1, 3, 5, 2], "max_tokens": 8}, {"prompt": [4, 2, 6, 1, 7], "max_tokens": 7}]
   },
   {
+    "name": "mtp_undrafted_batch",
+    "model": {"family": "qwen4", "masked": true, "ple": true, "seqs": 3, "context": {"rows": 48}},
+    "seeds": [31, 37],
+    "depths": [3],
+    "modes": ["batch"],
+    "side": {
+      "chunk": {"rows": 3},
+      "knobs": [["spec", "exact_sampled", 1], ["spec", "draft_users", 1], ["spec", "store_plain", 1]]
+    },
+    "reuse": true,
+    "asks": [
+      {"prompt": [1, 3, 5, 2], "max_tokens": 16},
+      {"prompt": [4, 2, 6, 1, 7], "max_tokens": 9, "guide": "light_penalties"},
+      {"prompt": [4, 2, 6], "max_tokens": 5, "after_steps": 3},
+      {"prompt": [5, 7, 1], "max_tokens": 6, "after_steps": 6,
+       "sampling": {"temperature": 0.9, "top_k": 20, "top_p": 0.95, "seeds": [3, 4]}}
+    ]
+  },
+  {
     "name": "mtp_dense",
     "model": {"family": "qwen4", "dense": true, "seqs": 2},
     "seeds": [31, 37],

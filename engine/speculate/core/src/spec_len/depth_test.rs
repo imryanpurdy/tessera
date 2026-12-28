@@ -193,6 +193,23 @@ fn hetero_zero_probe() {
     assert!(zeros_after_50 > 0, "stale zero-draft bucket must refresh");
 }
 
+/// Rounds without drafts cost their check alone if told so.
+#[test]
+fn resting_drafter_is_free() {
+    let half = spec_rate(1, 0.45);
+    let drafts = |free: bool| {
+        let mut load = LoadDepth::new(64);
+        load.set_rest_free(free);
+        for _ in 0..8 {
+            split(&mut load, 4, 8, 14.0, &[1; 4], Some(4.5));
+            split(&mut load, 4, 4, 11.0, &[0; 4], Some(0.0));
+        }
+        let (depths, _) = load.pick_hetero(&SLOTS8[..4], &[&half; 4], &[1; 4], false);
+        depths.iter().any(|&d| d > 0)
+    };
+    assert_eq!([false, true].map(drafts), [true, false]);
+}
+
 #[test]
 fn calibrated_timing_cooldown() {
     let cs = [
@@ -319,6 +336,43 @@ fn batch_depth_caps() {
     assert_eq!(caps(0), [3; 5]);
     assert_eq!(caps(1), [3, 2, 1, 0, 0]);
     assert_eq!(caps(2), [3, 2, 1, 1, 1]);
+}
+
+/// Rounds that ask for a size but check `more` rows.
+fn wide_probes(l: &mut LoadDepth, more: usize, rounds: usize) -> usize {
+    let spec = spec_rate(3, 0.8);
+    let mut probes = 0;
+    for _ in 0..rounds {
+        let (ds, hold) = l.pick_hetero(&SLOTS8[..4], &[&spec; 4], &[3; 4], false);
+        let rows = 4 + ds.iter().sum::<usize>() + more;
+        probes += usize::from(hold == ProbeHold::All);
+        split(l, 4, rows, 9.0 + rows as f64, &ds, Some(4.0));
+    }
+    probes
+}
+
+/// Checks wider than asked end the tries for that size.
+#[test]
+fn failed_tries_end() {
+    let mut load = LoadDepth::new(64);
+    load.set_fresh(true);
+    let probes = wide_probes(&mut load, 40, 256);
+    assert!((1..=96).contains(&probes), "{probes} of 256 rounds");
+}
+
+/// A switched rule starts with no times.
+#[test]
+fn switched_rule_forgets() {
+    let mut load = LoadDepth::new(64);
+    load.set_rest_free(true);
+    for on in [true, true, false, false] {
+        wide_probes(&mut load, 0, 20);
+        let (old, mut new) = (load.clone(), LoadDepth::new(64));
+        new.set_rest_free(true);
+        new.set_fresh(on);
+        load.set_fresh(on);
+        assert_eq!(load, if old.fresh() == on { old } else { new });
+    }
 }
 
 #[test]

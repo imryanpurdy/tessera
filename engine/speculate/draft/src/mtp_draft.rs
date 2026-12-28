@@ -21,6 +21,7 @@ use tessera_interp::Tensor;
 use tessera_lower::{Recipe, Settings, Slot, Wants, Weight};
 use tessera_models::mtp;
 use tessera_run::{Run, open};
+use tessera_speculate_core::dfly::push_d2d;
 use tessera_speculate_core::follow::sync_adopt;
 
 /// One session's rows fed to a batched MTP launch.
@@ -271,8 +272,8 @@ impl MtpDrafter {
         let cap = mtp_row_bucket(max_rows.min(self.core.context)).min(self.core.context);
         let mut want_list = vec![Wants::NONE, self.wants()];
         want_list.extend(self.wants_conf().map(|(w, _)| w));
-        let (mut plans, mut jobs) = (Vec::new(), Vec::new());
-        let c = &mut self.core;
+        let c = &self.core;
+        let mut items = Vec::new();
         for filled in mtp_buckets(cap).into_iter().rev() {
             for &wants in &want_list {
                 let headed = self.has_head && wants != Wants::NONE;
@@ -297,19 +298,8 @@ impl MtpDrafter {
                             (Segments, segs as u64),
                             (Picks, picks as u64),
                         ];
-                        let sz = &sizes[..if self.has_head { 5 } else { 4 }];
-                        let (p, _) = c.plans.wanting_shared(
-                            &c.graph,
-                            0,
-                            wants,
-                            sz,
-                            &[Context, Segments],
-                            &c.device,
-                        )?;
-                        if plans.last().is_none_or(|q| !std::sync::Arc::ptr_eq(q, &p)) {
-                            c.runner.gather(&p, &mut jobs);
-                            plans.push(p);
-                        }
+                        let sz = sizes[..if self.has_head { 5 } else { 4 }].to_vec();
+                        items.push((0, wants, sz));
                         if segs >= seg_hi {
                             break;
                         }
@@ -318,11 +308,8 @@ impl MtpDrafter {
                 }
             }
         }
-        c.runner.build(jobs)?;
-        for plan in plans {
-            c.runner.replan_shared(plan)?;
-        }
-        Ok(())
+        items.extend(self.deep_items());
+        self.core.warm_items(items)
     }
 
     /// Peak bytes this MTP drafter needs across launches.
@@ -475,14 +462,15 @@ impl MtpDrafter {
                         });
                     }
                 } else {
-                    d2d.push(D2dCopy {
+                    let copy = D2dCopy {
                         input: 3,
                         src: addr,
                         dst_row: off,
                         rows,
                         pad_to: if is_last_span { filled } else { 0 },
                         width: self.hidden,
-                    });
+                    };
+                    push_d2d(&mut d2d, copy);
                 }
                 off += rows;
             }
@@ -535,7 +523,7 @@ impl MtpDrafter {
         });
         self.exec_mtp(
             target,
-            [filled, max_end, spans.len(), picks_n],
+            [filled, max_end, spans.len().min(self.core.slots), picks_n],
             &feeds,
             &d2d,
             wants,

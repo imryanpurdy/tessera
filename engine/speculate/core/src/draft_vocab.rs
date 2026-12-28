@@ -1,10 +1,16 @@
 //! Adaptive draft-vocabulary prefix sizing for shared unembed heads.
 
+use std::sync::Arc;
+use tessera_engine_hooks::Hooks;
+
 /// Minimum prefix width covering frequent English, code, and math tokens.
 const VOCAB_FLOOR: usize = 65_536;
 
 /// Alignment step for widening the draft vocabulary prefix.
 const VOCAB_STEP: usize = 16_384;
+
+/// Recent tokens a short head may lack, of 64.
+const SHORT_MISSES: u32 = 2;
 
 /// Block-cyclic stripe width in rows per rank per cycle.
 pub const CYCLIC_STRIPE: usize = 256;
@@ -99,16 +105,64 @@ pub(crate) fn initial_draft_vocab(tokens: &[u32], full: usize) -> usize {
     draft_vocab_bucket(p90, full)
 }
 
+/// A short head's token ids, and how recent tokens fit.
+#[derive(Clone, Debug)]
+struct Short {
+    ids: Arc<[u32]>,
+    full: usize,
+    /// A bit per recent token, set where `ids` lacks it.
+    lacked: u64,
+}
+
+impl Short {
+    /// Rows of the head that suits the recent tokens.
+    fn rows(&self) -> usize {
+        match self.lacked.count_ones() <= SHORT_MISSES {
+            true => self.ids.len(),
+            false => self.full,
+        }
+    }
+
+    fn observe(&mut self, tokens: &[u32]) {
+        for token in &tokens[tokens.len().saturating_sub(u64::BITS as usize)..] {
+            let lacks = self.ids.binary_search(token).is_err();
+            self.lacked = self.lacked << 1 | u64::from(lacks);
+        }
+    }
+}
+
 /// Widens the draft vocab prefix on sustained OOB tokens.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct DraftVocabState {
     pub(crate) width: usize,
     pub(crate) full: usize,
     oob_score: u8,
     oob_max: usize,
+    /// Replaces the prefix where a short head exists.
+    short: Option<Short>,
 }
 
 impl DraftVocabState {
+    /// Tracks which of `target`'s draft heads suits `tokens`.
+    pub fn of(target: &dyn Hooks, tokens: &[u32]) -> Self {
+        match target.draft_ids().zip(target.vocab_width()) {
+            Some((ids, full)) => Self::listed(ids, full, tokens),
+            None => Self::new(tokens, target.draft_vocab_cap()),
+        }
+    }
+
+    /// Tracks how `tokens` fit a short head that holds `ids`.
+    pub(crate) fn listed(ids: &Arc<[u32]>, full: usize, tokens: &[u32]) -> Self {
+        let (ids, lacked) = (ids.clone(), 0);
+        let mut short = Short { ids, full, lacked };
+        short.observe(tokens);
+        let short = Some(short);
+        Self {
+            short,
+            ..Self::default()
+        }
+    }
+
     /// Initializes prefix tracking for `tokens` up to `full` vocab width.
     pub fn new(tokens: &[u32], full: Option<usize>) -> Self {
         let Some(full) = full else {
@@ -117,14 +171,14 @@ impl DraftVocabState {
         Self {
             width: initial_draft_vocab(tokens, full),
             full,
-            oob_score: 0,
-            oob_max: 0,
+            ..Self::default()
         }
     }
 
-    /// Current active draft-vocab prefix width, if bounded.
+    /// Rows a draft head needs for this answer, if bounded.
     pub fn limit(&self) -> Option<usize> {
-        (self.width > 0).then_some(self.width)
+        let short = self.short.as_ref().map(Short::rows);
+        short.or((self.width > 0).then_some(self.width))
     }
 
     /// Active prefix row count owned by `rank` under cyclic sharding.
@@ -139,6 +193,9 @@ impl DraftVocabState {
 
     /// Updates prefix width after committing `committed` target tokens.
     pub fn observe(&mut self, committed: &[u32]) {
+        if let Some(short) = &mut self.short {
+            return short.observe(committed);
+        }
         if self.width == 0 || self.width >= self.full {
             return;
         }

@@ -261,25 +261,27 @@ fn stateful_exact_reuse() {
     }
 }
 
-/// Sampled stateful `BatchDFlash` preserves the 64-token tail split.
+/// Sampled stateful `BatchDFlash` cuts its tail at `spec:last_rows`.
 #[test]
 fn sampled_tail_split() {
     let toy = Toy::new(stateful_pair(2, 600), 600, (181, 191));
     let base: Vec<u32> = (0..520).map(|i| ((i % 7) + 1) as u32).collect();
-    let mut q2 = base.clone();
-    q2[480] = 9;
-    let mut q3 = base.clone();
-    q3[470] = 10;
-    let got = toy.with_batch(toy.target(), Some(512), |batch| {
-        batch.reuse();
-        let mut kept = |toks: &[u32]| {
-            let mut r = req(toks, 2);
-            (r.sampling.temperature, r.sampling.seed) = (0.8, Some(11));
-            kept_steps(batch, r).0
-        };
-        [kept(&base), kept(&q2), kept(&q3)]
-    });
-    assert_eq!(got.0, [0, 456, 456]);
+    for (last, [at2, at3]) in [(64, [480, 470]), (16, [510, 506])] {
+        let mut recipe = Recipe::default();
+        recipe.shape.set("spec:last_rows", last as u64).unwrap();
+        let (mut q2, mut q3) = (base.clone(), base.clone());
+        (q2[at2], q3[at3]) = (9, 10);
+        let got = toy.with_batch(toy.engine(&recipe), Some(512), |batch| {
+            batch.reuse();
+            let mut kept = |toks: &[u32]| {
+                let mut r = req(toks, 2);
+                (r.sampling.temperature, r.sampling.seed) = (0.8, Some(11));
+                kept_steps(batch, r).0
+            };
+            [kept(&base), kept(&q2), kept(&q3)]
+        });
+        assert_eq!(got.0, [0, 520 - last, 520 - last]);
+    }
 }
 
 /// Short continuations skip the tail split in one pass.
@@ -414,7 +416,8 @@ fn batch_dflash_knobs() {
     let boot: std::collections::BTreeSet<&str> = "batch_depth dflash_overlap ttt_lr ttt_every \
         beam_passes beam_width beam_chain_conf beam_fork_gap tree_budget tree_width tree_depth \
         tree_temp tree_gumbel_tau tree_gumbel_mix tree_min_prob tree_cost_prune dual_dwell \
-        dual_margin"
+        dual_margin exact_sampled last_rows draft_users store_plain \
+        late_rows join_rows prompt_order plain_tails"
         .split_whitespace()
         .collect();
     let mut seen = std::collections::BTreeSet::new();

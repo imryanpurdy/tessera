@@ -559,6 +559,10 @@ impl BatchMtp<'_> {
 
     /// Multi-slot verify and batched DFlash drafting with adaptive allocation.
     pub(crate) fn dual_verify_and_draft(&mut self) -> Result<(), Error> {
+        let most = self.core.round.step_drafts(self.active.len());
+        for s in &mut self.active {
+            s.seq.drafts.truncate(most);
+        }
         agree_slot_drafts(
             self.core.target,
             self.active.iter().map(|s| s.seq.draft_spec()),

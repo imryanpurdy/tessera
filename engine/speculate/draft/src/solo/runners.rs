@@ -245,7 +245,7 @@ impl SoloDraft for MtpSolo<'_> {
         let mut hist = prompt.to_vec();
         hist.push(anchor);
         let suffix = SuffixState::new(self.scfg, &hist);
-        let mut vocab = DraftVocabState::new(prompt, target.draft_vocab_cap());
+        let mut vocab = DraftVocabState::of(&*target, prompt);
         vocab.observe(&[anchor]);
         let can_init = !self.draft_off
             && prompt.len() <= self.max_ctx

@@ -77,20 +77,24 @@ impl<'a> BatchMtp<'a> {
     }
 
     fn drop_sliced_growth(&mut self, before: usize) {
-        if self.has_sliced() && self.core.kept.as_ref().map_or(0, |k| k.pool_pages()) != before {
-            let idx = self
-                .prefilling
-                .iter()
-                .position(|s| s.d.phase.step() == SeqStep::Sliced);
-            if let Some(seq) = idx.and_then(|i| self.prefilling.remove(i)) {
-                self.pause_prefill_seq(seq);
-            }
+        if self.core.kept.as_ref().map_or(0, |k| k.pool_pages()) != before {
+            self.drop_sliced();
+        }
+    }
+
+    /// Puts a paused prompt back in line, to start again.
+    pub(crate) fn drop_sliced(&mut self) {
+        let mut line = self.prefilling.iter();
+        let at = line.position(|s| s.d.phase.step() == SeqStep::Sliced);
+        if let Some(seq) = at.and_then(|at| self.prefilling.remove(at)) {
+            self.pause_prefill_seq(seq);
         }
     }
 
     pub(crate) fn ensure_pages(&mut self, rows: &[Row]) -> Result<(), Error> {
         let before = self.core.kept.as_ref().map_or(0, |k| k.pool_pages());
         let res = dual_ensure_pages(&mut self.core, self.draft.drafter, rows);
+        let res = self.write_if_short(res);
         self.drop_sliced_growth(before);
         res
     }
@@ -109,6 +113,7 @@ impl<'a> BatchMtp<'a> {
             .map_or_else(|| self.draft.drafter.hidden(), |p| p.d_width + p.m_width);
         let live = live_taps.map(|t| (t, width));
         let res = dual_ensure_slot_pages(&mut self.core, self.draft.drafter, slot, need, live);
+        let res = self.write_if_short(res);
         self.drop_sliced_growth(before);
         res
     }
@@ -553,13 +558,14 @@ impl<'a> BatchMtp<'a> {
         idxs: &[usize],
         jobs: &[MtpJob<'_>],
         taps: &TapsBuf,
+        streams: usize,
     ) -> Result<bool, Error> {
         if self.draft.dual.is_some() || !self.core.suffix.on() {
             return Ok(false);
         }
         let mut out = Vec::with_capacity(idxs.len());
         for &i in idxs {
-            let lim = self.core.suffix_room(&self.active[i].seq, idxs.len());
+            let lim = self.core.suffix_room(&self.active[i].seq, streams);
             let Slot { seq, spec, .. } = &mut self.active[i];
             let Some(d) = seq.suffix.peek_bypass(&seq.history, &[], spec, lim) else {
                 return Ok(false);
@@ -606,7 +612,7 @@ impl<'a> BatchMtp<'a> {
         }
         let cap = self.batch_cap(streams);
         if !dual_spec && cap == usize::MAX {
-            let dir = self.try_direct_suffix(&active_idxs, &jobs, taps);
+            let dir = self.try_direct_suffix(&active_idxs, &jobs, taps, streams);
             if sync_adopt(self.core.target, dir)? {
                 let kept = active_idxs
                     .iter()
@@ -615,7 +621,9 @@ impl<'a> BatchMtp<'a> {
                 return Ok((vec![0; active_idxs.len()], kept));
             }
         }
-        let mut depths: Vec<_> = depths.iter().map(|&d| d.min(cap)).collect();
+        // `cap` alone decides on direct suffix drafts above.
+        let most = cap.min(self.core.exact_drafts(streams));
+        let mut depths: Vec<_> = depths.iter().map(|&d| d.min(most)).collect();
         let paged = self.draft.drafter.lanes().is_some();
         if self.draft.drafter.has_head() {
             let mut min_d = depths.iter().copied().min().unwrap_or(0);
@@ -649,13 +657,12 @@ impl<'a> BatchMtp<'a> {
             self.draft_jobs(&jobs, taps, &depths, &batch_specs, hold, vocab)?;
         let mut kept = Vec::with_capacity(active_idxs.len());
         let mut extended = false;
-        let n = active_idxs.len();
         let adaptive = self.cfg.spec_len.is_adaptive();
         for (((&idx, job), drafts), lps) in
             active_idxs.iter().zip(&jobs).zip(drafts_all).zip(lps_all)
         {
             kept.push(drafts.len());
-            let lim = self.core.suffix_room(&self.active[idx].seq, n).min(cap);
+            let lim = (self.core.suffix_room(&self.active[idx].seq, streams)).min(cap);
             let Slot {
                 seq, spec, d: mtp, ..
             } = &mut self.active[idx];
@@ -701,14 +708,15 @@ impl<'a> BatchMtp<'a> {
         mut taps: TapsBuf,
     ) -> Result<(), Error> {
         let slot = act.seq.slot;
-        let cap = self.batch_cap(self.active.len() + 1);
+        let streams = self.active.len() + 1;
+        let cap = self.batch_cap(streams).min(self.core.exact_drafts(streams));
         let room = act.seq.room(self.core.max_ctx);
         if self.core.draft_off || room == 0 {
             act.seq.drafts = Vec::new();
             return self.write_final(act, pos0, &shifted, &taps);
         }
         // Zero draft depth still needs prompt KV.
-        let mut avail = self.draft.depth.min(room).min(cap);
+        let mut avail = self.depth_cap().min(room).min(cap);
         if avail >= 2 && self.draft.drafter.lanes().is_some() {
             match self.ensure_slot_pages(slot, n + avail - 1, Some(&mut taps)) {
                 Ok(()) => {}
@@ -755,7 +763,7 @@ impl<'a> BatchMtp<'a> {
         let seq = &mut act.seq;
         seq.drafts = got.pop().unwrap_or_default();
         if self.draft.dual.is_none() {
-            let lim = self.core.suffix_room(seq, self.active.len() + 1).min(cap);
+            let lim = self.core.suffix_room(seq, streams).min(cap);
             if seq.suffix.extend(&seq.history, &mut seq.drafts, lim) && self.core.target.has_ple() {
                 warm_batch_ple(
                     self.core.target,
@@ -785,6 +793,13 @@ impl<'a> BatchMtp<'a> {
                     .target
                     .launch_local(rows, &all, Head::Full(None), true, false)?;
             Ok((VerifyOut::Ids(ids), taps.expect("taps were asked for")))
+        } else if Pick::cuts(picks) {
+            let asks: Vec<_> = picks.iter().map(|p| p.ask().clone()).collect();
+            let target = &mut self.core.target;
+            let (reads, vocab, taps) = target.logits_asked(rows, &all, &asks, (true, false))?;
+            let out = VerifyOut::mixed(Default::default(), (vocab, 0), picks, None);
+            let out = out.with_reads(reads.into_iter().map(Some).collect());
+            Ok((out, taps.expect("taps were asked for")))
         } else {
             let (logits, vocab, taps) = self.core.target.logits_local(rows, &all, true, false)?;
             Ok((

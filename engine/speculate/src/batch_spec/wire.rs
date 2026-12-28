@@ -7,11 +7,11 @@ use crate::spec_len::SpecLen;
 use tessera_engine_hooks::{Error, Event, Reason, Request, Sink, queue_request};
 use tessera_lower::{Reader, Writer};
 use tessera_speculate_core::dflash_ttt::TttState;
-use tessera_speculate_core::follow::decode_told;
 pub(super) use tessera_speculate_core::follow::{bad_markers, clamp_ranked_req};
 pub(crate) use tessera_speculate_core::follow::{
     check_grow_agree, check_step_agree, encode_grow, visual_delta,
 };
+use tessera_speculate_core::follow::{decode_told, fnv_u32};
 use tessera_speculate_core::pool::{WireMsg, decode_msg, encode_round};
 
 impl<'a, D: SlotDraft<'a>> Round<'a, D> {
@@ -55,11 +55,33 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
         (running, self.core.waiting.len() + self.draft.parked())
     }
 
+    /// Hash of all tokens, and of who waits and runs.
+    pub(super) fn place_hash(&self) -> u32 {
+        // From these alone each rank picks its rows.
+        let mut hash = self.core.hash;
+        let active = self.active.iter().map(|s| (s.seq.slot, s.seq.start));
+        let waiting = self.prefilling.iter().map(|p| (p.slot, p.pos));
+        for (slot, row) in active.chain(waiting) {
+            fnv_u32(&mut hash, slot);
+            fnv_u32(&mut hash, row as u32);
+        }
+        D::hash_order(self, &mut hash);
+        hash
+    }
+
     /// Applies the timing, TTT deltas and cancels of one round.
-    fn apply_round(&mut self, timing: Option<(u32, f64)>, ttt: &[u8], cancelled: &[u32]) {
+    fn apply_round(
+        &mut self,
+        timing: Option<(u32, f64)>,
+        ttt: &[u8],
+        cancelled: &[u32],
+    ) -> Result<(), Error> {
         D::timing(self, timing);
         if let Some(t) = self.draft.ttt() {
             t.apply_wire(ttt);
+        }
+        if !cancelled.is_empty() {
+            D::catch_up(self)?;
         }
         for s in retire_from(&mut self.active, cancelled, |s| s.seq.slot) {
             D::retire(self, s);
@@ -72,6 +94,7 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
             let p = self.prefilling.remove(i).expect("prefill seq");
             D::retire_prefill(self, p);
         }
+        Ok(())
     }
 
     fn run_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error> {
@@ -131,6 +154,7 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
 
     /// Runs one round: admit, prefill, verify, and draft.
     pub fn step(&mut self) -> Result<bool, Error> {
+        let hash = self.place_hash();
         self.core.target.settle()?;
         self.core.waiting.retain(|(req, _)| !req.is_cancelled());
         if self.core.target.rank().is_none() {
@@ -138,6 +162,7 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
         }
         if self.counts() == (0, 0) {
             self.core.load.set((0, 0), 0);
+            self.core.target.flush_answers();
             return Ok(false);
         }
         let ranked = self.core.target.rank().is_some();
@@ -168,7 +193,7 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
         let ttt = self.draft.ttt().map_or_else(Vec::new, TttState::take_wire);
         self.cfg.spec_sync = false;
         let spec = canon.map(|c| (c, self.cfg.adaptive.tokens().clone()));
-        let (hash, policy) = (self.core.hash, policy_of(self));
+        let policy = policy_of(self);
         for a in &admitted {
             self.core
                 .target
@@ -193,6 +218,7 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
                 for a in admitted {
                     self.core.retire(a.slot, Vec::new(), None);
                 }
+                self.core.target.flush_answers();
                 return Err(err);
             }
         }
@@ -200,10 +226,13 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
             self.cfg.adaptive.set_tokens(tokens);
             D::sync_spec(self, canon);
         }
-        self.apply_round(timing, &ttt, &cancelled);
+        self.apply_round(timing, &ttt, &cancelled)?;
         self.core.load.set(self.counts(), admitted.len());
         let res = self.run_round(admitted, false);
         self.core.load.set(self.counts(), 0);
+        if res.is_err() {
+            self.core.target.flush_answers();
+        }
         res?;
         self.shrink_idle()?;
         self.core.target.settle()?;
@@ -242,17 +271,14 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
                         let _ = self.core.target.sync_min(0)?;
                         return Err(Error::Wire);
                     }
-                    check_step_agree(
-                        &mut *self.core.target,
-                        want_hash == self.core.hash,
-                        self.reuse,
-                    )?;
+                    let same = want_hash == self.place_hash();
+                    check_step_agree(&mut *self.core.target, same, self.reuse)?;
                     policy_set(policy, self);
                     if let Some((sl, tokens)) = spec {
                         self.cfg.adaptive.set_tokens(tokens);
                         D::sync_spec(self, sl);
                     }
-                    self.apply_round(timing, &ttt, &cancelled);
+                    self.apply_round(timing, &ttt, &cancelled)?;
                     self.run_round(admitted, true)?;
                     self.shrink_idle()?;
                 }

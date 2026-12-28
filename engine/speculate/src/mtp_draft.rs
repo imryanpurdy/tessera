@@ -33,6 +33,7 @@ impl<'a> MtpSpeculate<'a> {
         let spec = SpecLen::fixed(depth)
             .with_cost(CostModel::mtp())
             .with_mtp_seeds();
+        drafter.set_after_submit(target.answer_flusher());
         Ok(Self {
             target,
             drafter,

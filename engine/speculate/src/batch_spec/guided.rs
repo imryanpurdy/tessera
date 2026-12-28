@@ -10,10 +10,10 @@ use crate::guided_wire::{
     settle_guided_anchor, sync_batch, sync_one, sync_outcomes, sync_prefill,
 };
 use crate::spec_loop::span;
-use tessera_engine_hooks::sample::Sampler;
+use tessera_engine_hooks::sample::{Ask, Sampler};
 use tessera_engine_hooks::{Error, Head, Hooks, Row, TapsBuf};
 use tessera_lower::Wants;
-use tessera_speculate_core::follow::{agree_slot_drafts, agree_sums_u32s, fnv_u32, sync_adopt};
+use tessera_speculate_core::follow::{agree_sums_u32s, fnv_u32, sync_adopt};
 use tessera_speculate_core::guided::{GuidedBatch, GuidedSlot, chunk_ranges, pack_guided_batch};
 use tessera_speculate_draft::MtpSpan;
 
@@ -53,12 +53,45 @@ fn verify_slot(
     rule: KeepRule,
 ) -> Verified {
     let (span, gv, p_cnt) = (batch.spans[i], &batch.plans[i], batch.pick_counts[i]);
+    if gv.leaves(seq.guided.as_ref()) {
+        run.skip_slot(p_cnt);
+        return seq.settle_part(span, hash, rule);
+    }
     let meta = (&seq.request, seq.guided.is_some(), seq.emitted);
     let dec = run.decode_slot(gv, span, p_cnt, &mut seq.sampler, meta);
     let committed = commit_of(&gv.plan.tokens, (dec.0, dec.1), hash);
     let spec_n = usize::from(emit_spec) * gv.plan.spec_count();
     let spec = (spec_n, gv.plan.spec_accepted(dec.0));
     seq.settle(span, (dec, committed), (spec, Some(gv)), (max_ctx, rule))
+}
+
+/// The needs of each pick. `None` reads every row whole.
+pub(crate) fn batch_asks<T>(
+    target: &mut dyn Hooks,
+    batch: &GuidedBatch,
+    active: &[T],
+    seq_of: impl Fn(&T) -> &ActiveSeq,
+) -> Option<Vec<Ask>> {
+    let most = target.row_cut().filter(|c| c.guided())?.most();
+    // Followers launch the same rows and read none.
+    if !crate::is_lead(target) {
+        return Some(Vec::new());
+    }
+    let at = (target.vocab()?, most);
+    let mut asks = Vec::with_capacity(batch.pick_rows.len());
+    for (item, gv) in active.iter().zip(&batch.plans) {
+        let seq = seq_of(item);
+        let hold = match seq.guided.is_some() {
+            true => {
+                let left = seq.request.min_tokens.saturating_sub(seq.emitted);
+                (&seq.request.stop[..], left)
+            }
+            false => (&[][..], 0),
+        };
+        let lps = seq.request.logprobs.is_some();
+        asks.extend(seq.sampler.asks(&gv.plan, gv.fixed, hold, at, lps));
+    }
+    Some(asks)
 }
 
 /// Builds `GuidedSlot` inputs from active sequences.
@@ -87,11 +120,11 @@ pub(crate) fn guided_slots<'a, T>(
         .collect()
 }
 
-/// Packs guided plans on lead and syncs them across ranks.
+/// Packs a step within `cut` on lead and syncs ranks.
 pub(crate) fn sync_batch_plan<T>(
     target: &mut dyn Hooks,
     active: &[T],
-    max_ctx: usize,
+    (max_ctx, cut): (usize, (usize, usize)),
     seq_of: impl Fn(&T) -> &ActiveSeq,
 ) -> Result<(GuidedBatch, Option<Head>), Error> {
     let cursors: Vec<_> = active
@@ -103,7 +136,7 @@ pub(crate) fn sync_batch_plan<T>(
         .collect();
     let lead: Result<Option<(GuidedBatch, Option<Head>)>, Error> = if crate::is_lead(target) {
         let slots = guided_slots(active, max_ctx, &seq_of);
-        let batch = pack_guided_batch(target, &slots);
+        let batch = pack_guided_batch(target, &slots, cut);
         let all_greedy = active.iter().all(|s| seq_of(s).request.fast_greedy());
         batch_head(target, &batch, all_greedy).map(|head| Some((batch, head)))
     } else {
@@ -178,9 +211,12 @@ pub(crate) fn settle_batch<T>(
         seq.emitted = o.emitted;
         seq.sampler.set_cursor(o.cursor);
         if let Some(g) = &mut seq.guided {
-            seq.sampler.saw(&gv.plan.tokens[gv.fixed..o.accepted]);
-            seq.sampler.saw(&[o.bonus]);
-            seq.sampler.saw(&o.queue);
+            // Tokens still queued were seen when they joined.
+            if !gv.leaves(Some(g)) {
+                seq.sampler.saw(&gv.plan.tokens[gv.fixed..o.accepted]);
+                seq.sampler.saw(&[o.bonus]);
+                seq.sampler.saw(&o.queue);
+            }
             g.set_remote(o.queue, o.can_spec);
         } else {
             seq.sampler.saw(&committed);
@@ -199,6 +235,7 @@ pub(crate) fn settle_batch<T>(
             committed,
             fin: o.fin,
             keep_n: o.keep_n,
+            left_n: o.keep_n,
         };
         out.push((v, o.can_spec));
     }
@@ -288,7 +325,8 @@ impl BatchMtp<'_> {
         let slot = seq.slot;
         let mut act = ActiveSeq::fresh(slot, seq.request, seq.sink, history, (n, anchor), sampler);
         (act.emitted, act.cancelled, act.guided) = (emitted, cancelled, Some(guided));
-        let draft_vocab = DraftVocabState::new(&act.history, self.core.target.draft_vocab_cap());
+        act.begun = seq.start_pos;
+        let draft_vocab = DraftVocabState::of(&*self.core.target, &act.history);
         let d = MtpSlot {
             d_tail: seq.d.d_buf,
             draft_vocab,
@@ -326,6 +364,45 @@ impl BatchMtp<'_> {
         }
         self.active.push(act);
         Ok(())
+    }
+
+    /// Sorts verified slot `i`: finished, drafting, or MTP rows only.
+    pub(super) fn route_verified(
+        &mut self,
+        i: usize,
+        mut v: Verified,
+        can_spec: bool,
+        round: &mut MtpRound,
+    ) {
+        let cap = self.depth_cap();
+        let Slot { seq, d, .. } = &mut self.active[i];
+        d.draft_vocab.observe(&v.committed);
+        v.mark(&mut round.keep);
+        let (off, old_start) = (v.off, v.old_start as u32);
+        let avail = if self.core.draft_off {
+            0
+        } else {
+            cap.min(seq.room(self.core.max_ctx))
+        };
+        if v.fin {
+            round.finished[i] = true;
+            v.committed.truncate(v.keep_n);
+            round.ends.push((i, off, old_start, v.committed));
+        } else if can_spec && avail > 0 {
+            round.jobs.push(DraftJob {
+                active_idx: i,
+                slot: seq.slot,
+                old_start,
+                new_start: seq.start,
+                committed: v.committed,
+                tap_row_off: off,
+                avail,
+            });
+        } else if round.flush_idle {
+            round.flush.push((i, off, old_start, v.committed));
+        } else {
+            round.ends.push((i, off, old_start, v.committed));
+        }
     }
 
     /// Writes committed MTP KV rows for active non-drafting guided slots.
@@ -377,6 +454,7 @@ impl BatchMtp<'_> {
                 .as_ref()
                 .is_some_and(|g| g.queue().len() > q_cap)
         }) {
+            self.write_late()?;
             let slot = self.active[idx].seq.slot;
             while let Some(i) = self.active.iter().position(|s| s.seq.slot == slot) {
                 let Some((rows, take_n)) = long_queue_rows(&self.active[i].seq, q_cap) else {
@@ -430,23 +508,22 @@ impl BatchMtp<'_> {
 
     /// Runs verify and draft for batches with guided slots.
     pub(super) fn verify_and_draft_guided(&mut self) -> Result<(), Error> {
-        agree_slot_drafts(
-            self.core.target,
-            self.active.iter().map(|s| s.seq.draft_spec()),
-        )?;
-        let (mark, max_ctx) = (self.mark(), self.core.max_ctx);
+        self.agree_drafts()?;
+        let max_ctx = self.core.max_ctx;
         let ring_cap = self
             .core
             .target
             .knob("kv", "ring_chunk")
             .unwrap_or(tessera_lower::RING_CHUNK);
         let cap = self.core.prefill_chunk.min(ring_cap).min(max_ctx);
-        let q_cap = (cap / self.active.len().max(1)).saturating_sub(1).max(1);
+        let q_cap = self.core.round.long_queue(cap, self.active.len());
         if self.drain_long_queue(q_cap)? || self.active.is_empty() {
             return Ok(());
         }
+        let mark = self.mark();
         let (batch, head) = loop {
-            let built = sync_batch_plan(self.core.target, &self.active, max_ctx, |s| &s.seq)?;
+            let most = (max_ctx, self.core.round.step_cut());
+            let built = sync_batch_plan(self.core.target, &self.active, most, |s| &s.seq)?;
             match self.ensure_pages(&built.0.rows) {
                 Ok(()) => break built,
                 Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if self.preempt_other(false) => {
@@ -455,12 +532,19 @@ impl BatchMtp<'_> {
                 Err(e) => return Err(e),
             }
         };
+        self.note_kind(super::depth::GUIDED);
         let held = self.load_on();
         let any_spec = batch.plans.iter().any(|p| p.plan.has_spec());
-        let any_live = self.active.iter().any(|s| s.seq.live.is_some());
-        let peek = self.exact() || (self.core.target.stateful() && (any_spec || any_live));
-        let mut run = run_guided_head(self.core.target, &batch, head, peek)?;
-        let rule = KeepRule::mtp(self.core.target.rank().is_some(), self.exact());
+        let single = batch.spans.iter().all(|&(_, k)| k == 0);
+        let (stored, peek) = self.stores(single, any_spec);
+        let asks = batch_asks(self.core.target, &batch, &self.active, |s| &s.seq);
+        let mut run = run_guided_head(self.core.target, &batch, head, peek, asks.as_deref())?;
+        // Rank 0 tells the others which rows stay.
+        let rule = KeepRule {
+            ranked: false,
+            sent: self.exact(),
+            ..self.keep_rule(stored)
+        };
         let settled = settle_batch(
             self.core.target,
             &batch,
@@ -474,6 +558,7 @@ impl BatchMtp<'_> {
         for (i, (gv, (v, can_spec))) in batch.plans.iter().zip(settled).enumerate() {
             let Slot { seq, spec, d, .. } = &mut self.active[i];
             let live_slot = seq.live.is_some().then_some(seq.slot);
+            spec.note_check(batch.spans.len(), batch.rows.len(), v.accepted + 1);
             let spec_n = gv.plan.spec_count();
             if spec_n > 0 {
                 let lp = (!d.draft_lps.is_empty()).then_some(d.draft_lps.as_slice());

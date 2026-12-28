@@ -6,10 +6,11 @@ use crate::follow::{
     BATCH_GROW_TAG, bad_markers, capacity_err, decode_grow, decode_mode_tokens, encode_mode_tokens,
     fatal_of, lanes_sig, sync_eq, target_sig,
 };
+use crate::round_cfg::RoundCfg;
 use crate::spec_len::SpecLen;
 use crate::suffix::SuffixCfg;
 use tessera_engine_comm::{Reader, Writer};
-use tessera_engine_hooks::{Error, ExactAdopt, Hooks, Kept, Lanes, Request, Sink};
+use tessera_engine_hooks::{Error, ExactAdopt, Hooks, Kept, Lanes, Request, Sink, Slicing};
 
 /// Paged drafter peer synchronized with target kept KV growth.
 pub trait KeptPeer {
@@ -300,6 +301,8 @@ pub struct Policy {
     pub lone: Lone,
     /// The MTP depth probe interval, zero when off or absent.
     pub probe: usize,
+    /// Whether depths are picked from fresh round times.
+    pub fresh: bool,
     pub suffix: SuffixCfg,
     pub gumbel: bool,
     /// Verify redraws from residual weights, not plain draws.
@@ -312,6 +315,11 @@ pub struct Policy {
     pub headroom: usize,
     /// Multi-block cached-KV chaining config `[blocks, conf_pct, refill]`.
     pub chain_cfg: [usize; 3],
+    /// Most rows a lone stream's check, then a round, feeds.
+    pub check_rows: [usize; 2],
+    /// How prompt pieces pause while answers wait.
+    pub slicing: Slicing,
+    pub round: RoundCfg,
 }
 
 impl Policy {
@@ -328,7 +336,9 @@ impl Policy {
         self.suffix.encode_batch(
             w,
             head,
-            usize::from(self.gumbel) | (usize::from(self.residual) << 1),
+            usize::from(self.gumbel)
+                | (usize::from(self.residual) << 1)
+                | (usize::from(self.fresh) << 2),
             self.draft_temp_cap_milli,
             self.draft_off,
             self.prefill_rows,
@@ -338,7 +348,10 @@ impl Policy {
         let packed = (blocks.clamp(1, 3) as u32)
             | ((conf.min(100) as u32) << 8)
             | ((u32::from(refill != 0)) << 16);
-        w.u32(packed);
+        let by = self.slicing;
+        w.u32(packed).u32(by.count as u32).u32(by.ms as u32);
+        self.check_rows.iter().for_each(|&n| _ = w.u64(n as u64));
+        self.round.encode(w);
     }
 
     pub fn decode(r: &mut Reader) -> Option<Self> {
@@ -351,20 +364,28 @@ impl Policy {
             prefill_rows,
         ) = SuffixCfg::decode_batch(r)?;
         let (gumbel, residual) = (flags & 1 != 0, flags & 2 != 0);
+        let fresh = flags & 4 != 0;
         let headroom = usize::try_from(r.u64()?).ok()?;
         let packed = r.u32()?;
+        let slicing = Slicing {
+            count: r.u32()? as usize,
+            ms: r.u32()? as usize,
+        };
         let blocks = (packed & 0xff) as usize;
         let conf = ((packed >> 8) & 0xff) as usize;
         let refill = ((packed >> 16) & 0xff) as usize;
         if chunk == 0 || !(1..=3).contains(&blocks) || conf > 100 || refill > 1 {
             return None;
         }
+        let mut rows = || usize::try_from(r.u64()?).ok();
+        let check_rows = [rows()?, rows()?];
         Some(Self {
             chunk,
             prefill_rows,
             pool: [grow, keep],
             lone: Lone { least, near },
             probe,
+            fresh,
             suffix,
             gumbel,
             residual,
@@ -372,6 +393,9 @@ impl Policy {
             draft_off,
             headroom,
             chain_cfg: [blocks, conf, refill],
+            check_rows,
+            slicing,
+            round: RoundCfg::decode(r)?,
         })
     }
 }

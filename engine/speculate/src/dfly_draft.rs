@@ -38,6 +38,7 @@ impl<'a> DflySpeculate<'a> {
             }
         }
         let spec_len = SpecLen::fixed(drafter.draft_k()).with_cost(CostModel::mtp());
+        drafter.set_after_submit(target.answer_flusher());
         Ok(Self {
             target,
             drafter,

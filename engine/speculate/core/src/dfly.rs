@@ -23,6 +23,19 @@ pub fn fill_d2d(runner: &mut dyn Run, dst: Slot, copy: DflyCopy) -> Result<(), E
     copy_pad_rows(runner, dst, copy.src, shape)
 }
 
+/// Adds `copy`, joined to the last one it continues.
+pub fn push_d2d(copies: &mut Vec<DflyCopy>, copy: DflyCopy) {
+    if let Some(last) = copies.last_mut()
+        && (last.input, last.width, last.pad_to) == (copy.input, copy.width, 0)
+        && last.dst_row + last.rows == copy.dst_row
+        && last.src + (last.rows * last.width * 4) as u64 == copy.src
+    {
+        (last.rows, last.pad_to) = (last.rows + copy.rows, copy.pad_to);
+    } else {
+        copies.push(copy);
+    }
+}
+
 /// Prepared DFly2 step feeds, copies, and dim sizes.
 pub struct DflyStep {
     pub feeds: [Option<Tensor>; 9],

@@ -1,11 +1,12 @@
-//! Startup plan warming and parallel kernel prebuild for DFlash drafters.
+//! Startup plan warming and parallel kernel prebuild for drafters.
 
-use crate::speculate::{Drafter, VARY};
+use crate::mtp_draft::MtpDrafter;
+use crate::speculate::{DraftCore, Drafter, VARY};
 use std::sync::Arc;
-use tessera_engine_hooks::{Error, context_bucket};
+use tessera_engine_hooks::{EXACT_TAIL_SPLIT, Error, context_bucket, mtp_buckets, mtp_row_bucket};
 use tessera_graph::DimName::{self, Context, Picks, Rows, Segments, Seqs};
 use tessera_lower::module::Target;
-use tessera_lower::{Plan, Wants};
+use tessera_lower::{FAST_MAX_ROWS, Plan, Wants};
 use tessera_run::PlanSpec;
 
 /// Deep context checkpoints warmed alongside the shallow bucket.
@@ -28,6 +29,74 @@ pub(crate) fn warm_contexts(base_end: usize, max_ctx: usize, deep: bool) -> Vec<
         }
     }
     out
+}
+
+impl DraftCore {
+    /// Lowers and builds the plans of `items`.
+    pub(crate) fn warm_items(&mut self, items: Vec<WarmItem>) -> Result<(), Error> {
+        let graph = &self.graph;
+        let specs: Vec<PlanSpec<'_>> = items
+            .into_iter()
+            .map(|(entry, wants, sz)| PlanSpec::new(graph, entry, wants, sz, &VARY))
+            .collect();
+        let mut built: Vec<Arc<Plan>> = Vec::with_capacity(specs.len());
+        let mut jobs = Vec::new();
+        for chunk in specs.chunks(16) {
+            for plan in tessera_run::wanting_batch(&mut self.plans, chunk, &self.device) {
+                let plan = plan?;
+                if built.last().is_none_or(|last| !Arc::ptr_eq(last, &plan)) {
+                    self.runner.gather(&plan, &mut jobs);
+                    built.push(plan);
+                }
+            }
+        }
+        self.runner.build(jobs)?;
+        for plan in built {
+            self.runner.replan_shared(plan)?;
+        }
+        Ok(())
+    }
+}
+
+impl MtpDrafter {
+    /// Launches at every depth, if `warm:deep` asks.
+    pub(crate) fn deep_items(&self) -> Vec<WarmItem> {
+        let (core, chip) = (&self.core, self.core.device.platform.arch.as_str());
+        let knob = |kernel, name| {
+            let at = Target { rows: 0, chip };
+            core.device.knobs.at(kernel, name, &at)
+        };
+        if knob("warm", "deep").unwrap_or(0) == 0 {
+            return Vec::new();
+        }
+        let piece = knob("batch", "rows").unwrap_or(FAST_MAX_ROWS);
+        let mut wanted = vec![(Wants::NONE, mtp_row_bucket(piece))];
+        // Only a prompt's last rows and replies draft.
+        wanted.push((self.wants(), EXACT_TAIL_SPLIT));
+        wanted.extend(self.wants_conf().map(|(w, _)| (w, EXACT_TAIL_SPLIT)));
+        let most = core.context as u64;
+        let depths = std::iter::successors(Some(context_bucket(1, core.context)), |&at| {
+            (at < most).then(|| context_bucket(at as usize + 1, core.context))
+        });
+        let mut items = Vec::new();
+        for depth in depths {
+            for &(wants, rows) in &wanted {
+                // Many rows first: they take the most scratch.
+                for rows in mtp_buckets(rows.min(depth as usize)).into_iter().rev() {
+                    let sizes = [
+                        (Seqs, core.slots as u64),
+                        (Rows, rows as u64),
+                        (Context, depth),
+                        (Segments, 1),
+                        (Picks, 1),
+                    ];
+                    let used = if self.has_head() { 5 } else { 4 };
+                    items.push((0, wants, sizes[..used].to_vec()));
+                }
+            }
+        }
+        items
+    }
 }
 
 impl Drafter {
@@ -133,25 +202,6 @@ impl Drafter {
         self.push_ctx_pre_items(&prefill_buckets, &mut items);
         self.push_cached_warm_items(&mut items);
         self.push_overlap_warm_items(&solo_wants, &mut items);
-
-        let graph = &self.core.graph;
-        let specs: Vec<PlanSpec<'_>> = items
-            .into_iter()
-            .map(|(entry, wants, sz)| PlanSpec::new(graph, entry, wants, sz, &VARY))
-            .collect();
-        let mut built: Vec<Arc<Plan>> = Vec::with_capacity(specs.len());
-        let mut jobs = Vec::new();
-        for chunk in specs.chunks(16) {
-            for plan in tessera_run::wanting_batch(&mut self.core.plans, chunk, &self.core.device) {
-                let plan = plan?;
-                self.core.runner.gather(&plan, &mut jobs);
-                built.push(plan);
-            }
-        }
-        self.core.runner.build(jobs)?;
-        for plan in built {
-            self.core.runner.replan_shared(plan)?;
-        }
-        Ok(())
+        self.core.warm_items(items)
     }
 }
