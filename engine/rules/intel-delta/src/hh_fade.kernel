@@ -1,0 +1,37 @@
+// The fade of decode and both runs, with equal bits.
+
+// Whether `idl_loss` holds for `g`.
+static inline uint idl_slow(float g) {
+    return g >= -0.6875f && g <= 0.0f;
+}
+
+// `exp(g) - 1`, off by one rounding, where `idl_slow`.
+static inline float idl_loss(float g) {
+    float p = fma(2.7557319e-6f, g, 2.4801587e-5f);
+    p = fma(p, g, 1.9841270e-4f);
+    p = fma(p, g, 1.3888889e-3f);
+    p = fma(p, g, 8.3333333e-3f);
+    p = fma(p, g, 4.1666667e-2f);
+    p = fma(p, g, 1.6666667e-1f);
+    p = fma(p, g, 0.5f);
+    return fma(p * g, g, g);
+}
+
+// A row's fade: `exp(g)`, or its loss with the sign set.
+static inline float idl_fade(float g) {
+    uint loss = as_uint(idl_loss(g)) | 0x80000000u;
+    return idl_slow(g) ? as_float(loss) : exp(g);
+}
+
+// Adding the loss: a rounded factor would drift over rows.
+static inline float idl_faded(float s, float fade) {
+    return fma(s, fade, (as_uint(fade) >> 31u) ? s : 0.0f);
+}
+
+static inline float4 idl_faded4(float4 s, float fade) {
+    return (float4)(
+        idl_faded(s.s0, fade),
+        idl_faded(s.s1, fade),
+        idl_faded(s.s2, fade),
+        idl_faded(s.s3, fade));
+}

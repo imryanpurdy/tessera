@@ -1,0 +1,867 @@
+// Intel Xe2 SIMD16 register-resident multi-Householder delta decode kernel.
+
+#ifndef HH_DK128
+#define HH_DK128 1
+#endif
+// Tier: 0 static-1, 1 most<=HH_BATCH, 2 most<=64, 3 most>64.
+#ifndef HH_TIER
+#define HH_TIER 2
+#endif
+#ifndef HH_COMMIT
+#define HH_COMMIT 0
+#endif
+#ifndef HH_KEEP_WRITE
+#define HH_KEEP_WRITE 1
+#endif
+#ifndef HH_Q_BF
+#define HH_Q_BF 0
+#endif
+#ifndef HH_K_BF
+#define HH_K_BF 0
+#endif
+#ifndef HH_V_BF
+#define HH_V_BF 0
+#endif
+#ifndef HH_D_BF
+#define HH_D_BF 0
+#endif
+#ifndef HH_R_BF
+#define HH_R_BF 0
+#endif
+#ifndef HH_O_BF
+#define HH_O_BF 0
+#endif
+#ifndef HH_Q_NORM
+#define HH_Q_NORM 0
+#endif
+#ifndef HH_K_NORM
+#define HH_K_NORM 0
+#endif
+#ifndef HH_HH
+#define HH_HH 3u
+#endif
+#ifndef HH_Q_RMS_BF
+#define HH_Q_RMS_BF 0
+#endif
+#ifndef HH_Q_SC_BF
+#define HH_Q_SC_BF 0
+#endif
+#ifndef HH_K_RMS_BF
+#define HH_K_RMS_BF 0
+#endif
+#ifndef HH_K_SC_BF
+#define HH_K_SC_BF 0
+#endif
+#ifndef HH_SEQS
+#define HH_SEQS 4u
+#endif
+#ifndef HH_HEADS
+#define HH_HEADS 6u
+#endif
+#ifndef HH_KV_HEADS
+#define HH_KV_HEADS 3u
+#endif
+#ifndef HH_WIDTH
+#define HH_WIDTH 64u
+#endif
+#ifndef HH_SCALE_BITS
+#define HH_SCALE_BITS 0x3db504f3u
+#endif
+#ifndef HH_Q_EPS_BITS
+#define HH_Q_EPS_BITS 0x358637bdu
+#endif
+#ifndef HH_Q_SCALE_BITS
+#define HH_Q_SCALE_BITS 0x3f800000u
+#endif
+#ifndef HH_K_EPS_BITS
+#define HH_K_EPS_BITS 0x358637bdu
+#endif
+#ifndef HH_K_SCALE_BITS
+#define HH_K_SCALE_BITS 0x3f800000u
+#endif
+
+#if HH_DK128
+#define HH_ENTRY intel_delta_hh_dec128
+#define HH_DK 128u
+#define HH_IPER 8u
+#else
+#define HH_ENTRY intel_delta_hh_dec64
+#define HH_DK 64u
+#define HH_IPER 4u
+#endif
+
+#define HH_TILES ((HH_WIDTH + 15u) >> 4u)
+#define HH_COL_GUARD ((HH_WIDTH & 15u) != 0u)
+#define HH_H_PER_KV (HH_HEADS / HH_KV_HEADS)
+#define HH_SCALE as_float(HH_SCALE_BITS)
+#define HH_Q_EPS as_float(HH_Q_EPS_BITS)
+#define HH_Q_SCALE as_float(HH_Q_SCALE_BITS)
+#define HH_K_EPS as_float(HH_K_EPS_BITS)
+#define HH_K_SCALE as_float(HH_K_SCALE_BITS)
+
+#if HH_HH <= 4
+#define HH_BATCH 4u
+#elif HH_HH <= 8
+#define HH_BATCH 2u
+#else
+#define HH_BATCH 1u
+#endif
+
+#if HH_COMMIT
+#define HH_KQ_SLOTS (HH_HH)
+#else
+#define HH_KQ_SLOTS (HH_HH + 1u)
+#endif
+
+// Explicit four-lane FMA matching host C and Xe2 hardware.
+static inline float4 hhd_fma4(float4 a, float4 b, float4 c) {
+    return (float4)(
+        fma(a.s0, b.s0, c.s0),
+        fma(a.s1, b.s1, c.s1),
+        fma(a.s2, b.s2, c.s2),
+        fma(a.s3, b.s3, c.s3));
+}
+
+// Subgroup sum across four value columns.
+static inline float4 hhd_sg_sum4(float4 v) {
+    return (float4)(
+        idl_sg_sum(v.s0),
+        idl_sg_sum(v.s1),
+        idl_sg_sum(v.s2),
+        idl_sg_sum(v.s3));
+}
+
+// Unpacks four BF16 values from two packed 32-bit words.
+static inline float4 hhd_unpack_bf4(uint2 w) {
+    return (float4)(
+        idl_bf2f((ushort)(w.x & 0xffffu)),
+        idl_bf2f((ushort)(w.x >> 16u)),
+        idl_bf2f((ushort)(w.y & 0xffffu)),
+        idl_bf2f((ushort)(w.y >> 16u)));
+}
+
+static inline uint2 hhd_pack_bf4(float4 v) {
+    return (uint2)(idl_pack2_bf(v.s0, v.s1), idl_pack2_bf(v.s2, v.s3));
+}
+
+static inline float hhd_ld1_c(global const void *restrict p, ulong idx, uint is_bf) {
+    if (is_bf) {
+        return idl_bf2f(((global const ushort *restrict)p)[idx]);
+    }
+    return ((global const float *restrict)p)[idx];
+}
+
+#if !HH_COMMIT
+static inline void hhd_st4_o(global void *restrict p, ulong quad, float4 v) {
+#if HH_O_BF
+    ((global uint2 *restrict)p)[quad] = hhd_pack_bf4(v);
+#else
+    ((global float4 *restrict)p)[quad] = v;
+#endif
+}
+#endif
+
+// Applies RMS scale and optional BF16 intermediate rounding.
+static inline float4 hhd_norm4(float4 v, float inv, uint rms_bf, float sc, uint sc_bf) {
+    uint do_sc = (sc != 1.0f || sc_bf) ? 1u : 0u;
+    __attribute__((opencl_unroll_hint(1)))
+    for (uint pass = 0u; pass <= do_sc; pass++) {
+        float mul = (pass == 0u) ? inv : sc;
+        uint bf = (pass == 0u) ? rms_bf : sc_bf;
+        v = idl_bf_round4(v * mul, bf);
+    }
+    return v;
+}
+
+static inline void hhd_norm_vec(
+    float4 *a0,
+    float4 *a1,
+    float eps,
+    uint rms_bf,
+    float sc,
+    uint sc_bf
+) {
+#if HH_DK128
+    float sq = fma(a0->s0, a0->s0, fma(a0->s1, a0->s1,
+        fma(a0->s2, a0->s2, fma(a0->s3, a0->s3,
+        fma(a1->s0, a1->s0, fma(a1->s1, a1->s1,
+        fma(a1->s2, a1->s2, a1->s3 * a1->s3)))))));
+    float inv = rsqrt(idl_sg_sum(sq) / (float)HH_DK + eps);
+    __attribute__((opencl_unroll_hint(1)))
+    for (uint part = 0u; part < 2u; part++) {
+        float4 v = (part == 0u) ? *a0 : *a1;
+        v = hhd_norm4(v, inv, rms_bf, sc, sc_bf);
+        if (part == 0u) {
+            *a0 = v;
+        } else {
+            *a1 = v;
+        }
+    }
+#else
+    (void)a1;
+    float sq = fma(a0->s0, a0->s0, fma(a0->s1, a0->s1,
+        fma(a0->s2, a0->s2, a0->s3 * a0->s3)));
+    float inv = rsqrt(idl_sg_sum(sq) / (float)HH_DK + eps);
+    *a0 = hhd_norm4(*a0, inv, rms_bf, sc, sc_bf);
+#endif
+}
+
+// Applies one Householder state update in register tile S.
+static inline void hhd_apply_k(float4 S[HH_IPER], float4 k0, float4 k1, float4 vv, float beta) {
+#if HH_DK128
+    float4 p = hhd_fma4(S[0], (float4)(k0.s0),
+        hhd_fma4(S[1], (float4)(k0.s1),
+        hhd_fma4(S[2], (float4)(k0.s2),
+        hhd_fma4(S[3], (float4)(k0.s3),
+        hhd_fma4(S[4], (float4)(k1.s0),
+        hhd_fma4(S[5], (float4)(k1.s1),
+        hhd_fma4(S[6], (float4)(k1.s2), S[7] * k1.s3)))))));
+#else
+    (void)k1;
+    float4 p = hhd_fma4(S[0], (float4)(k0.s0),
+        hhd_fma4(S[1], (float4)(k0.s1),
+        hhd_fma4(S[2], (float4)(k0.s2), S[3] * k0.s3)));
+#endif
+    p = hhd_sg_sum4(p);
+    float4 ch = (vv - p) * beta;
+    S[0] = hhd_fma4((float4)(k0.s0), ch, S[0]);
+    S[1] = hhd_fma4((float4)(k0.s1), ch, S[1]);
+    S[2] = hhd_fma4((float4)(k0.s2), ch, S[2]);
+    S[3] = hhd_fma4((float4)(k0.s3), ch, S[3]);
+#if HH_DK128
+    S[4] = hhd_fma4((float4)(k1.s0), ch, S[4]);
+    S[5] = hhd_fma4((float4)(k1.s1), ch, S[5]);
+    S[6] = hhd_fma4((float4)(k1.s2), ch, S[6]);
+    S[7] = hhd_fma4((float4)(k1.s3), ch, S[7]);
+#endif
+}
+
+#if !HH_COMMIT
+static inline float4 hhd_read_q(float4 S[HH_IPER], float4 q0, float4 q1) {
+#if HH_DK128
+    float4 o = hhd_fma4(S[0], (float4)(q0.s0),
+        hhd_fma4(S[1], (float4)(q0.s1),
+        hhd_fma4(S[2], (float4)(q0.s2),
+        hhd_fma4(S[3], (float4)(q0.s3),
+        hhd_fma4(S[4], (float4)(q1.s0),
+        hhd_fma4(S[5], (float4)(q1.s1),
+        hhd_fma4(S[6], (float4)(q1.s2), S[7] * q1.s3)))))));
+#else
+    (void)q1;
+    float4 o = hhd_fma4(S[0], (float4)(q0.s0),
+        hhd_fma4(S[1], (float4)(q0.s1),
+        hhd_fma4(S[2], (float4)(q0.s2), S[3] * q0.s3)));
+#endif
+    return hhd_sg_sum4(o) * HH_SCALE;
+}
+#endif
+
+// Aligned raw packed load helpers for K and Q.
+#if HH_DK128
+#if HH_K_BF
+#define HH_K_RAW uint4
+#define HH_LD_K(p, off) (((global const uint4 *restrict)(p))[(off) >> 3u])
+#define HH_UNPACK_K(raw, k0, k1) do { \
+    (k0) = hhd_unpack_bf4((raw).lo); \
+    (k1) = hhd_unpack_bf4((raw).hi); \
+} while (0)
+#else
+#define HH_K_RAW float8
+#define HH_LD_K(p, off) ((float8)( \
+    ((global const float4 *restrict)(p))[(off) >> 2u], \
+    ((global const float4 *restrict)(p))[((off) >> 2u) + 1ul]))
+#define HH_UNPACK_K(raw, k0, k1) do { \
+    (k0) = (raw).lo; \
+    (k1) = (raw).hi; \
+} while (0)
+#endif
+#if HH_Q_BF
+#define HH_Q_RAW uint4
+#define HH_LD_Q(p, off) (((global const uint4 *restrict)(p))[(off) >> 3u])
+#define HH_UNPACK_Q(raw, q0, q1) do { \
+    (q0) = hhd_unpack_bf4((raw).lo); \
+    (q1) = hhd_unpack_bf4((raw).hi); \
+} while (0)
+#else
+#define HH_Q_RAW float8
+#define HH_LD_Q(p, off) ((float8)( \
+    ((global const float4 *restrict)(p))[(off) >> 2u], \
+    ((global const float4 *restrict)(p))[((off) >> 2u) + 1ul]))
+#define HH_UNPACK_Q(raw, q0, q1) do { \
+    (q0) = (raw).lo; \
+    (q1) = (raw).hi; \
+} while (0)
+#endif
+#else
+#if HH_K_BF
+#define HH_K_RAW uint2
+#define HH_LD_K(p, off) (((global const uint2 *restrict)(p))[(off) >> 2u])
+#define HH_UNPACK_K(raw, k0, k1) do { \
+    (k0) = hhd_unpack_bf4((raw)); \
+    (k1) = (float4)(0.0f); \
+} while (0)
+#else
+#define HH_K_RAW float4
+#define HH_LD_K(p, off) (((global const float4 *restrict)(p))[(off) >> 2u])
+#define HH_UNPACK_K(raw, k0, k1) do { \
+    (k0) = (raw); \
+    (k1) = (float4)(0.0f); \
+} while (0)
+#endif
+#if HH_Q_BF
+#define HH_Q_RAW uint2
+#define HH_LD_Q(p, off) (((global const uint2 *restrict)(p))[(off) >> 2u])
+#define HH_UNPACK_Q(raw, q0, q1) do { \
+    (q0) = hhd_unpack_bf4((raw)); \
+    (q1) = (float4)(0.0f); \
+} while (0)
+#else
+#define HH_Q_RAW float4
+#define HH_LD_Q(p, off) (((global const float4 *restrict)(p))[(off) >> 2u])
+#define HH_UNPACK_Q(raw, q0, q1) do { \
+    (q0) = (raw); \
+    (q1) = (float4)(0.0f); \
+} while (0)
+#endif
+#endif
+
+#if HH_V_BF
+#define HH_V_RAW uint2
+#define HH_LD_V4(p, quad) (((global const uint2 *restrict)(p))[(quad)])
+#define HH_UNPACK_V4(raw) hhd_unpack_bf4((raw))
+#else
+#define HH_V_RAW float4
+#define HH_LD_V4(p, quad) (((global const float4 *restrict)(p))[(quad)])
+#define HH_UNPACK_V4(raw) (raw)
+#endif
+
+// Register-resident multi-HH delta recurrence over ragged sequence slots.
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(64, 1, 1)))
+__kernel void HH_ENTRY(
+#if !HH_COMMIT
+    global const void *restrict q,
+#endif
+    global const void *restrict k,
+    global const void *restrict v,
+    global const void *restrict decay,
+    global const void *restrict rate,
+    global const uint *restrict slots,
+    global const uint *restrict positions,
+    global float *restrict state,
+#if !HH_COMMIT
+    global void *restrict out,
+#endif
+    uint rows
+) {
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    uint gid = get_group_id(0);
+    uint tile = gid % HH_TILES;
+    uint sh = gid / HH_TILES;
+    uint s = sh / HH_HEADS;
+    uint h = sh % HH_HEADS;
+    uint j0 = tile * 16u + sg * 4u;
+    uint kh = h / HH_H_PER_KV;
+    uint i0 = lane * HH_IPER;
+    ulong st_base = ((ulong)s * (ulong)HH_HEADS + (ulong)h) * (ulong)HH_DK * (ulong)HH_WIDTH;
+    ulong st_q0 = (st_base + (ulong)i0 * (ulong)HH_WIDTH + (ulong)j0) >> 2u;
+    ulong st_step = (ulong)HH_WIDTH >> 2u;
+
+#if (HH_TIER == 0) && !HH_COMMIT
+    (void)rows;
+    if (s >= HH_SEQS) {
+        return;
+    }
+#if HH_COL_GUARD
+    if (j0 >= HH_WIDTH) {
+        return;
+    }
+#endif
+    uint sl0 = slots[0];
+    uint po0 = positions[0];
+    if (sl0 != s) {
+        return;
+    }
+    float d_raw = hhd_ld1_c(decay, (ulong)h, HH_D_BF);
+    HH_Q_RAW q_raw = HH_LD_Q(q, (ulong)kh * (ulong)HH_DK + (ulong)i0);
+#if HH_HH == 3
+    ulong kb0 = (ulong)kh * 3ul;
+    ulong vb0 = (ulong)h * 3ul;
+    HH_K_RAW kr0 = HH_LD_K(k, (kb0 + 0ul) * (ulong)HH_DK + (ulong)i0);
+    HH_K_RAW kr1 = HH_LD_K(k, (kb0 + 1ul) * (ulong)HH_DK + (ulong)i0);
+    HH_K_RAW kr2 = HH_LD_K(k, (kb0 + 2ul) * (ulong)HH_DK + (ulong)i0);
+    HH_V_RAW vr0 = HH_LD_V4(v, ((vb0 + 0ul) * (ulong)HH_WIDTH + (ulong)j0) >> 2u);
+    HH_V_RAW vr1 = HH_LD_V4(v, ((vb0 + 1ul) * (ulong)HH_WIDTH + (ulong)j0) >> 2u);
+    HH_V_RAW vr2 = HH_LD_V4(v, ((vb0 + 2ul) * (ulong)HH_WIDTH + (ulong)j0) >> 2u);
+    float rr0 = hhd_ld1_c(rate, vb0 + 0ul, HH_R_BF);
+    float rr1 = hhd_ld1_c(rate, vb0 + 1ul, HH_R_BF);
+    float rr2 = hhd_ld1_c(rate, vb0 + 2ul, HH_R_BF);
+#endif
+    float4 S[HH_IPER];
+    if (po0 == 0u) {
+        #pragma unroll
+        for (uint u = 0u; u < HH_IPER; u++) {
+            S[u] = (float4)(0.0f);
+        }
+    } else {
+        #pragma unroll
+        for (uint u = 0u; u < HH_IPER; u++) {
+            S[u] = ((global const float4 *restrict)state)[st_q0 + (ulong)u * st_step];
+        }
+    }
+    float fade = idl_fade(d_raw);
+    #pragma unroll
+    for (uint u = 0u; u < HH_IPER; u++) {
+        S[u] = idl_faded4(S[u], fade);
+    }
+#if HH_HH == 3
+    __attribute__((opencl_unroll_hint(1)))
+    for (uint m = 0u; m < 3u; m++) {
+        HH_K_RAW km = (m == 0u) ? kr0 : ((m == 1u) ? kr1 : kr2);
+        HH_V_RAW vm = (m == 0u) ? vr0 : ((m == 1u) ? vr1 : vr2);
+        float bm = (m == 0u) ? rr0 : ((m == 1u) ? rr1 : rr2);
+        float4 k0;
+        float4 k1;
+        HH_UNPACK_K(km, k0, k1);
+#if HH_K_NORM
+        hhd_norm_vec(&k0, &k1, HH_K_EPS, HH_K_RMS_BF, HH_K_SCALE, HH_K_SC_BF);
+#endif
+        hhd_apply_k(S, k0, k1, HH_UNPACK_V4(vm), bm);
+    }
+#else
+    __attribute__((opencl_unroll_hint(1)))
+    for (uint m = 0u; m < HH_HH; m++) {
+        ulong k_off = ((ulong)kh * (ulong)HH_HH + (ulong)m) * (ulong)HH_DK + (ulong)i0;
+        ulong v_quad = (((ulong)h * (ulong)HH_HH + (ulong)m) * (ulong)HH_WIDTH + (ulong)j0) >> 2u;
+        HH_K_RAW km = HH_LD_K(k, k_off);
+        HH_V_RAW vm = HH_LD_V4(v, v_quad);
+        float bm = hhd_ld1_c(rate, (ulong)h * (ulong)HH_HH + (ulong)m, HH_R_BF);
+        float4 k0;
+        float4 k1;
+        HH_UNPACK_K(km, k0, k1);
+#if HH_K_NORM
+        hhd_norm_vec(&k0, &k1, HH_K_EPS, HH_K_RMS_BF, HH_K_SCALE, HH_K_SC_BF);
+#endif
+        hhd_apply_k(S, k0, k1, HH_UNPACK_V4(vm), bm);
+    }
+#endif
+    float4 q0;
+    float4 q1;
+    HH_UNPACK_Q(q_raw, q0, q1);
+#if HH_Q_NORM
+    hhd_norm_vec(&q0, &q1, HH_Q_EPS, HH_Q_RMS_BF, HH_Q_SCALE, HH_Q_SC_BF);
+#endif
+    float4 last = hhd_read_q(S, q0, q1);
+    if (lane == 0u) {
+        ulong o_quad = ((ulong)h * (ulong)HH_WIDTH + (ulong)j0) >> 2u;
+        hhd_st4_o(out, o_quad, last);
+    }
+#if HH_KEEP_WRITE
+    {
+        #pragma unroll
+        for (uint u = 0u; u < HH_IPER; u++) {
+            ((global float4 *restrict)state)[st_q0 + (ulong)u * st_step] = S[u];
+        }
+    }
+#endif
+
+#else
+    // Dynamic batched SLM preload path with zero spills.
+    local uint sm_sl[64];
+    local uint sm_po[64];
+    local float sm_kq[HH_BATCH][HH_KQ_SLOTS][HH_DK];
+    local float sm_v[HH_BATCH][HH_HH][16];
+    local float sm_d[HH_BATCH];
+    local float sm_b[HH_BATCH][HH_HH];
+
+    if (s >= HH_SEQS || rows == 0u) {
+        return;
+    }
+
+    uint tid = get_local_id(0);
+#if HH_COL_GUARD
+    uint active_col = (j0 < HH_WIDTH) ? 1u : 0u;
+    uint vj_safe = min(tile * 16u + lane, HH_WIDTH - 1u);
+#else
+    uint active_col = 1u;
+    uint vj_safe = tile * 16u + lane;
+#endif
+    uint vj0 = sg * 4u;
+
+#if HH_TIER <= 2
+    uint r_ld = min(tid, rows - 1u);
+    sm_sl[tid] = slots[r_ld];
+    sm_po[tid] = positions[r_ld];
+    barrier(CLK_LOCAL_MEM_FENCE);
+#endif
+
+    float4 S[HH_IPER];
+    uint has_prev = 0u;
+    uint prev = 0u;
+#if !HH_COMMIT
+    float4 last = (float4)(0.0f);
+#endif
+#if HH_TIER >= 2
+    uint s_loaded = 0u;
+    uint scan_r = 0u;
+    uint chunk_base = 0xffffffffu;
+    (void)chunk_base;
+    __attribute__((opencl_unroll_hint(1)))
+    for (;;)
+#endif
+    {
+        uint mr0 = 0u;
+        uint mr1 = 0u;
+        uint mr2 = 0u;
+        uint mr3 = 0u;
+        uint mp0 = 0u;
+        uint mp1 = 0u;
+        uint mp2 = 0u;
+        uint mp3 = 0u;
+        uint mcnt = 0u;
+#if HH_TIER == 1
+        __attribute__((opencl_unroll_hint(1)))
+        for (uint i = 0u; i < rows; i++) {
+            if (sm_sl[i] == s) {
+                uint p_i = sm_po[i];
+                if (mcnt == 0u) { mr0 = i; mp0 = p_i; }
+                else if (mcnt == 1u) { mr1 = i; mp1 = p_i; }
+                else if (mcnt == 2u) { mr2 = i; mp2 = p_i; }
+                else { mr3 = i; mp3 = p_i; }
+                mcnt++;
+            }
+        }
+#elif HH_TIER == 2
+        __attribute__((opencl_unroll_hint(1)))
+        for (uint i = scan_r; i < rows; i++) {
+            if (sm_sl[i] == s) {
+                uint p_i = sm_po[i];
+                if (mcnt == 0u) { mr0 = i; mp0 = p_i; }
+                else if (mcnt == 1u) { mr1 = i; mp1 = p_i; }
+                else if (mcnt == 2u) { mr2 = i; mp2 = p_i; }
+                else { mr3 = i; mp3 = p_i; }
+                mcnt++;
+                if (mcnt == HH_BATCH) {
+                    scan_r = i + 1u;
+                    break;
+                }
+            }
+            if (i + 1u == rows) {
+                scan_r = rows;
+            }
+        }
+#else
+        __attribute__((opencl_unroll_hint(1)))
+        while (scan_r < rows && mcnt < HH_BATCH) {
+            uint base = scan_r & ~63u;
+            uint chunk = min(rows - base, 64u);
+            if (base != chunk_base) {
+                if (chunk_base != 0xffffffffu) {
+                    barrier(CLK_LOCAL_MEM_FENCE);
+                }
+                uint r_ld = base + min(tid, chunk - 1u);
+                sm_sl[tid] = slots[r_ld];
+                sm_po[tid] = positions[r_ld];
+                barrier(CLK_LOCAL_MEM_FENCE);
+                chunk_base = base;
+            }
+            uint i0_c = scan_r - base;
+            uint broke = 0u;
+            __attribute__((opencl_unroll_hint(1)))
+            for (uint i = i0_c; i < chunk; i++) {
+                if (sm_sl[i] == s) {
+                    uint r_i = base + i;
+                    uint p_i = sm_po[i];
+                    if (mcnt == 0u) { mr0 = r_i; mp0 = p_i; }
+                    else if (mcnt == 1u) { mr1 = r_i; mp1 = p_i; }
+                    else if (mcnt == 2u) { mr2 = r_i; mp2 = p_i; }
+                    else { mr3 = r_i; mp3 = p_i; }
+                    mcnt++;
+                    if (mcnt == HH_BATCH) {
+                        scan_r = r_i + 1u;
+                        broke = 1u;
+                        break;
+                    }
+                }
+            }
+            if (!broke) {
+                scan_r = base + chunk;
+            }
+        }
+#endif
+        if (mcnt == 0u) {
+#if HH_TIER >= 2
+            break;
+#else
+            return;
+#endif
+        }
+#if HH_TIER >= 2
+        if (s_loaded) {
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+#endif
+        // Four subgroups cooperatively preload and normalize batch inputs.
+        if (sg < mcnt) {
+            uint r = (sg == 0u) ? mr0 : ((sg == 1u) ? mr1 : ((sg == 2u) ? mr2 : mr3));
+            ulong row_h = (ulong)r * (ulong)HH_HEADS + (ulong)h;
+            ulong rkh = (ulong)r * (ulong)HH_KV_HEADS + (ulong)kh;
+            float d_raw = hhd_ld1_c(decay, row_h, HH_D_BF);
+#if (HH_HH == 3) && (HH_TIER == 1)
+#if !HH_COMMIT
+            HH_Q_RAW q_raw = HH_LD_Q(q, rkh * (ulong)HH_DK + (ulong)i0);
+#endif
+            ulong kb = rkh * 3ul;
+            ulong vb = row_h * 3ul;
+            HH_K_RAW kr0 = HH_LD_K(k, (kb + 0ul) * (ulong)HH_DK + (ulong)i0);
+            HH_K_RAW kr1 = HH_LD_K(k, (kb + 1ul) * (ulong)HH_DK + (ulong)i0);
+            HH_K_RAW kr2 = HH_LD_K(k, (kb + 2ul) * (ulong)HH_DK + (ulong)i0);
+            float vr0 = hhd_ld1_c(v, (vb + 0ul) * (ulong)HH_WIDTH + (ulong)vj_safe, HH_V_BF);
+            float vr1 = hhd_ld1_c(v, (vb + 1ul) * (ulong)HH_WIDTH + (ulong)vj_safe, HH_V_BF);
+            float vr2 = hhd_ld1_c(v, (vb + 2ul) * (ulong)HH_WIDTH + (ulong)vj_safe, HH_V_BF);
+            float rr0 = hhd_ld1_c(rate, vb + 0ul, HH_R_BF);
+            float rr1 = hhd_ld1_c(rate, vb + 1ul, HH_R_BF);
+            float rr2 = hhd_ld1_c(rate, vb + 2ul, HH_R_BF);
+            sm_v[sg][0][lane] = vr0;
+            sm_v[sg][1][lane] = vr1;
+            sm_v[sg][2][lane] = vr2;
+            if (lane == 0u) {
+                sm_b[sg][0] = rr0;
+                sm_b[sg][1] = rr1;
+                sm_b[sg][2] = rr2;
+                sm_d[sg] = idl_fade(d_raw);
+            }
+            __attribute__((opencl_unroll_hint(1)))
+            for (uint m = 0u; m < 3u; m++) {
+                HH_K_RAW km = (m == 0u) ? kr0 : ((m == 1u) ? kr1 : kr2);
+                float4 tmp0;
+                float4 tmp1;
+                HH_UNPACK_K(km, tmp0, tmp1);
+                sm_kq[sg][m][i0 + 0u] = tmp0.s0;
+                sm_kq[sg][m][i0 + 1u] = tmp0.s1;
+                sm_kq[sg][m][i0 + 2u] = tmp0.s2;
+                sm_kq[sg][m][i0 + 3u] = tmp0.s3;
+#if HH_DK128
+                sm_kq[sg][m][i0 + 4u] = tmp1.s0;
+                sm_kq[sg][m][i0 + 5u] = tmp1.s1;
+                sm_kq[sg][m][i0 + 6u] = tmp1.s2;
+                sm_kq[sg][m][i0 + 7u] = tmp1.s3;
+#endif
+            }
+#if !HH_COMMIT
+            float4 q0;
+            float4 q1;
+            HH_UNPACK_Q(q_raw, q0, q1);
+            sm_kq[sg][3][i0 + 0u] = q0.s0;
+            sm_kq[sg][3][i0 + 1u] = q0.s1;
+            sm_kq[sg][3][i0 + 2u] = q0.s2;
+            sm_kq[sg][3][i0 + 3u] = q0.s3;
+#if HH_DK128
+            sm_kq[sg][3][i0 + 4u] = q1.s0;
+            sm_kq[sg][3][i0 + 5u] = q1.s1;
+            sm_kq[sg][3][i0 + 6u] = q1.s2;
+            sm_kq[sg][3][i0 + 7u] = q1.s3;
+#endif
+#endif
+#else
+            if (lane == 0u) {
+                sm_d[sg] = idl_fade(d_raw);
+            }
+            __attribute__((opencl_unroll_hint(1)))
+            for (uint m = 0u; m < HH_HH; m++) {
+                ulong k_off = (rkh * (ulong)HH_HH + (ulong)m) * (ulong)HH_DK + (ulong)i0;
+                ulong v_off = (row_h * (ulong)HH_HH + (ulong)m) * (ulong)HH_WIDTH + (ulong)vj_safe;
+                HH_K_RAW km = HH_LD_K(k, k_off);
+                float vm = hhd_ld1_c(v, v_off, HH_V_BF);
+                float rm = hhd_ld1_c(rate, row_h * (ulong)HH_HH + (ulong)m, HH_R_BF);
+                float4 k0;
+                float4 k1;
+                HH_UNPACK_K(km, k0, k1);
+                sm_kq[sg][m][i0 + 0u] = k0.s0;
+                sm_kq[sg][m][i0 + 1u] = k0.s1;
+                sm_kq[sg][m][i0 + 2u] = k0.s2;
+                sm_kq[sg][m][i0 + 3u] = k0.s3;
+#if HH_DK128
+                sm_kq[sg][m][i0 + 4u] = k1.s0;
+                sm_kq[sg][m][i0 + 5u] = k1.s1;
+                sm_kq[sg][m][i0 + 6u] = k1.s2;
+                sm_kq[sg][m][i0 + 7u] = k1.s3;
+#endif
+                sm_v[sg][m][lane] = vm;
+                if (lane == 0u) {
+                    sm_b[sg][m] = rm;
+                }
+            }
+#if !HH_COMMIT
+            HH_Q_RAW q_raw = HH_LD_Q(q, rkh * (ulong)HH_DK + (ulong)i0);
+            float4 q0;
+            float4 q1;
+            HH_UNPACK_Q(q_raw, q0, q1);
+            sm_kq[sg][HH_HH][i0 + 0u] = q0.s0;
+            sm_kq[sg][HH_HH][i0 + 1u] = q0.s1;
+            sm_kq[sg][HH_HH][i0 + 2u] = q0.s2;
+            sm_kq[sg][HH_HH][i0 + 3u] = q0.s3;
+#if HH_DK128
+            sm_kq[sg][HH_HH][i0 + 4u] = q1.s0;
+            sm_kq[sg][HH_HH][i0 + 5u] = q1.s1;
+            sm_kq[sg][HH_HH][i0 + 6u] = q1.s2;
+            sm_kq[sg][HH_HH][i0 + 7u] = q1.s3;
+#endif
+#endif
+#endif
+#if HH_K_NORM || (HH_Q_NORM && !HH_COMMIT)
+#if HH_K_NORM
+            uint n_lo = 0u;
+#else
+            uint n_lo = HH_HH;
+#endif
+#if HH_Q_NORM && !HH_COMMIT
+            uint n_hi = HH_KQ_SLOTS;
+#else
+            uint n_hi = HH_HH;
+#endif
+            __attribute__((opencl_unroll_hint(1)))
+            for (uint m = n_lo; m < n_hi; m++) {
+                float4 a0 = (float4)(
+                    sm_kq[sg][m][i0 + 0u], sm_kq[sg][m][i0 + 1u],
+                    sm_kq[sg][m][i0 + 2u], sm_kq[sg][m][i0 + 3u]);
+#if HH_DK128
+                float4 a1 = (float4)(
+                    sm_kq[sg][m][i0 + 4u], sm_kq[sg][m][i0 + 5u],
+                    sm_kq[sg][m][i0 + 6u], sm_kq[sg][m][i0 + 7u]);
+#else
+                float4 a1 = (float4)(0.0f);
+#endif
+                uint is_q = (m == HH_HH) ? 1u : 0u;
+                float eps = is_q ? HH_Q_EPS : HH_K_EPS;
+                float sc = is_q ? HH_Q_SCALE : HH_K_SCALE;
+                uint rbf = is_q ? (uint)HH_Q_RMS_BF : (uint)HH_K_RMS_BF;
+                uint sbf = is_q ? (uint)HH_Q_SC_BF : (uint)HH_K_SC_BF;
+                hhd_norm_vec(&a0, &a1, eps, rbf, sc, sbf);
+                sm_kq[sg][m][i0 + 0u] = a0.s0;
+                sm_kq[sg][m][i0 + 1u] = a0.s1;
+                sm_kq[sg][m][i0 + 2u] = a0.s2;
+                sm_kq[sg][m][i0 + 3u] = a0.s3;
+#if HH_DK128
+                sm_kq[sg][m][i0 + 4u] = a1.s0;
+                sm_kq[sg][m][i0 + 5u] = a1.s1;
+                sm_kq[sg][m][i0 + 6u] = a1.s2;
+                sm_kq[sg][m][i0 + 7u] = a1.s3;
+#endif
+            }
+#endif
+        }
+
+        // Overlap initial state load with the preload barrier.
+#if HH_TIER >= 2
+            if (!s_loaded) {
+#endif
+                if (mp0 == 0u || !active_col) {
+                    #pragma unroll
+                    for (uint u = 0u; u < HH_IPER; u++) {
+                        S[u] = (float4)(0.0f);
+                    }
+                } else {
+                    #pragma unroll
+                    for (uint u = 0u; u < HH_IPER; u++) {
+                        S[u] = ((global const float4 *restrict)state)[st_q0 + (ulong)u * st_step];
+                    }
+                }
+#if HH_TIER >= 2
+                s_loaded = 1u;
+            }
+#endif
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // Recurrence loop reads preloaded batch from SLM only.
+        if (active_col) {
+            __attribute__((opencl_unroll_hint(1)))
+            for (uint b = 0u; b < mcnt; b++) {
+                uint r = (b == 0u) ? mr0 : ((b == 1u) ? mr1 : ((b == 2u) ? mr2 : mr3));
+                uint pos = (b == 0u) ? mp0 : ((b == 1u) ? mp1 : ((b == 2u) ? mp2 : mp3));
+#if !HH_COMMIT
+                ulong row_h = (ulong)r * (ulong)HH_HEADS + (ulong)h;
+                ulong o_quad = (row_h * (ulong)HH_WIDTH + (ulong)j0) >> 2u;
+#else
+                (void)r;
+#endif
+                if (has_prev && pos == prev) {
+#if !HH_COMMIT
+                    if (lane == 0u) {
+                        hhd_st4_o(out, o_quad, last);
+                    }
+#endif
+                    continue;
+                }
+                if (pos == 0u && has_prev) {
+                    #pragma unroll
+                    for (uint u = 0u; u < HH_IPER; u++) {
+                        S[u] = (float4)(0.0f);
+                    }
+                }
+                float fade = sm_d[b];
+                #pragma unroll
+                for (uint u = 0u; u < HH_IPER; u++) {
+                    S[u] = idl_faded4(S[u], fade);
+                }
+                __attribute__((opencl_unroll_hint(1)))
+                for (uint m = 0u; m < HH_HH; m++) {
+                    float4 k0 = (float4)(
+                        sm_kq[b][m][i0 + 0u], sm_kq[b][m][i0 + 1u],
+                        sm_kq[b][m][i0 + 2u], sm_kq[b][m][i0 + 3u]);
+#if HH_DK128
+                    float4 k1 = (float4)(
+                        sm_kq[b][m][i0 + 4u], sm_kq[b][m][i0 + 5u],
+                        sm_kq[b][m][i0 + 6u], sm_kq[b][m][i0 + 7u]);
+#else
+                    float4 k1 = (float4)(0.0f);
+#endif
+                    float4 vv = (float4)(
+                        sm_v[b][m][vj0 + 0u], sm_v[b][m][vj0 + 1u],
+                        sm_v[b][m][vj0 + 2u], sm_v[b][m][vj0 + 3u]);
+                    hhd_apply_k(S, k0, k1, vv, sm_b[b][m]);
+                }
+#if !HH_COMMIT
+                float4 q0 = (float4)(
+                    sm_kq[b][HH_HH][i0 + 0u], sm_kq[b][HH_HH][i0 + 1u],
+                    sm_kq[b][HH_HH][i0 + 2u], sm_kq[b][HH_HH][i0 + 3u]);
+#if HH_DK128
+                float4 q1 = (float4)(
+                    sm_kq[b][HH_HH][i0 + 4u], sm_kq[b][HH_HH][i0 + 5u],
+                    sm_kq[b][HH_HH][i0 + 6u], sm_kq[b][HH_HH][i0 + 7u]);
+#else
+                float4 q1 = (float4)(0.0f);
+#endif
+                last = hhd_read_q(S, q0, q1);
+                if (lane == 0u) {
+                    hhd_st4_o(out, o_quad, last);
+                }
+#endif
+                has_prev = 1u;
+                prev = pos;
+            }
+        }
+#if HH_TIER >= 2
+        if (mcnt < HH_BATCH || scan_r >= rows) {
+            break;
+        }
+#endif
+    }
+
+#if HH_KEEP_WRITE
+    {
+#if HH_TIER >= 2
+        if (s_loaded && active_col) {
+#else
+        if (active_col) {
+#endif
+            #pragma unroll
+            for (uint u = 0u; u < HH_IPER; u++) {
+                ((global float4 *restrict)state)[st_q0 + (ulong)u * st_step] = S[u];
+            }
+        }
+    }
+#endif
+#endif
+}
