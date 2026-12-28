@@ -82,6 +82,10 @@ impl Default for IpcMemHandle {
     }
 }
 
+/// Where a region starts, then its width, height and depth.
+#[repr(C)]
+pub(super) struct Region(pub [u32; 6]);
+
 type ResultCode = u32;
 type Destroy = unsafe extern "C" fn(Handle) -> ResultCode;
 type WaitList = *const Handle;
@@ -117,6 +121,7 @@ tessera_dl::library! {
         pub evict: unsafe extern "C" fn(Handle, Handle, *mut c_void, usize) -> ResultCode = "zeContextEvictMemory",
         pub page_size: unsafe extern "C" fn(Ctx, Handle, usize, *mut usize) -> ResultCode = "zeVirtualMemQueryPageSize",
         pub copy: unsafe extern "C" fn(Handle, *mut c_void, *const c_void, usize, Handle, u32, WaitList) -> ResultCode = "zeCommandListAppendMemoryCopy",
+        pub copy_region: unsafe extern "C" fn(Handle, *mut c_void, *const Region, u32, u32, *const c_void, *const Region, u32, u32, Handle, u32, WaitList) -> ResultCode = "zeCommandListAppendMemoryCopyRegion",
         pub fill: unsafe extern "C" fn(Handle, *mut c_void, *const c_void, usize, usize, Handle, u32, WaitList) -> ResultCode = "zeCommandListAppendMemoryFill",
         pub module_create: unsafe extern "C" fn(Handle, Handle, *const ModuleDesc, *mut Handle, *mut Handle) -> ResultCode = "zeModuleCreate",
         pub module_destroy: Destroy = "zeModuleDestroy",

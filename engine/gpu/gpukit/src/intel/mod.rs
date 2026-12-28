@@ -1,9 +1,15 @@
 //! Intel GPU backend. Level Zero and ocloc load at runtime.
 
+mod ahead;
+#[cfg(test)]
+mod ahead_test;
+mod cards;
+#[cfg(test)]
+mod cards_test;
 mod ocloc;
 mod ze;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{CString, c_void};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,59 +25,19 @@ use ze::{Api, Handle, Owned, check, enumerate};
 const INTEL_VENDOR: u32 = 0x8086;
 const NO_EVENT: Handle = Handle(null_mut());
 const IN_ORDER_LIST: u32 = 8;
-const STAMP_SLAB: usize = 4096;
 
 struct Capture {
     list: Handle,
     kernels: Vec<Kernel>,
+    /// The list needs barriers to order launches.
+    relaxed: bool,
+    concurrent: bool,
 }
 
 thread_local! {
+    static OVERLAP: Cell<bool> = const { Cell::new(false) };
+    static IN_TURN: Cell<bool> = const { Cell::new(false) };
     static CAPTURING: RefCell<Option<Capture>> = const { RefCell::new(None) };
-}
-
-struct StampSlab {
-    ptr: *mut u64,
-    used: usize,
-    api: &'static Api,
-    context: Arc<Owned>,
-}
-
-// Accesses serialize under the queue mutex.
-unsafe impl Send for StampSlab {}
-
-impl StampSlab {
-    fn alloc(api: &'static Api, context: &Arc<Owned>) -> Result<Self, Error> {
-        let mut ptr = null_mut();
-        check(
-            unsafe {
-                (api.alloc_host)(
-                    context.raw(),
-                    &ze::HostDesc::default(),
-                    STAMP_SLAB * size_of::<u64>(),
-                    8,
-                    &mut ptr,
-                )
-            },
-            "zeMemAllocHost",
-        )?;
-        Ok(Self {
-            ptr: ptr.cast(),
-            used: 0,
-            api,
-            context: context.clone(),
-        })
-    }
-
-    fn values(&self) -> &[u64] {
-        unsafe { std::slice::from_raw_parts(self.ptr, self.used) }
-    }
-}
-
-impl Drop for StampSlab {
-    fn drop(&mut self) {
-        unsafe { (self.api.free)(self.context.raw(), self.ptr.cast()) };
-    }
 }
 
 struct Queues {
@@ -79,7 +45,8 @@ struct Queues {
     lists: Option<[Owned; 2]>,
     pending: Vec<Kernel>,
     replayed: Vec<Arc<GraphData>>,
-    stamps: Vec<StampSlab>,
+    stamps: cards::Readings,
+    turns: ahead::Turns,
 }
 
 impl Queues {
@@ -97,6 +64,7 @@ impl Queues {
         )?;
         self.pending.clear();
         self.replayed.clear();
+        self.turns.clear();
         Ok(())
     }
 
@@ -107,17 +75,6 @@ impl Queues {
             self.lists = None;
         }
         Ok(())
-    }
-
-    fn stamp_slot(&mut self, api: &'static Api, context: &Arc<Owned>) -> Result<*mut u64, Error> {
-        let need = self.stamps.last().is_none_or(|s| s.used == STAMP_SLAB);
-        if need {
-            self.stamps.push(StampSlab::alloc(api, context)?);
-        }
-        let slab = self.stamps.last_mut().expect("slab allocated");
-        let dst = unsafe { slab.ptr.add(slab.used) };
-        slab.used += 1;
-        Ok(dst)
     }
 }
 
@@ -138,7 +95,7 @@ impl Drop for State {
     fn drop(&mut self) {
         let queues = self.queues.get_mut().unwrap_or_else(|e| e.into_inner());
         let _ = queues.wait(self.api);
-        queues.stamps.clear();
+        (queues.stamps, queues.turns) = Default::default();
         self.ipc_exports
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
@@ -305,7 +262,8 @@ impl Context {
             lists: Some([queue(2)?, queue(1)?]),
             pending: Vec::new(),
             replayed: Vec::new(),
-            stamps: Vec::new(),
+            stamps: cards::Readings::default(),
+            turns: ahead::Turns::default(),
         });
         Ok(Self(Arc::new(State {
             queues,
@@ -337,16 +295,39 @@ impl Context {
         if size == 0 {
             return Ok(());
         }
-        let api = self.0.api;
         let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
-        let list = if host {
+        if host {
             self.wait_queues(&mut queues)?;
-            queues.list(true)?
-        } else {
-            active_list(&queues)?
-        };
+            return self.copy(queues.list(true)?, dst, src, size);
+        }
+        let list = active_list(&queues)?;
+        self.copy(list, dst, src, size)?;
+        append_barrier(self.0.api, false)
+    }
+
+    /// Copies `(to, from, bytes)` spans in one go, then waits.
+    fn transfer_all(
+        &self,
+        spans: impl Iterator<Item = (*mut c_void, *const c_void, usize)>,
+    ) -> Result<(), Error> {
+        let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let list = queues.list(false)?;
+        let mut spans = spans.filter(|s| s.2 > 0);
+        let sent = spans.try_for_each(|(dst, src, size)| self.copy(list, dst, src, size));
+        // Copies before a failed one still use the caller's memory.
+        let waited = self.wait_queues(&mut queues);
+        sent.and(waited)
+    }
+
+    fn copy(
+        &self,
+        list: Handle,
+        dst: *mut c_void,
+        src: *const c_void,
+        size: usize,
+    ) -> Result<(), Error> {
         check(
-            unsafe { (api.copy)(list, dst, src, size, NO_EVENT, 0, null()) },
+            unsafe { (self.0.api.copy)(list, dst, src, size, NO_EVENT, 0, null()) },
             "zeCommandListAppendMemoryCopy",
         )
     }
@@ -436,6 +417,24 @@ fn active_list(queues: &Queues) -> Result<Handle, Error> {
     })
 }
 
+/// Orders later commands of a relaxed capture behind earlier ones.
+fn append_barrier(api: &Api, concurrent: bool) -> Result<(), Error> {
+    let list = CAPTURING.with(|c| {
+        let slot = c.borrow();
+        let relaxed = slot.as_ref().filter(|cap| cap.relaxed);
+        relaxed
+            .filter(|cap| concurrent || !cap.concurrent)
+            .map(|cap| cap.list)
+    });
+    let Some(list) = list else {
+        return Ok(());
+    };
+    check(
+        unsafe { (api.barrier)(list, NO_EVENT, 0, null()) },
+        "zeCommandListAppendBarrier",
+    )
+}
+
 struct CaptureGuard;
 
 impl Drop for CaptureGuard {
@@ -503,6 +502,9 @@ impl Device for Context {
     }
 
     fn upload(&self, ptr: u64, bytes: &[u8]) -> Result<(), Error> {
+        if self.uploads_ordered() && !bytes.is_empty() {
+            return self.upload_in_turn(ptr, bytes);
+        }
         self.transfer(ptr as *mut c_void, bytes.as_ptr().cast(), bytes.len(), true)
     }
 
@@ -516,53 +518,17 @@ impl Device for Context {
     }
 
     fn upload_batch(&self, spans: &[(u64, &[u8])]) -> Result<(), Error> {
-        let api = self.0.api;
-        let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
-        for &(ptr, bytes) in spans {
-            if bytes.is_empty() {
-                continue;
-            }
-            check(
-                unsafe {
-                    (api.copy)(
-                        queues.list(false)?,
-                        ptr as *mut c_void,
-                        bytes.as_ptr().cast(),
-                        bytes.len(),
-                        NO_EVENT,
-                        0,
-                        null(),
-                    )
-                },
-                "zeCommandListAppendMemoryCopy",
-            )?;
-        }
-        self.wait_queues(&mut queues)
+        self.transfer_all(spans.iter().map(|(to, bytes)| {
+            let from = bytes.as_ptr().cast();
+            (*to as *mut c_void, from, bytes.len())
+        }))
     }
 
     fn download_batch(&self, spans: &mut [(u64, &mut [u8])]) -> Result<(), Error> {
-        let api = self.0.api;
-        let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
-        for (ptr, bytes) in spans {
-            if bytes.is_empty() {
-                continue;
-            }
-            check(
-                unsafe {
-                    (api.copy)(
-                        queues.list(false)?,
-                        bytes.as_mut_ptr().cast(),
-                        *ptr as *const c_void,
-                        bytes.len(),
-                        NO_EVENT,
-                        0,
-                        null(),
-                    )
-                },
-                "zeCommandListAppendMemoryCopy",
-            )?;
-        }
-        self.wait_queues(&mut queues)
+        self.transfer_all(spans.iter_mut().map(|(from, bytes)| {
+            let to = bytes.as_mut_ptr().cast();
+            (to, *from as *const c_void, bytes.len())
+        }))
     }
 
     fn copy_d2d(&self, dst: u64, src: u64, size: usize) -> Result<(), Error> {
@@ -572,27 +538,22 @@ impl Device for Context {
         self.transfer(dst as *mut c_void, src as *const c_void, size, false)
     }
 
+    fn copy_d2d_batch(&self, spans: &[(u64, u64, usize)]) -> Result<(), Error> {
+        Context::copy_d2d_batch(self, spans)
+    }
+
     fn zero(&self, ptr: u64, size: usize) -> Result<(), Error> {
         if size == 0 {
             return Ok(());
         }
         let queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
         let list = active_list(&queues)?;
+        let (to, none) = (ptr as *mut c_void, (&0u8 as *const u8).cast());
         check(
-            unsafe {
-                (self.0.api.fill)(
-                    list,
-                    ptr as *mut c_void,
-                    (&0u8 as *const u8).cast(),
-                    1,
-                    size,
-                    NO_EVENT,
-                    0,
-                    null(),
-                )
-            },
+            unsafe { (self.0.api.fill)(list, to, none, 1, size, NO_EVENT, 0, null()) },
             "zeCommandListAppendMemoryFill",
-        )
+        )?;
+        append_barrier(self.0.api, false)
     }
 
     fn compile(&self, source: &str, entry: &str) -> Result<Kernel, Error> {
@@ -600,7 +561,8 @@ impl Device for Context {
     }
 
     fn image_cached(&self, source: &str, _entry: &str) -> bool {
-        let Some(id) = ocloc::compiler().ok().and_then(ocloc::Compiler::identity) else {
+        let compiler = ocloc::compiler().ok();
+        let Some(id) = compiler.and_then(|c| c.identity(&self.0.platform.arch)) else {
             return false;
         };
         cache::current()
@@ -611,7 +573,7 @@ impl Device for Context {
     fn compile_with(&self, source: &str, entry: &str, flags: &[&str]) -> Result<Kernel, Error> {
         let compiler = ocloc::compiler()?;
         let compile = |opts: &[&str]| compiler.spirv(&self.0.platform.arch, source, opts);
-        let image = match compiler.identity() {
+        let image = match compiler.identity(&self.0.platform.arch) {
             Some(id) => cache::current().without_flags().load_or(
                 self.cache_key(id, source, flags),
                 "spv",
@@ -640,13 +602,10 @@ impl Device for Context {
     }
 
     fn stamp(&self) -> Result<bool, Error> {
-        let state = &self.0;
+        let state = &*self.0;
         let mut queues = state.queues.lock().unwrap_or_else(|e| e.into_inner());
-        let dst = queues.stamp_slot(state.api, &state.context)?;
-        check(
-            unsafe { (state.api.write_stamp)(queues.list(false)?, dst, NO_EVENT, 0, null()) },
-            "zeCommandListAppendWriteGlobalTimestamp",
-        )?;
+        let list = queues.list(false)?;
+        queues.stamps.add(&cards::Listed { state, list })?;
         Ok(true)
     }
 
@@ -654,22 +613,11 @@ impl Device for Context {
         let state = &self.0;
         let mut queues = state.queues.lock().unwrap_or_else(|e| e.into_inner());
         self.wait_queues(&mut queues)?;
-        let mut out = Vec::new();
-        let mut prev: Option<u64> = None;
-        for slab in &queues.stamps {
-            for &tick in slab.values() {
-                if let Some(last) = prev {
-                    let delta = tick.wrapping_sub(last) & state.timer_mask;
-                    out.push(delta as f64 / state.timer_hz);
-                }
-                prev = Some(tick);
-            }
-        }
-        queues.stamps.truncate(1);
-        if let Some(first) = queues.stamps.first_mut() {
-            first.used = 0;
-        }
-        Ok(out)
+        let read = queues.stamps.take();
+        let gaps = read
+            .windows(2)
+            .map(|w| w[1].wrapping_sub(w[0]) & state.timer_mask);
+        Ok(gaps.map(|ticks| ticks as f64 / state.timer_hz).collect())
     }
 
     fn ticks(&self) -> f64 {
@@ -783,11 +731,48 @@ impl Device for Context {
         CAPTURING.with(|c| c.borrow().is_some())
     }
 
+    fn overlap_captures(&self, on: bool) {
+        OVERLAP.with(|o| o.set(on));
+    }
+
+    fn order_uploads(&self, on: bool) {
+        IN_TURN.with(|t| t.set(on));
+    }
+
+    fn uploads_ordered(&self) -> bool {
+        IN_TURN.with(Cell::get) && !self.capturing()
+    }
+
+    fn mark(&self) -> Result<u64, Error> {
+        self.mark_work()
+    }
+
+    fn reach(&self, mark: u64) -> Result<(), Error> {
+        self.reach_mark(mark)
+    }
+
+    fn has_barriers(&self) -> bool {
+        CAPTURING.with(|c| c.borrow().as_ref().is_some_and(|cap| cap.relaxed))
+    }
+
+    fn set_concurrent(&self, on: bool) {
+        CAPTURING.with(|c| {
+            if let Some(cap) = c.borrow_mut().as_mut() {
+                cap.concurrent = on;
+            }
+        });
+    }
+
+    fn barrier(&self) -> Result<(), Error> {
+        append_barrier(self.0.api, true)
+    }
+
     fn capture<E: From<Error>>(&self, record: impl FnOnce() -> Result<(), E>) -> Result<Graph, E> {
         let state = &self.0;
+        let relaxed = OVERLAP.with(Cell::get);
         let desc = ze::ListDesc {
             ordinal: state.group,
-            flags: IN_ORDER_LIST,
+            flags: if relaxed { 0 } else { IN_ORDER_LIST },
             ..Default::default()
         };
         let list = Owned::create(
@@ -801,6 +786,8 @@ impl Device for Context {
             *c.borrow_mut() = Some(Capture {
                 list: list.raw(),
                 kernels: Vec::new(),
+                relaxed,
+                concurrent: false,
             });
         });
         let _guard = CaptureGuard;
@@ -823,11 +810,17 @@ impl Device for Context {
         let api = self.0.api;
         let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
         // Level Zero forbids concurrent re-submission of the same list.
-        if queues.replayed.iter().any(|g| Arc::ptr_eq(g, &graph.0)) {
-            self.wait_queues(&mut queues)?;
+        let mut sent = queues.replayed.iter();
+        let last = sent.rposition(|g| Arc::ptr_eq(g, &graph.0));
+        match last.map(|at| queues.turns.behind(at)) {
+            Some(Some(mark)) => self.wait_mark(&mut queues, mark)?,
+            Some(None) => self.wait_queues(&mut queues)?,
+            None => {}
         }
         let work = queues.list(false)?;
         let handle = graph.0.list.raw();
+        // The card may run it although a later call fails.
+        queues.replayed.push(Arc::clone(&graph.0));
         check(
             unsafe { (api.barrier)(work, NO_EVENT, 0, null()) },
             "zeCommandListAppendBarrier",
@@ -840,7 +833,6 @@ impl Device for Context {
             unsafe { (api.barrier)(work, NO_EVENT, 0, null()) },
             "zeCommandListAppendBarrier",
         )?;
-        queues.replayed.push(Arc::clone(&graph.0));
         Ok(())
     }
 }
@@ -894,6 +886,7 @@ impl Launch for Context {
             unsafe { (api.launch)(list, k, &[grid.0, grid.1, grid.2], NO_EVENT, 0, null()) },
             "zeCommandListAppendLaunchKernel",
         )?;
+        append_barrier(api, false)?;
         let captured = CAPTURING.with(|c| {
             let mut slot = c.borrow_mut();
             if let Some(cap) = slot.as_mut() {

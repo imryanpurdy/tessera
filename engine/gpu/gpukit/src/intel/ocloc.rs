@@ -2,8 +2,10 @@
 
 use crate::Error;
 use std::ffi::{CStr, CString, c_char, c_int};
+use std::fmt::Write as _;
 use std::ptr::{null, null_mut};
 use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 type Invoke = unsafe extern "C" fn(
     u32,
@@ -83,6 +85,23 @@ impl Drop for Outputs {
     }
 }
 
+/// Path, size and time of the front-end libraries in `maps`.
+fn front_end(maps: &str) -> Option<String> {
+    let paths = maps.lines().filter_map(|l| Some(&l[l.find('/')?..]));
+    let mut paths: Vec<&str> = paths
+        .filter(|p| p.contains("/libigdfcl.") || p.contains("/libopencl-clang."))
+        .collect();
+    paths.sort_unstable();
+    paths.dedup();
+    let mut out = String::new();
+    for path in paths {
+        let file = std::fs::metadata(path).ok()?;
+        let time = file.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+        let _ = write!(out, "{path}:{}:{};", file.len(), time.as_nanos());
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 impl Compiler {
     fn run(&self, args: &[&CStr], source: Option<(&CStr, &CStr)>) -> (c_int, Outputs) {
         static COMPILE: Mutex<()> = Mutex::new(());
@@ -125,7 +144,8 @@ impl Compiler {
         (code, outputs)
     }
 
-    pub fn identity(&self) -> Option<&str> {
+    /// The compiler's version, which cached images are kept by.
+    pub fn identity(&self, target: &str) -> Option<&str> {
         static ID: OnceLock<Option<String>> = OnceLock::new();
         ID.get_or_init(|| {
             let mut version = Vec::new();
@@ -136,10 +156,18 @@ impl Compiler {
                     .ok()?
                     .trim_end_matches('\0')
                     .trim();
-                if code != 0 || value.is_empty() {
+                if code != 0 {
                     return None;
                 }
-                version.push(value.to_string());
+                version.push(match value {
+                    // Distribution packages build IGC without a revision.
+                    "" if key == c"IGC_REVISION" => {
+                        self.spirv(target, "kernel void probe() {}", &[]).ok()?;
+                        front_end(&std::fs::read_to_string("/proc/self/maps").ok()?)?
+                    }
+                    "" => return None,
+                    _ => value.to_string(),
+                });
             }
             Some(version.join("/"))
         })

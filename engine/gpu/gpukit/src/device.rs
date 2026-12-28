@@ -106,6 +106,12 @@ pub trait Device: Clone + Send + Sync + 'static {
         self.download(src, &mut tmp)?;
         self.upload(dst, &tmp)
     }
+    /// Copies `(dst, src, size)` device spans in one submission.
+    fn copy_d2d_batch(&self, spans: &[(u64, u64, usize)]) -> Result<(), Error> {
+        spans
+            .iter()
+            .try_for_each(|&(d, s, n)| self.copy_d2d(d, s, n))
+    }
     fn compile(&self, source: &str, entry: &str) -> Result<Self::Kernel, Error>;
     /// Whether `compile` would load a stored image.
     fn image_cached(&self, _source: &str, _entry: &str) -> bool {
@@ -318,6 +324,27 @@ pub trait Device: Clone + Send + Sync + 'static {
     /// Whether this device supports concurrent encoding with explicit barriers.
     fn has_barriers(&self) -> bool {
         false
+    }
+
+    /// Lets this thread's next captures overlap independent launches.
+    fn overlap_captures(&self, _on: bool) {}
+
+    /// Lets this thread's uploads take turns behind queued work.
+    fn order_uploads(&self, _on: bool) {}
+
+    /// Whether they do. Queued replays keep their graph then.
+    fn uploads_ordered(&self) -> bool {
+        false
+    }
+
+    /// Marks this point of the queued work, or waits here.
+    fn mark(&self) -> Result<u64, Error> {
+        self.finish().map(|_| 0)
+    }
+
+    /// Waits for the work before `mark`, not behind it.
+    fn reach(&self, _mark: u64) -> Result<(), Error> {
+        Ok(())
     }
 
     /// Toggles concurrent launch mode on this thread's open encoder.
