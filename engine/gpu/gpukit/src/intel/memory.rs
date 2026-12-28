@@ -21,7 +21,8 @@ impl Memory {
     /// The first address of the allocation around `size` bytes.
     fn home(&self, at: u64, size: usize) -> Option<u64> {
         let (&first, &bytes) = self.sizes.range(..=at).next_back()?;
-        (at.checked_add(size as u64)? <= first.checked_add(bytes)?).then_some(first)
+        // From the start, as a buffer can end at 2^64.
+        ((at - first).checked_add(size as u64)? <= bytes).then_some(first)
     }
 
     /// Whether these bytes end within 4 GiB of their buffer.

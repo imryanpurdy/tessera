@@ -14,4 +14,7 @@ fn far_places_are_known() {
     assert!(!memory.near(at - 64, 64) && !memory.near(at + (10 << 30) - 4, 8));
     memory.remove(at);
     assert!(!memory.near(at, 64));
+    // This one ends at 2^64.
+    memory.add(!0 << 23, 1 << 23);
+    assert!(memory.near(!63, 64) && memory.near(!0 << 23, 1 << 23) && !memory.near(!63, 65));
 }
