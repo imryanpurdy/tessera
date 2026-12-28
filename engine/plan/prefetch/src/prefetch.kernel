@@ -1,0 +1,48 @@
+// Reads weights into the shared cache at a walk.
+
+// Compiler option for the shared cache alone.
+#define SHARED_ONLY 2
+#define PIECE 1024u
+
+uint __builtin_IB_lsc_load_global_uint(global const uint *, int, int);
+ulong __attribute__((overloadable)) intel_get_cycle_counter(void);
+
+static inline uint ticks(void) {
+    return (uint)intel_get_cycle_counter();
+}
+
+// A thread asks for sixteen lines, waits, goes on.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void intel_prefetch(
+    global const uchar *w0, uint n0,
+    global const uchar *w1, uint n1,
+    global const uchar *w2, uint n2,
+    global const uchar *w3, uint n3,
+    uint cycles) {
+    // A volatile store keeps the loads.
+    local volatile uint kept[16];
+    uint began = ticks();
+    uint lane = get_sub_group_local_id();
+    uint threads = (uint)get_num_groups(0);
+    uint all = n0 + n1 + n2 + n3;
+    uint seen = 0u;
+    for (uint i = (uint)get_group_id(0); i < all && ticks() - began < cycles; i += threads) {
+        uint piece = i;
+        global const uchar *w = w0;
+        if (piece >= n0) {
+            piece -= n0;
+            w = w1;
+            if (piece >= n1) {
+                piece -= n1;
+                w = w2;
+                if (piece >= n2) {
+                    piece -= n2;
+                    w = w3;
+                }
+            }
+        }
+        global const uchar *at = w + (ulong)piece * PIECE + lane * 64u;
+        seen ^= __builtin_IB_lsc_load_global_uint((global const uint *)at, 0, SHARED_ONLY);
+    }
+    kept[lane] = seen;
+}

@@ -272,7 +272,7 @@ layers = [
     ["engine/plan/sim/", "engine/plan/kernel-macro/"],
     ["engine/plan/codegen/"],
     ["engine/plan/steps/", "engine/plan/registry/"],
-    ["engine/plan/lower/", "engine/plan/comm/", "engine/plan/host/"],
+    ["engine/plan/lower/", "engine/plan/comm/", "engine/plan/host/", "engine/plan/prefetch/"],
     ["engine/plan/jit/", "engine/plan/profile/"],
     ["engine/plan/run/"],
     ["engine/plan/run-device/"],
