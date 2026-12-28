@@ -1,0 +1,26 @@
+[package]
+name = "tessera-intel-kernels"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Intel Xe2 wide-residual, routing, and activation lowering rules"
+
+[features]
+testutil = ["dep:tessera-gpukit", "dep:tessera-testkit"]
+
+[dependencies]
+tessera-device = { workspace = true }
+tessera-gpukit = { workspace = true, optional = true }
+tessera-graph = { workspace = true }
+tessera-kernels = { workspace = true }
+tessera-lower = { workspace = true }
+tessera-testkit = { workspace = true, optional = true }
+
+[dev-dependencies]
+tessera-gpukit = { workspace = true }
+tessera-intel-kernels = { path = ".", features = ["testutil"] }
+tessera-interp = { workspace = true }
+tessera-rules = { workspace = true }
+tessera-run-device = { workspace = true }
+tessera-testkit = { workspace = true }

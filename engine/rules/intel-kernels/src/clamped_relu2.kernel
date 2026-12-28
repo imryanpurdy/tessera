@@ -1,0 +1,60 @@
+// Vectorized tanh-clamped squared-ReLU activation for Intel Xe2.
+
+#ifndef INTEL_KERNELS_CLAMPED_RELU2
+#define INTEL_KERNELS_CLAMPED_RELU2
+
+#define CR2_THREADS 256u
+#define CR2_MAX_GX 65535u
+
+#ifdef IK_X_BF16
+#define CR2_IN global const ushort *
+#define CR2_LD1(p, i) ik_ld1_bf16((p), (i))
+#define CR2_LD4(p, q) ik_ld4_bf16((p), (q))
+#else
+#define CR2_IN global const float *
+#define CR2_LD1(p, i) ik_ld1_f32((p), (i))
+#define CR2_LD4(p, q) ik_ld4_f32((p), (q))
+#endif
+
+#ifdef IK_Y_BF16
+#define CR2_OUT global ushort *
+#define CR2_ST1(p, i, v) ik_st1_bf16((p), (i), (v))
+#define CR2_ST4(p, q, v) ik_st4_bf16((p), (q), (v))
+#else
+#define CR2_OUT global float *
+#define CR2_ST1(p, i, v) ik_st1_f32((p), (i), (v))
+#define CR2_ST4(p, q, v) ik_st4_f32((p), (q), (v))
+#endif
+
+// Elementwise vectorized clamped squared ReLU with safe scalar tail.
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(CR2_THREADS, 1, 1)))
+kernel void intel_clamped_relu2(
+    CR2_IN x,
+    CR2_OUT y,
+    uint len,
+    uint cap_bits) {
+    uint g = get_group_id(1) * CR2_MAX_GX + get_group_id(0);
+    uint q = g * CR2_THREADS + get_local_id(0);
+    ulong base = (ulong)q * 4ul;
+    if (base >= (ulong)len) {
+        return;
+    }
+    float cap = as_float(cap_bits);
+    float inv_cap = 1.0f / cap;
+    if (base + 4ul <= (ulong)len) {
+        float4 v = CR2_LD4(x, (ulong)q);
+        float4 o = (float4)(
+            ik_clamped_relu2(v.s0, cap, inv_cap),
+            ik_clamped_relu2(v.s1, cap, inv_cap),
+            ik_clamped_relu2(v.s2, cap, inv_cap),
+            ik_clamped_relu2(v.s3, cap, inv_cap));
+        CR2_ST4(y, (ulong)q, o);
+    } else {
+        for (ulong i = base; i < (ulong)len; i++) {
+            CR2_ST1(y, i, ik_clamped_relu2(CR2_LD1(x, i), cap, inv_cap));
+        }
+    }
+}
+
+#endif

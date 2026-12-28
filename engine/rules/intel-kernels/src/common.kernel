@@ -1,0 +1,72 @@
+// Shared Intel Xe2 OpenCL helpers for auxiliary kernels.
+
+#ifndef INTEL_KERNELS_COMMON
+#define INTEL_KERNELS_COMMON
+
+#pragma OPENCL FP_CONTRACT OFF
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
+
+// Round-to-nearest-even conversion from FP32 to BF16 bits.
+static inline ushort ik_f2bf(float x) {
+    uint bits = as_uint(x);
+    uint bias = 0x7fffu + ((bits >> 16u) & 1u);
+    return (ushort)((bits + bias) >> 16u);
+}
+
+// Widens BF16 bits to FP32.
+static inline float ik_bf2f(ushort h) {
+    return as_float((uint)h << 16u);
+}
+
+// Scalar logistic sigmoid in FP32.
+static inline float ik_sigmoid(float x) {
+    return 1.0f / (1.0f + exp(-x));
+}
+
+// Scalar load helpers for F32 and BF16 global buffers.
+static inline float ik_ld1_f32(global const float *p, ulong idx) {
+    return p[idx];
+}
+
+static inline float ik_ld1_bf16(global const ushort *p, ulong idx) {
+    return ik_bf2f(p[idx]);
+}
+
+// Vectorized float4 load helpers for F32 and BF16 buffers.
+static inline float4 ik_ld4_f32(global const float *p, ulong quad) {
+    return vload4((size_t)quad, p);
+}
+
+static inline float4 ik_ld4_bf16(global const ushort *p, ulong quad) {
+    ushort4 h = vload4((size_t)quad, p);
+    return (float4)(ik_bf2f(h.s0), ik_bf2f(h.s1), ik_bf2f(h.s2), ik_bf2f(h.s3));
+}
+
+// Scalar store helpers for F32 and BF16 global buffers.
+static inline void ik_st1_f32(global float *p, ulong idx, float v) {
+    p[idx] = v;
+}
+
+static inline void ik_st1_bf16(global ushort *p, ulong idx, float v) {
+    p[idx] = ik_f2bf(v);
+}
+
+// Vectorized float4 store helpers for F32 and BF16 buffers.
+static inline void ik_st4_f32(global float *p, ulong quad, float4 v) {
+    vstore4(v, (size_t)quad, p);
+}
+
+static inline void ik_st4_bf16(global ushort *p, ulong quad, float4 v) {
+    ushort4 h = (ushort4)(ik_f2bf(v.s0), ik_f2bf(v.s1), ik_f2bf(v.s2), ik_f2bf(v.s3));
+    vstore4(h, (size_t)quad, p);
+}
+
+// Tanh-clamped squared ReLU activation in FP32.
+static inline float ik_clamped_relu2(float x, float cap, float inv_cap) {
+    float s = cap * tanh(x * inv_cap);
+    float r = fmax(s, 0.0f);
+    return r * r;
+}
+
+#endif

@@ -1,0 +1,261 @@
+// Intel Xe2 SIMD16 fused full-row RMSNorm and trailing slice kernel.
+
+#ifndef INTEL_KERNELS_NORM_SLICE
+#define INTEL_KERNELS_NORM_SLICE
+
+#pragma OPENCL FP_CONTRACT OFF
+
+static inline float4 ns_ld4_bf(global const ushort *p, ulong q) {
+    ushort4 h = ((global const ushort4 *)p)[q];
+    return (float4)(ik_bf2f(h.s0), ik_bf2f(h.s1), ik_bf2f(h.s2), ik_bf2f(h.s3));
+}
+
+static inline void ns_st4_bf(global ushort *p, ulong q, float4 v) {
+    ((global ushort4 *)p)[q] = (ushort4)(
+        ik_f2bf(v.s0), ik_f2bf(v.s1), ik_f2bf(v.s2), ik_f2bf(v.s3));
+}
+
+#ifdef NS_X_BF16
+#define NS_ENTRY intel_norm_slice_bf16
+#define NS_X_PTR global const ushort *
+static inline float4 ns_ld4_x(global const ushort *p, ulong q) {
+    return ns_ld4_bf(p, q);
+}
+#else
+#define NS_ENTRY intel_norm_slice_f32
+#define NS_X_PTR global const float *
+static inline float4 ns_ld4_x(global const float *p, ulong q) {
+    return ik_ld4_f32(p, q);
+}
+#endif
+
+static inline float ns_abs(float v) {
+    return as_float(as_uint(v) & 0x7fffffffu);
+}
+
+static inline uint ns_finite(float v) {
+    return ((as_uint(v) & 0x7f800000u) != 0x7f800000u) ? 1u : 0u;
+}
+
+static inline float4 ns_round4_bf16(float4 v) {
+    return (float4)(
+        ik_bf2f(ik_f2bf(v.s0)),
+        ik_bf2f(ik_f2bf(v.s1)),
+        ik_bf2f(ik_f2bf(v.s2)),
+        ik_bf2f(ik_f2bf(v.s3)));
+}
+
+static inline float4 ns_ld4_w(global const void *w, ulong q, uint w_bf) {
+    if (w_bf) {
+        return ns_ld4_bf((global const ushort *)w, q);
+    }
+    return ik_ld4_f32((global const float *)w, q);
+}
+
+static inline float ns_acc4_ss(float ss, float4 v) {
+    ss = fma(v.s0, v.s0, ss);
+    ss = fma(v.s1, v.s1, ss);
+    ss = fma(v.s2, v.s2, ss);
+    return fma(v.s3, v.s3, ss);
+}
+
+static inline float ns_acc4_mx(float mx, float4 v) {
+    float m0 = fmax(ns_abs(v.s0), ns_abs(v.s1));
+    float m1 = fmax(ns_abs(v.s2), ns_abs(v.s3));
+    return fmax(mx, fmax(m0, m1));
+}
+
+static inline void ns_finish_st(
+    float4 xv,
+    float4 gv,
+    float inv,
+    global void *y,
+    ulong yq,
+    uint has_w,
+    uint mid_bf,
+    uint y_bf,
+    uint norm_bf) {
+    float4 v = xv * inv;
+    if (mid_bf) {
+        v = ns_round4_bf16(v);
+    }
+    if (has_w) {
+        v = v * gv;
+    }
+    if (y_bf) {
+        ns_st4_bf((global ushort *)y, yq, v);
+    } else {
+        if (norm_bf) {
+            v = ns_round4_bf16(v);
+        }
+        ik_st4_f32((global float *)y, yq, v);
+    }
+}
+
+static inline float ns_reduce_inv(
+    NS_X_PTR x,
+    ulong x_qbase,
+    uint tid,
+    uint sg,
+    uint lane,
+    uint width,
+    uint quads,
+    float eps,
+    float ss,
+    float mx,
+    local float *sm) {
+    float sg_ss = sub_group_reduce_add(ss);
+    float sg_mx = sub_group_reduce_max(mx);
+    if (lane == 0u) {
+        sm[sg] = sg_ss;
+        sm[4u + sg] = sg_mx;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float total_ss = (sm[0] + sm[1]) + (sm[2] + sm[3]);
+    float total_mx = fmax(fmax(sm[4], sm[5]), fmax(sm[6], sm[7]));
+    if (total_mx > 0.0f && (!ns_finite(total_ss) || total_ss == 0.0f)) {
+        float inv_mx = 1.0f / total_mx;
+        float rs = 0.0f;
+        for (uint q = tid; q < quads; q += 64u) {
+            float4 v = ns_ld4_x(x, x_qbase + (ulong)q) * inv_mx;
+            rs = ns_acc4_ss(rs, v);
+        }
+        float sg_rs = sub_group_reduce_add(rs);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lane == 0u) {
+            sm[sg] = sg_rs;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float total_rs = (sm[0] + sm[1]) + (sm[2] + sm[3]);
+        float mean_rs = total_rs / (float)width;
+        float eps_s = (eps * inv_mx) * inv_mx;
+        return ns_finite(eps_s) ? (rsqrt(mean_rs + eps_s) * inv_mx) : rsqrt(eps);
+    }
+    return rsqrt(total_ss / (float)width + eps);
+}
+
+// One 64-thread workgroup per row ensures bit-exact batch invariance.
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(64, 1, 1)))
+kernel void NS_ENTRY(
+    NS_X_PTR x,
+    global const void *w,
+    global void *y,
+    uint rows) {
+    const uint width = NS_WIDTH;
+    const uint start = NS_START;
+    const uint out_len = NS_OUT_LEN;
+    const float eps = as_float((uint)NS_EPS_BITS);
+    const uint flags = NS_FLAGS;
+    local float sm[8];
+
+    uint row = get_group_id(0) + get_group_id(1) * 65535u;
+    if (row >= rows) {
+        return;
+    }
+
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    uint tid = (sg << 4u) + lane;
+    uint quads = width >> 2u;
+    uint start_q = start >> 2u;
+    uint out_q = out_len >> 2u;
+    ulong x_qbase = (ulong)row * (ulong)quads;
+    ulong y_qbase = (ulong)row * (ulong)out_q;
+
+    uint w_bf = flags & 1u;
+    uint y_bf = (flags >> 1u) & 1u;
+    uint has_w = (flags >> 2u) & 1u;
+    uint mid_bf = (flags >> 3u) & 1u;
+    uint norm_bf = (flags >> 4u) & 1u;
+
+    float ss = 0.0f;
+    float mx = 0.0f;
+
+#if NS_WIDTH == 768u
+    ulong q0 = x_qbase + (ulong)tid;
+    float4 v0 = ns_ld4_x(x, q0);
+    float4 v1 = ns_ld4_x(x, q0 + 64ul);
+    float4 v2 = ns_ld4_x(x, q0 + 128ul);
+    ss = ns_acc4_ss(ss, v0);
+    mx = ns_acc4_mx(mx, v0);
+    ss = ns_acc4_ss(ss, v1);
+    mx = ns_acc4_mx(mx, v1);
+    ss = ns_acc4_ss(ss, v2);
+    mx = ns_acc4_mx(mx, v2);
+    float inv = ns_reduce_inv(x, x_qbase, tid, sg, lane, width, quads, eps, ss, mx, sm);
+#if (NS_START >> 2u) < 64u
+    uint m0 = ((uint)(tid - start_q) < out_q) ? 1u : 0u;
+    float4 g0 = (has_w && m0) ? ns_ld4_w(w, (ulong)tid, w_bf) : (float4)(1.0f);
+#endif
+#if ((NS_START >> 2u) < 128u) && (((NS_START + NS_OUT_LEN) >> 2u) > 64u)
+    uint sq1 = tid + 64u;
+    uint m1 = ((uint)(sq1 - start_q) < out_q) ? 1u : 0u;
+    float4 g1 = (has_w && m1) ? ns_ld4_w(w, (ulong)sq1, w_bf) : (float4)(1.0f);
+#endif
+#if ((NS_START + NS_OUT_LEN) >> 2u) > 128u
+    uint sq2 = tid + 128u;
+    uint m2 = ((uint)(sq2 - start_q) < out_q) ? 1u : 0u;
+    float4 g2 = (has_w && m2) ? ns_ld4_w(w, (ulong)sq2, w_bf) : (float4)(1.0f);
+#endif
+#if (NS_START >> 2u) < 64u
+    if (m0) {
+        ns_finish_st(v0, g0, inv, y, y_qbase + (ulong)(tid - start_q), has_w, mid_bf, y_bf, norm_bf);
+    }
+#endif
+#if ((NS_START >> 2u) < 128u) && (((NS_START + NS_OUT_LEN) >> 2u) > 64u)
+    if (m1) {
+        ns_finish_st(v1, g1, inv, y, y_qbase + (ulong)(sq1 - start_q), has_w, mid_bf, y_bf, norm_bf);
+    }
+#endif
+#if ((NS_START + NS_OUT_LEN) >> 2u) > 128u
+    if (m2) {
+        ns_finish_st(v2, g2, inv, y, y_qbase + (ulong)(sq2 - start_q), has_w, mid_bf, y_bf, norm_bf);
+    }
+#endif
+#else
+    uint q = tid;
+    for (; q + 128u < quads; q += 192u) {
+        ulong bq = x_qbase + (ulong)q;
+        float4 v0 = ns_ld4_x(x, bq);
+        float4 v1 = ns_ld4_x(x, bq + 64ul);
+        float4 v2 = ns_ld4_x(x, bq + 128ul);
+        ss = ns_acc4_ss(ss, v0);
+        mx = ns_acc4_mx(mx, v0);
+        ss = ns_acc4_ss(ss, v1);
+        mx = ns_acc4_mx(mx, v1);
+        ss = ns_acc4_ss(ss, v2);
+        mx = ns_acc4_mx(mx, v2);
+    }
+    for (; q < quads; q += 64u) {
+        float4 v = ns_ld4_x(x, x_qbase + (ulong)q);
+        ss = ns_acc4_ss(ss, v);
+        mx = ns_acc4_mx(mx, v);
+    }
+    float inv = ns_reduce_inv(x, x_qbase, tid, sg, lane, width, quads, eps, ss, mx, sm);
+    uint oq = tid;
+    for (; oq + 128u < out_q; oq += 192u) {
+        uint sq = start_q + oq;
+        ulong xq = x_qbase + (ulong)sq;
+        float4 x0 = ns_ld4_x(x, xq);
+        float4 x1 = ns_ld4_x(x, xq + 64ul);
+        float4 x2 = ns_ld4_x(x, xq + 128ul);
+        float4 g0 = has_w ? ns_ld4_w(w, (ulong)sq, w_bf) : (float4)(1.0f);
+        float4 g1 = has_w ? ns_ld4_w(w, (ulong)(sq + 64u), w_bf) : (float4)(1.0f);
+        float4 g2 = has_w ? ns_ld4_w(w, (ulong)(sq + 128u), w_bf) : (float4)(1.0f);
+        ulong yq = y_qbase + (ulong)oq;
+        ns_finish_st(x0, g0, inv, y, yq, has_w, mid_bf, y_bf, norm_bf);
+        ns_finish_st(x1, g1, inv, y, yq + 64ul, has_w, mid_bf, y_bf, norm_bf);
+        ns_finish_st(x2, g2, inv, y, yq + 128ul, has_w, mid_bf, y_bf, norm_bf);
+    }
+    for (; oq < out_q; oq += 64u) {
+        uint sq = start_q + oq;
+        float4 xv = ns_ld4_x(x, x_qbase + (ulong)sq);
+        float4 gv = has_w ? ns_ld4_w(w, (ulong)sq, w_bf) : (float4)(1.0f);
+        ns_finish_st(xv, gv, inv, y, y_qbase + (ulong)oq, has_w, mid_bf, y_bf, norm_bf);
+    }
+#endif
+}
+
+#endif
