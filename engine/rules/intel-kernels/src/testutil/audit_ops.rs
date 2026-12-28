@@ -231,7 +231,7 @@ pub fn cr2_graph_f32(cols: u64, cap: f32, with_mm: bool, in_bf16: bool) -> Graph
     g
 }
 
-/// Every row count clamps, up to 64 rows inside the matmul.
+/// Every row count clamps. The matmul does it to 64.
 pub fn cr2_invar_audit() {
     let g = cr2_graph_f32(1024, 16.0, true, true);
     let square = NodeId(g.nodes.len() as u32 - 1);

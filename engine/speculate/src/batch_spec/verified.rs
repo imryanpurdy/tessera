@@ -183,7 +183,7 @@ impl ActiveSeq {
                 true => sent,
                 false => self.emitted - prev,
             };
-        // Followers do not see cancels, so ranks go by the tokens.
+        // Followers see tokens, not cancels, so ranks use tokens.
         let known = rule.ranked || !self.cancelled;
         let whole = rule.whole && done.is_some() && known && self.live.is_none();
         let made = match (whole, gv.and(self.guided.as_ref())) {

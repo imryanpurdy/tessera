@@ -55,7 +55,7 @@ fn hash(a: usize, b: u64) -> u64 {
 /// Threads an expert and outputs of a thread.
 pub type Cut = (usize, usize);
 
-/// The cuts for 1, 3, 9 and 17 rows or more.
+/// The cuts from 1, 3, 9 and 17 rows on.
 pub const CUTS: [Cut; 4] = [(4, 64), (2, 64), (2, 128), (2, 256)];
 
 impl Live {

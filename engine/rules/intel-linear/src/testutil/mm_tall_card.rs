@@ -175,7 +175,7 @@ pub fn tall_card_plans() {
         let staged = [(old, 1); SIZES.len()];
         assert_eq!(steps(CHAIN), staged, "{rows} rows");
         let [original, split] = [steps(ORIGINAL), steps(SPLIT)];
-        // BF16 products of few columns have a kernel of their own.
+        // BF16 products of few columns have their own kernel.
         let known = |name| name == old || forms.0 == "bf16" && name != tall;
         assert!(original.iter().chain(&split).all(|s| known(s.0)));
         assert!(rows > 64 || original == split, "{rows} rows");

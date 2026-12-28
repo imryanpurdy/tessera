@@ -23,7 +23,7 @@ tessera_lower::knob_table! {
     share, knob 1..=16, dynamic;
     // Slices up to this many rows use full-size groups.
     wide_rows = 96, knob 0..=4096;
-    // Keys sampled to skip those no pick needs, 0 for none.
+    // Keys to sample before the picks, 0 for none.
     probe = 0, knob 0..=65536;
     probe = 2048, chip "0xe223";
 }

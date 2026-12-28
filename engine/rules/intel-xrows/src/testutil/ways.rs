@@ -98,7 +98,7 @@ pub fn fewer_parts(k: usize) {
     }
 }
 
-/// The same for 17 to 64 rows, in the shared text.
+/// The shared text does the same for 17 to 64.
 pub fn fewer_wide(k: usize) {
     if !have_tool("clang") {
         return;

@@ -1,4 +1,4 @@
-//! OCP MXFP4 experts: `[K, N / 2]` code bytes, then `[K / 32, N]` scales.
+//! MXFP4 experts: `[K, N/2]` codes, then `[K/32, N]` scales.
 
 use crate::block::MXFP4;
 use crate::form::{Form, Read, form};

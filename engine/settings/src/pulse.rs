@@ -82,7 +82,7 @@ impl Pulse {
         loops.waiting >= loops.running
     }
 
-    /// Runs `wait`, in which a halt may keep an engine loop.
+    /// Runs `wait`. A halt may keep an engine loop there.
     pub fn rest<T>(&'static self, wait: impl FnOnce() -> T) -> T {
         let _waiting = LOOPS.get().then(|| {
             self.loops().waiting += 1;

@@ -1,4 +1,4 @@
-//! One order of additions for products of 1 to 64 rows.
+//! One order of additions for 1 to 64 rows.
 
 use super::lanes::{Data, Product, TOP};
 use super::tile::stream;
@@ -91,7 +91,7 @@ fn exponent(v: f32) -> Option<i32> {
     (v != 0.0).then(|| stored.max(1) as i32 - 127)
 }
 
-/// A call in the chips' way, with sums of 27 bits.
+/// A call as the chip does it, in 27 bits.
 fn grid(sum: f32, x: &[f32], w: &[f32]) -> f32 {
     let (mut top, mut all) = (None, 0.0);
     for (x, w) in x.chunks(4).zip(w.chunks(4)) {
@@ -122,7 +122,7 @@ fn rounded(a: f64, b: f64) -> f32 {
     f64::from_bits(odd) as f32
 }
 
-/// One product sum: calls of 16, blocks of 32, chunks of 256.
+/// One product sum: calls of 16, blocks 32, chunks 256.
 pub fn row(unit: Unit, x: &[f32], w: &[u8]) -> f32 {
     let [lift, low, drop] = unit.factors();
     let block = |x: &[f32], w: &[u8]| {
@@ -217,7 +217,7 @@ fn some(p: &Product, d: &Data, rows: &[usize]) -> Data {
     }
 }
 
-/// The exact results for a kernel of 1 to 64 rows.
+/// The exact results of a kernel for 1 to 64.
 pub fn cases(p: &Product, unit: Unit) -> Vec<Case> {
     let case = |(live, seed): (u64, u64)| {
         let d = inputs(p, live, seed);

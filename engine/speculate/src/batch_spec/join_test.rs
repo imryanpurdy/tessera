@@ -277,7 +277,7 @@ fn repeats_cut_alike() {
 #[test]
 fn shared_starts_cut_alike() {
     let pair = Pair::new(2, 1024, "spec:exact_sampled=1");
-    // Behind 63 rows or fewer a cold read cuts before 512.
+    // Up to 63 rows a cold read cuts before 512.
     for (rest, from) in [(5, 0), (63, 0), (64, 512), (65, 512), (300, 512)] {
         let (mut target, mut drafter) = (pair.target(), pair.drafter());
         let mut batch = BatchMtp::new(&mut target, &mut drafter, 2)

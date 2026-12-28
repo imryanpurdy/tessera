@@ -35,7 +35,7 @@ fn best(read: &RowRead, k: usize) -> Vec<(u32, f32)> {
     all
 }
 
-/// Packs the best `k` logits. A column's `id` grows with it.
+/// Packs the best `k` logits. Ids grow with the column.
 pub fn pack_tops(reads: &[RowRead], id: impl Fn(u32) -> u32, k: usize) -> Vec<u8> {
     let row = |read| {
         let best = best(read, k);

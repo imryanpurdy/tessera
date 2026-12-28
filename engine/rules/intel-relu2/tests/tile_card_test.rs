@@ -38,13 +38,13 @@ const CUTS: [(&str, &str); 3] = [
 /// Ways to compute both products, the older kernel first.
 const BOTH: [(&str, &str); 3] = [("older", "tile=0"), ("two", "tile=1"), ("one", "tile=2")];
 
-/// Both products with the second's experts in lines, from 17 rows.
+/// Both products from 17 rows, the second's experts in lines.
 const LINED: [&str; 2] = [
     "tile=2 live_max_rows=16 line_near=1",
     "tile=2 live_max_rows=16 line_near=0",
 ];
 
-/// The knobs of one cut in full, from 17 rows on.
+/// All knobs of one cut from 17 rows on.
 fn knobs(short: &str) -> String {
     let each = ["min_rows=161"].into_iter().chain(short.split_whitespace());
     let full: Vec<_> = each
@@ -605,7 +605,7 @@ fn times(side: Side) {
     }
 }
 
-/// `up` keeps its kernel up to 64 rows, whatever comes behind.
+/// `up` keeps its kernel to 64 rows beside any product.
 #[test]
 fn few_rows_keep_their_kernel() {
     let sides = four_cards(512);

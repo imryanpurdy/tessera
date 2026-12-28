@@ -39,7 +39,7 @@ impl Worth {
         Self::new(self.prices, self.wide_ms)
     }
 
-    /// A check of `rows` at the size it is padded to.
+    /// A check of `rows` at its padded size.
     fn check_ms(&self, rows: usize) -> f64 {
         self.prices.verify_ms(row_bucket(rows))
     }
@@ -213,7 +213,7 @@ pub fn batch_chain(
     })
 }
 
-/// Streams of `next` that draft once more, or `None` without prices.
+/// Streams of `next` that draft again. `None` without prices.
 fn chain(
     specs: &[SpecLen],
     depths: &[usize],

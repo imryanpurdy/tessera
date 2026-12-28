@@ -10,7 +10,7 @@ use tessera_gpukit::testing;
 use tessera_intel_relu2::testutil::order::{UNITS, Unit};
 use tessera_intel_relu2::testutil::tile::stream;
 
-/// Calls of the matrix unit, each for 8 rows and 16 outputs.
+/// Calls of the matrix unit for 8 rows, 16 outputs.
 const CALLS: usize = 512;
 const OUTS: usize = CALLS * 128;
 
@@ -50,7 +50,7 @@ struct Fed {
     from: Vec<f32>,
 }
 
-/// Weights: of the 4-bit form, the same times 2^-126, or any.
+/// Weights: 4-bit ones, those times 2^-126, or any.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Codes {
     Plain,

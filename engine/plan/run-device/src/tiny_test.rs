@@ -207,7 +207,7 @@ impl MockState {
             self.catch_up(None, true);
         }
     }
-    /// Does deferred work up to `mark`, lane replays only if `full`.
+    /// Does deferred work up to `mark`, with replays if `full`.
     fn catch_up(&mut self, mark: Option<u64>, full: bool) {
         let mut stay = VecDeque::new();
         while let Some(work) = self.later.pop_front() {

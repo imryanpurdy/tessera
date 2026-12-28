@@ -24,7 +24,7 @@ const ROW_SET: usize = 128;
 /// Whether one thread can route a row of `s`.
 pub(crate) fn fits(s: &RouteSpec) -> bool {
     let shape = s.width <= ROW_MAX_WIDTH && s.width.is_multiple_of(ROW_SET) && s.k <= ROW_LANES;
-    // Tags hold BF16 scores; other keys need the shared row.
+    // Tags hold BF16 scores. Other keys need the shared row.
     shape && s.mid_bf16
 }
 

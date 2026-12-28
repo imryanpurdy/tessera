@@ -408,7 +408,7 @@ impl SoloKept {
         adopted.map(|_| self.skip)
     }
 
-    /// Exact tail split offset on `target` when stateful reuse is active.
+    /// Exact tail split on `target` when stateful reuse is active.
     pub fn exact_split(&self, target: &dyn Hooks) -> usize {
         let last = last_rows(|kernel, name| target.knob(kernel, name));
         usize::from(self.exact) * last

@@ -268,7 +268,7 @@ fn forced(spec: &Spec, (from, all): (u32, u32), size: u32) -> Case {
     }
 }
 
-/// `size` rows of user 1 beside users with one row each.
+/// `size` rows of user 1 beside users with one row.
 fn crowded(spec: &Spec, from: Option<u32>, size: u32) -> Case {
     let users = spec.slots as u32 + 1 - size;
     let (mut setup, mut ends) = prompts(spec, users);
@@ -289,7 +289,7 @@ fn crowded(spec: &Spec, from: Option<u32>, size: u32) -> Case {
     }
 }
 
-/// Steps with `sizes` rows of one user, alone and in company.
+/// Steps with `sizes` rows of one user, alone and joined.
 pub fn one_slot(spec: &Spec, sizes: &[u32]) -> Vec<(u32, Case)> {
     let all = sizes.iter().copied().max().expect("a size");
     let long = spec.context as u32 / 2 + 40;

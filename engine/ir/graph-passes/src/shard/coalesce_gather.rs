@@ -235,7 +235,7 @@ pub(super) fn coalesce_gathers(out: &mut Graph, fit: &Fit) {
             {
                 continue;
             }
-            // A launch runs one entry, so each has its own gather.
+            // A launch runs one entry, so gathers stay apart.
             let (a, b) = (ag_a.0 as usize, ag_b.0 as usize);
             if entry_needed(out).iter().any(|n| n[a] != n[b]) {
                 continue;

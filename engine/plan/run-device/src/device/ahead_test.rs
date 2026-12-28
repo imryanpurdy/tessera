@@ -40,7 +40,7 @@ fn order(run: &mut dyn Run, on: bool) {
     run.ahead().unwrap().order(on);
 }
 
-/// Feeds `value` as a piece and leaves its last layer running.
+/// Feeds `value` as a piece. Its last layer keeps running.
 fn piece(rank: &mut Rank<CountTransport>, value: f32, turns: bool) {
     order(rank, turns);
     let input = Tensor::f32(vec![LEN], vec![value; LEN]);

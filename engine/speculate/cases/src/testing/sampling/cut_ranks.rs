@@ -78,7 +78,7 @@ fn guided(mut r: Request) -> Request {
     r
 }
 
-/// One request of each kind. The last `WHOLE` need whole rows.
+/// One request a kind. The last `WHOLE` need whole rows.
 fn asks(grammar: bool) -> Vec<Request> {
     let nano = |seed| Sampling {
         temperature: 1.0,

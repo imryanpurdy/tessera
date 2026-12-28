@@ -68,7 +68,7 @@ static inline rr_best rr_set(private const rr_best *s) {
     return rr_max(rr_max(s[0], s[1]), rr_max(s[2], s[3]));
 }
 
-// Four pointers fill the free argument bytes; numbers are macros.
+// Four pointers fill the argument bytes. Numbers are macros.
 __attribute__((intel_reqd_sub_group_size(32)))
 __attribute__((reqd_work_group_size(32, 1, 1)))
 kernel void intel_route_row(RR_IN *inp, RR_BIAS *bias, RR_OUT *out_gates, global uint *out_ids) {

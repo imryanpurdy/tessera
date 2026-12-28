@@ -544,7 +544,7 @@ kernel void intel_delta_hh_fours_gather(
         hhf_gram(vecs, gram, w, sg);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    // Every lane asks, so a branch cannot hide the lanes asked.
+    // Every lane asks. Inside a branch some would be missing.
     uint step = sub_group_shuffle(record, ((lane - 4u) / HHR_HH) & 3u);
     step = lane >= 4u && lane < 4u + HHF_STEPS ? step : HHF_NONE;
     #pragma unroll 1

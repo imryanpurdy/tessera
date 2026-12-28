@@ -52,7 +52,7 @@ pub(crate) fn build_split(graph: &Graph, entry: usize, min: usize) -> Variant {
         .map(|g| GraphVariant::new(g, min))
 }
 
-/// Builds the row-owned graph with `whole` weights and its router twin.
+/// Builds the row-owned graph with `whole` weights and its twin.
 pub(crate) fn build_owned(graph: &Graph, min: usize, whole: Option<Unshard>) -> Variant {
     let has_sum = graph.nodes.iter().any(|n| {
         matches!(

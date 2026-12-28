@@ -90,7 +90,7 @@ fn intel_tp4_experts() {
     }
 }
 
-/// Up to 64 rows, experts in lines keep one kernel each.
+/// To 64 rows, experts in lines keep one kernel each.
 // The loader leaves a drafter's experts in their usual form.
 #[test]
 fn intel_tp4_lined_experts() {

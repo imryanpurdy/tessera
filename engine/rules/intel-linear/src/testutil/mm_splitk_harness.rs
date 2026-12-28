@@ -35,7 +35,7 @@ pub(super) fn lower_mm(m: u64, n: usize, k: usize, fname: &str, knobs: &[&str]) 
     lower_form([m as usize, n, k], fname, fname == "mxfp8", knobs)
 }
 
-/// The plan of one matmul, on request with `x` in bf16.
+/// The plan of one matmul, if asked with bf16 `x`.
 pub(super) fn lower_form([m, n, k]: [usize; 3], fname: &str, x_bf16: bool, knobs: &[&str]) -> Plan {
     let m = m as u64;
     let base = linear(&[Dim::bounded(Rows, m.max(64))], k as u64, n as u64);

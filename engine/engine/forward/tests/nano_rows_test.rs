@@ -76,7 +76,7 @@ fn wide_rows_card() {
     }
     testing::require_gpu();
     let (spec, knobs) = wide();
-    // Few rows run as they are, more are padded, 57 to 64.
+    // Steps of 57 to 64 rows are padded to 64.
     let counts = [5, 16, 17, 24, 32, 33, 40, 48, 49, 56, 57, 63, 64];
     let [differ, control] = same::run(&spec, &knobs, &counts);
     assert!(control > 2, "the control differs in {control} kernels only");

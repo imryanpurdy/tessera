@@ -29,7 +29,7 @@ fn pinned(pins: Pins) -> Recipe {
     }
 }
 
-/// The copies of 16 slots pass 65 rows, so those warm.
+/// The copies of 16 slots pass 65 rows and warm.
 #[test]
 fn split_drafts_warm() {
     let (g, _) = toy_decoder(1, 512, 3);

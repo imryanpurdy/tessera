@@ -12,7 +12,7 @@ use std::sync::{Arc, MutexGuard};
 const LEAST: usize = 2 << 20;
 /// Uploads start at multiples of this.
 const ALIGN: u64 = 256;
-/// The driver waits for all work before copies to 64 KiB.
+/// Copies up to 64 KiB wait for all running work.
 const SMALL: usize = 64 << 10;
 /// Most marks that the card has not passed.
 const MARKS: usize = 64;

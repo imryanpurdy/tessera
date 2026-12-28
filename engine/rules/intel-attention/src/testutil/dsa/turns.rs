@@ -80,7 +80,7 @@ fn real(live: usize) -> Vec<Kind> {
     files.iter().filter_map(kind).collect()
 }
 
-/// Keys and queries whose scores are `rows`, one after the other.
+/// Keys and queries whose scores are `rows`, in order.
 fn scored(s: &Spec, live: usize, rows: &[Vec<f32>]) -> Data {
     let sizes: Vec<f32> = (0..0x7F).map(fp8_value).collect();
     let nearest = |v: f32| -> u8 {
@@ -176,7 +176,7 @@ pub fn card_bounds(settings: &Settings, all: &[Keys]) {
     assert_eq!(late, 0, "no time for some launches");
 }
 
-/// The launches at `live` keys. Returns how many it left out.
+/// The launches at `live` keys, and the number left out.
 fn bounds_at(
     settings: &Settings,
     &[live, width]: &Keys,
@@ -184,7 +184,7 @@ fn bounds_at(
     faults: &mut Vec<String>,
 ) -> usize {
     let mut late = 0;
-    // About 2, 30 and 60 of 100 keys score above zero.
+    // About 2, 30 and 60 % of keys score positive.
     let drawn = [("few", -2.05), ("some", -0.52), ("most", 0.25)].map(|kind| drawn(live, kind));
     for kind in real(live).iter().chain(&drawn) {
         let before = faults.len();

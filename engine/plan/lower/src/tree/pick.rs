@@ -39,7 +39,7 @@ fn head_to_picks(g: &Graph, entry: usize) -> Vec<bool> {
     after.iter().zip(before).map(|(a, b)| *a || b).collect()
 }
 
-/// Marks in `out` the nodes that a pinned pick keeps f32.
+/// Marks nodes that a pinned pick keeps f32 in `out`.
 pub(super) fn keep_exact(g: &Graph, entry: usize, pins: &Pins, out: &mut [bool]) {
     if exact_picks(pins) {
         let picks = head_to_picks(g, entry);

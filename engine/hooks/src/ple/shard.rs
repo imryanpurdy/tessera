@@ -395,7 +395,7 @@ fn exchange_peer_scales<E>(
 }
 
 impl super::PleInner {
-    /// Looks `rows` up and writes what is in memory to `out`.
+    /// Writes the `rows` that are in memory to `out`.
     pub(super) fn begin_fill(
         &mut self,
         rows: &[crate::Row],

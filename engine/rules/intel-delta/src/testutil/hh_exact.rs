@@ -632,7 +632,7 @@ const DECODES: [(u8, Keeping); 9] = [
     (2, Keeping::Commits),
 ];
 
-/// Runs a driver with the form by four and decode's `forms`.
+/// Runs a driver with the form by four and `forms`.
 fn run_forms(tag: &str, sp: DeltaRefSpec, forms: &[(u8, Keeping)], cases: &str) {
     let (mut drv, mut units) = (driver_globals(), Units::new());
     add_fours(&mut drv, &mut units, &sp);
@@ -710,7 +710,7 @@ pub struct Chain<'a> {
     pub gates: &'a [f32],
 }
 
-/// Head `h` after `rows` rows of a chain that starts empty.
+/// Head `h` after `rows` rows from an empty start.
 fn exact_columns(chain: Chain<'_>, rows: usize, h: usize) -> Exact {
     let [kv, heads, width, steps] = CARD;
     let vecs = 2 * 16 * 128;

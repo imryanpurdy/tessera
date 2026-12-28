@@ -263,7 +263,7 @@ fn picks_by_form() {
     assert_eq!(entry(1), "intel_listed_merge_bf16");
 }
 
-/// A list counts as ranked if it is a causal top list.
+/// Only causal top lists count as ranked.
 fn marks_ranked() {
     let dev = device(B70[0], B70[1], "fp8", DType::Bf16, true, "");
     for (ranked, mark) in [(false, 1), (true, 2)] {

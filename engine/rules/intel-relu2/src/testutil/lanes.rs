@@ -684,7 +684,7 @@ impl Product {
     }
 }
 
-/// These kernels take 1 to 64 rows, on this chip only.
+/// These kernels take 1 to 64 rows on this chip.
 pub fn plan_gate() {
     let runs = |p: &Product, plan: &Plan| {
         let ours = |s: &Step| *s.kernel.entry() == *p.entry();

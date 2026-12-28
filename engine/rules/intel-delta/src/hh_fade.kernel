@@ -17,7 +17,7 @@ static inline float idl_loss(float g) {
     return fma(p * g, g, g);
 }
 
-// A row's fade: `exp(g)`, or its loss with the sign set.
+// A row's fade is `exp(g)`, or its loss made negative.
 static inline float idl_fade(float g) {
     uint loss = as_uint(idl_loss(g)) | 0x80000000u;
     return idl_slow(g) ? as_float(loss) : exp(g);

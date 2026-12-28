@@ -33,7 +33,7 @@ tessera_lower::knob_table! {
     on = 0, knob 0..=1;
     on = 1, chip "0xe223";
     small_limit = 256, knob 0..=4096;
-    // 1 puts the spec's numbers into the text, 2 drops their arguments.
+    // 1 puts the numbers into the text, 2 drops arguments.
     fixed = 0, knob 0..=2;
     fixed = 1, chip "0xe223";
 }

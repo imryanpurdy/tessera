@@ -51,7 +51,7 @@ fn mark(runner: &mut dyn Run) -> Result<u64, Error> {
     runner.ahead().map_or(Ok(0), |a| a.mark())
 }
 
-/// Runs the forward steps. True while the last of `parts` runs.
+/// Runs the forward steps. True while the last part runs.
 pub fn run_ahead(runner: &mut dyn Run, parts: usize) -> Result<bool, Error> {
     let forward = runner.plan().forward();
     let timed = runner.base().profile.is_some();

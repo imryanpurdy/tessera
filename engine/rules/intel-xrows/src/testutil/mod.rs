@@ -324,7 +324,7 @@ fn b70() -> Device {
         .with_compute(Compute::Bf16)
 }
 
-/// One text and grid up to 16 rows, `intel_mm` above 64.
+/// One text and grid to 16 rows, `intel_mm` above 64.
 pub fn rows_share_text() {
     let dev = b70();
     for (form, shapes) in [

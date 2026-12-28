@@ -438,7 +438,7 @@ pub fn wide_texts_compile() {
     compile_par(&wide_tiles());
 }
 
-/// The matmul of `m` own rows in a step of `rows`.
+/// The matmul of `m` own rows out of `rows`.
 fn share_graph(m: usize, [n, k]: [usize; 2]) -> Graph {
     let own = tessera_graph::DimName::named("OwnRows");
     let fixed = [(own, m), (Hidden, k), (Ffn, n)];
@@ -472,7 +472,7 @@ pub fn wide_steps_whole() {
         ("bf16", [512, 3072]),
         ("bf16", [4, 3072]),
     ] {
-        // Four cards share 65 to 256 rows, 17 to 64 each.
+        // Cards share 65 to 256 rows, 17 to 64 each.
         for (m, rows) in [(17, 65), (24, 96), (32, 128), (48, 192), (64, 256)] {
             let [now, usual] = [true, false].map(|wide| kernels(m, rows, case, wide));
             assert!(!leaves(&now), "{case:?} {m} of {rows}: {now:?}");
@@ -486,7 +486,7 @@ pub fn wide_steps_whole() {
     }
 }
 
-/// Up to 64 rows leave on one chip, joined as before.
+/// Joined rows leave on one chip, up to 64.
 pub fn wide_plans_lower() {
     let dev = b70();
     let mut usual = b70();
@@ -689,7 +689,7 @@ pub(super) fn diff_outs(got: &[Vec<f32>], want: &[Vec<f32>], m: usize) -> usize 
         .sum()
 }
 
-/// Equal bits on a card up to 64 rows, then times.
+/// Equal bits on a card to 64 rows, then times.
 pub fn wide_on_card() {
     let (settings, plat) = intel_gpu();
     let dev = Device::default().on(plat).with_compute(Compute::Bf16);

@@ -333,7 +333,7 @@ pub fn ng_card_graph(bf16: bool) -> Graph {
     ng_graph(6, 64, Act::Silu, false, bf16)
 }
 
-/// Lowers `g` at `rows` for the card, `short` with four arguments.
+/// Lowers `g` at `rows`, `short` with four arguments.
 pub fn ng_card_plan(g: &Graph, rows: u64, bf16: bool, short: bool) -> Plan {
     let form = if bf16 { BF16_FORM } else { F32_FORM };
     let pins = Pins::all(form).activations(form).outputs(form);

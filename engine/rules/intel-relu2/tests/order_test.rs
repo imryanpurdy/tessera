@@ -10,7 +10,7 @@ fn sum(unit: Unit, x: &[f32], w: &[u8]) -> u32 {
     row(unit, x, w).to_bits()
 }
 
-/// A row of 1,024 inputs, two thirds of the pairs zero.
+/// 1,024 inputs, two thirds of the pairs zero.
 fn sparse() -> (Vec<f32>, Vec<u8>) {
     let mut draw = stream(5);
     let mut x = Vec::new();
