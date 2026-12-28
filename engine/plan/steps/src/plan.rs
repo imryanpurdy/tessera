@@ -2,6 +2,7 @@
 
 use crate::abi::{Arg, Launch};
 use crate::kernel::{KernelRef, Needs};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tessera_codegen::form::{F32_FORM, Load};
@@ -382,6 +383,8 @@ pub struct Plan {
     pub outputs: Vec<Output>,
     /// Fixed plan row count, or `None` when runtime-bound.
     pub batch_rows: Option<u64>,
+    /// Steps the sum just before them may run itself.
+    pub joins: &'static [&'static str],
     /// Exact SSA-live transient spans at layer boundaries.
     #[partial_eq(skip)]
     pub layer_live: Vec<LayerLive>,
@@ -411,6 +414,27 @@ impl Plan {
     pub fn rows(&self, weight: u32) -> Option<(usize, usize)> {
         let s = self.share(weight)?;
         (s.axis == 0 && s.outer.is_none()).then_some((s.first, s.count))
+    }
+
+    /// Also holds the weights that only `other` reads.
+    pub fn hold_weights(&mut self, other: &Plan) {
+        let held = |l: &&Loaded| self.weights.iter().any(|w| w.weight == l.weight);
+        let fresh: Vec<_> = other.weights.iter().filter(|l| !held(l)).copied().collect();
+        let mut moved = HashMap::new();
+        for mut l in fresh {
+            let from = l.slot.buffer;
+            l.slot.buffer = *moved.entry(from).or_insert_with(|| {
+                let at = self.buffers.len();
+                self.buffers.push(other.buffers[from as usize]);
+                if self.zoned() || other.zone(from) != 0 {
+                    self.zones.resize(at, 0);
+                    self.zones.push(other.zone(from));
+                }
+                at as u32
+            });
+            self.weights.push(l);
+        }
+        self.id = Self::fresh();
     }
 
     /// The steps every launch runs.

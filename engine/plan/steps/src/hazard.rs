@@ -66,6 +66,8 @@ pub struct Waves {
     active: bool,
     kept: Vec<bool>,
     start: usize,
+    /// Steps that open a wave whatever their hazards.
+    cuts: Vec<bool>,
 }
 
 impl Waves {
@@ -80,11 +82,26 @@ impl Waves {
             active,
             kept,
             start: 0,
+            cuts: Vec::new(),
         }
+    }
+
+    /// Opens a wave at every marked step from now on.
+    pub fn cut(&mut self, cuts: Vec<bool>) {
+        self.cuts = cuts;
     }
 
     pub fn active(&self) -> bool {
         self.active
+    }
+
+    /// Whether `step` must wait for `prev` inside one wave.
+    pub fn clash(&self, prev: &Step, step: &Step) -> bool {
+        hazards(prev, step, false)
+            || prev.reads.iter().any(|&a| {
+                self.kept.get(a.buffer as usize).copied().unwrap_or(false)
+                    && step.reads.iter().any(|&b| overlaps(a, b))
+            })
     }
 
     /// True when `steps[at]` needs a barrier before running.
@@ -93,15 +110,8 @@ impl Waves {
             return false;
         }
         let step = steps[at];
-        let hit = special
-            || (self.start..at).any(|j| {
-                let prev = steps[j];
-                hazards(prev, step, false)
-                    || prev.reads.iter().any(|&a| {
-                        self.kept.get(a.buffer as usize).copied().unwrap_or(false)
-                            && step.reads.iter().any(|&b| overlaps(a, b))
-                    })
-            });
+        let cut = self.cuts.get(at).copied().unwrap_or(false);
+        let hit = special || cut || (self.start..at).any(|j| self.clash(steps[j], step));
         if hit {
             self.start = at;
         }

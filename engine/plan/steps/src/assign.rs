@@ -58,6 +58,8 @@ pub struct Packing {
     pub heavy: u64,
     /// The `ranks:phase_lane` choice for a sum group's readers.
     pub lane: u8,
+    /// Steps the sum just before them may run itself.
+    pub joins: &'static [&'static str],
 }
 
 /// Exact `assign(..).scratch()` bytes without building steps.
@@ -84,6 +86,7 @@ fn assign_with(
         max_buf,
         heavy,
         lane,
+        joins,
     } = how;
     let nvals = s.values.len();
     let (mut last, mut last_write) = (vec![0usize; nvals], vec![0usize; nvals]);
@@ -116,13 +119,16 @@ fn assign_with(
             })
             .unwrap_or(FOREVER);
         let end = join.min(order.len());
-        if !order[at + 1..end]
+        let beside = order[at + 1..end]
             .iter()
-            .any(|&j| !s.ops[j].kernel.crosses())
-        {
+            .any(|&j| !s.ops[j].kernel.crosses());
+        // A joined step writes while its sum still sends.
+        let joined = |&j: &usize| joins.contains(&s.ops[j].kernel.name());
+        if beside {
+            lanes[at] = COMM_LANE;
+        } else if !order.get(join).is_some_and(joined) {
             continue;
         }
-        lanes[at] = COMM_LANE;
         for &v in &op.reads {
             let bv = s.base_val(v).0 as usize;
             if join > last[bv] {
@@ -184,6 +190,7 @@ fn assign_with(
         id: if scratch_only { 0 } else { Plan::fresh() },
         ranks: s.ranks,
         rank: s.rank,
+        joins,
         ..Plan::default()
     };
     let max_buffer =
@@ -228,8 +235,8 @@ fn assign_with(
         }
     }
     b.pack_control();
-    // Layer-boundary slicing only runs on single-rank plans.
-    let track_live = !scratch_only && s.ranks <= 1;
+    // Plans across ranks pause between layers only when asked.
+    let track_live = !scratch_only && (s.ranks <= 1 || s.pauses);
     let mut defined = if track_live {
         let mut d = vec![false; s.values.len()];
         for &v in &s.inputs {
@@ -500,21 +507,25 @@ impl Buffers<'_> {
         slot
     }
 
+    /// The scratch that commit `n` on `lane` writes.
+    fn shared(&self, zone: u32, lane: u8, n: usize) -> Shared {
+        (zone, lane, if self.s.commits_apart { n } else { 0 })
+    }
+
     /// Gives each peeking step a spare, commit and promotion.
     fn commits(&mut self) {
         if self.scratch_only {
-            let (mut lane_by, mut lane_max) =
-                (BTreeMap::new(), BTreeMap::<(u32, u8), usize>::new());
+            let (mut lane_by, mut lane_max) = (BTreeMap::new(), BTreeMap::<Shared, usize>::new());
             let mut spares = Vec::new();
-            for &(zone, name, wb, spare) in &self.commit_sizes {
+            for (n, &(zone, name, wb, spare)) in self.commit_sizes.iter().enumerate() {
                 let lane = commit_lane(&mut lane_by, name);
-                let max = lane_max.entry((zone, lane)).or_insert(0);
+                let max = lane_max.entry(self.shared(zone, lane, n)).or_insert(0);
                 *max = (*max).max(wb);
                 if let Some(sb) = spare {
                     spares.push((zone, sb));
                 }
             }
-            for ((zone, _), wb) in lane_max {
+            for ((zone, ..), wb) in lane_max {
                 let arena = self.scratch.get_mut(&zone).expect("written in scratch");
                 arena.alloc(wb);
             }
@@ -524,7 +535,7 @@ impl Buffers<'_> {
             }
             return;
         }
-        let (mut lane_by, mut lane_max) = (BTreeMap::new(), BTreeMap::<(u32, u8), usize>::new());
+        let (mut lane_by, mut lane_max) = (BTreeMap::new(), BTreeMap::<Shared, usize>::new());
         let mut items = Vec::new();
         for at in 0..self.plan.steps.len() {
             let Some(kernel) = self.plan.steps[at].kernel.commit() else {
@@ -532,20 +543,22 @@ impl Buffers<'_> {
             };
             let zone = self.plan.zone(self.plan.steps[at].write.buffer);
             let lane = commit_lane(&mut lane_by, kernel.name());
-            let max = lane_max.entry((zone, lane)).or_insert(0);
+            let key = self.shared(zone, lane, items.len());
+            let max = lane_max.entry(key).or_insert(0);
             *max = (*max).max(self.plan.steps[at].write.bytes());
-            items.push((at, kernel, zone, lane));
+            items.push((at, kernel, key));
         }
         let mut lane_off = BTreeMap::new();
-        for ((zone, lane), wb) in lane_max {
-            let arena = self.scratch.get_mut(&zone).expect("written in scratch");
-            lane_off.insert((zone, lane), arena.alloc(wb));
+        for (key, wb) in lane_max {
+            let arena = self.scratch.get_mut(&key.0).expect("written in scratch");
+            lane_off.insert(key, arena.alloc(wb));
         }
         let mut promotes = Vec::new();
-        for (at, kernel, zone, lane) in items {
+        for (at, kernel, key) in items {
+            let (zone, lane, _) = key;
             let mut step = self.plan.steps[at].clone();
             let state = *step.reads.last().expect("a kept state");
-            step.write.offset = lane_off[&(zone, lane)];
+            step.write.offset = lane_off[&key];
             step.kernel = kernel;
             step.lane = lane;
             let head = if self.plan.steps[at].kernel.no_spare() {
@@ -598,7 +611,7 @@ impl Buffers<'_> {
     }
 
     fn release_scratch(&mut self, slot: Slot) {
-        if self.waves {
+        if self.waves || self.s.apart {
             self.wave_freed.push(slot);
         } else {
             self.free_scratch(slot);
@@ -694,7 +707,9 @@ impl Buffers<'_> {
             .iter()
             .map(|v| self.last[self.s.base_val(*v).0 as usize] == at)
             .collect();
-        if self.breaks_wave(at, i, &reads, &dying) {
+        // Launches never overlap a sum, so it ends their wait.
+        let sum = self.s.apart && op.kernel.crosses();
+        if sum || self.breaks_wave(at, i, &reads, &dying) {
             self.flush_wave();
         }
         let mut kept = None;
@@ -785,6 +800,9 @@ impl Buffers<'_> {
         }
     }
 }
+
+/// Zone, lane and number of commits that write one place.
+type Shared = (u32, u8, usize);
 
 /// Round-robin commit lane for `name` across four lanes.
 fn commit_lane(lane_by: &mut BTreeMap<&'static str, usize>, name: &'static str) -> u8 {

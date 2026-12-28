@@ -10,6 +10,8 @@ pub mod assign;
 mod body;
 mod extent;
 pub mod hazard;
+mod join_sums;
+mod keep_own;
 mod kernel;
 #[cfg(test)]
 mod kernel_test;
@@ -31,6 +33,8 @@ mod strip_test;
 pub use abi::{Arg, Launch, Shape, Source, ToArg, define_prefix, prefixed};
 pub use body::{GUESS, small, source};
 pub use extent::Extent;
+pub use join_sums::{Resize, join_sums};
+pub use keep_own::keep_own;
 pub use kernel::{
     COMMIT, Collective, Crossing, Keeping, Kernel, KernelRef, KeyPart, L2Policy, Lanes, Needs,
     PEEK, Resident, Ring, RowPlan, SourceKey, kernel_identity, load_key, source_key,

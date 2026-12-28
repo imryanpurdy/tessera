@@ -21,17 +21,17 @@ fn distinct_base<'a>(s: &'a Selected, reads: &'a [Val]) -> impl Iterator<Item = 
 
 /// Runs the ready op that grows live memory least.
 pub fn schedule(s: &Selected) -> Vec<usize> {
-    order(s, None, 0)
+    order(s, None, 0, &[])
 }
 
 /// As [`schedule`], grouping each row half's sums under `heavy`.
-pub fn schedule_phased(s: &Selected, heavy: u64) -> Vec<usize> {
-    order(s, None, heavy)
+pub fn schedule_phased(s: &Selected, heavy: u64, joins: &[&str]) -> Vec<usize> {
+    order(s, None, heavy, joins)
 }
 
 /// Runs ready ops in concurrent waves with low growth.
 pub fn schedule_waves(s: &Selected, copy: CopyKernel) -> Vec<usize> {
-    order(s, Some(copy), 0)
+    order(s, Some(copy), 0, &[])
 }
 
 fn link(after: &mut [Vec<usize>], waiting: &mut [usize], from: usize, to: usize) {
@@ -228,7 +228,7 @@ fn op_meta(s: &Selected) -> OpMeta {
     )
 }
 
-fn order(s: &Selected, waves: Option<CopyKernel>, heavy: u64) -> Vec<usize> {
+fn order(s: &Selected, waves: Option<CopyKernel>, heavy: u64, joins: &[&str]) -> Vec<usize> {
     // Track RAW, WAR, and WAW edges for shared kept buffers.
     let mut last_writer = vec![None::<usize>; s.values.len()];
     let mut readers_since = vec![Vec::<usize>::new(); s.values.len()];
@@ -241,18 +241,7 @@ fn order(s: &Selected, waves: Option<CopyKernel>, heavy: u64) -> Vec<usize> {
             }
             readers_since[v.0 as usize].push(i);
         }
-        let mut writes: Vec<Val> = std::iter::once(op.write)
-            .chain(op.also.iter().copied())
-            .collect();
-        if op.rule.contains("kv_compact") {
-            for &r in &op.reads {
-                let base = s.base_val(r);
-                if matches!(s.values[base.0 as usize].home, Home::Kept { .. }) {
-                    writes.push(base);
-                }
-            }
-        }
-        for v in writes {
+        for v in s.writes(op) {
             let v = s.base_val(v);
             if let Some(prev_w) = last_writer[v.0 as usize] {
                 link(&mut after, &mut waiting, prev_w, i);
@@ -271,6 +260,12 @@ fn order(s: &Selected, waves: Option<CopyKernel>, heavy: u64) -> Vec<usize> {
         next_strip[from] = if to == from + 1 { to } else { next_strip[from] };
     }
     let is_comm: Vec<bool> = s.ops.iter().map(|op| op.kernel.crosses()).collect();
+    // A joined step goes right behind the sum it reads.
+    for (c, op) in s.ops.iter().enumerate().filter(|&(c, _)| is_comm[c]) {
+        let joined = |r: &usize| joins.contains(&s.ops[*r].kernel.name());
+        let mut readers = after[c].iter().copied().filter(joined);
+        next_strip[c] = (readers.find(|&r| writes_to(s, op, &s.ops[r]))).unwrap_or(next_strip[c]);
+    }
     // Order crossing ops canonically by depth and covered graph node.
     let mut depth = vec![0u32; s.ops.len()];
     for (u, next) in after.iter().enumerate() {

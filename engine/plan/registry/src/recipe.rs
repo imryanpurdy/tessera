@@ -149,7 +149,7 @@ impl Default for Launching {
 }
 
 /// Each site a dtype rule can name, by its name.
-pub const SITES: [(&str, Site); 7] = [
+pub const SITES: [(&str, Site); 8] = [
     ("norm", Site::Norm),
     ("softmax", Site::Softmax),
     ("logits", Site::Logits),
@@ -157,6 +157,7 @@ pub const SITES: [(&str, Site); 7] = [
     ("residual", Site::Residual),
     ("attention", Site::Attention),
     ("matmul", Site::Matmul),
+    ("pick", Site::Pick),
 ];
 
 /// The setting one rule changes.

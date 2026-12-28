@@ -1,6 +1,6 @@
 //! Plan fingerprint tests.
 
-use crate::{Kernel, KernelRef, Launch, Needs, Plan, Shape, Slot, Source, Step};
+use crate::{Kernel, KernelRef, Launch, Loaded, Needs, Plan, Shape, Slot, Source, Step};
 use crate::{define_prefix, prefixed};
 
 #[derive(Debug)]
@@ -29,6 +29,32 @@ impl Kernel for Stub {
             ..Needs::default()
         }
     }
+}
+
+/// A plan takes on the weights it lacks.
+#[test]
+fn holds_more_weights() {
+    let load = |weight, buffer| Loaded {
+        weight,
+        slot: Slot::floats(buffer, 4),
+        share: None,
+        part: None,
+        bytes: None,
+    };
+    let mut base = Plan {
+        buffers: vec![16],
+        weights: vec![load(0, 0)],
+        ..Plan::default()
+    };
+    let other = Plan {
+        buffers: vec![8, 16, 32],
+        zones: vec![0, 0, 1],
+        weights: vec![load(0, 1), load(1, 2), load(2, 2)],
+        ..Plan::default()
+    };
+    base.hold_weights(&other);
+    assert_eq!((base.buffers, base.zones), (vec![16, 32], vec![0, 1]));
+    assert_eq!(base.weights, [load(0, 0), load(1, 1), load(2, 1)]);
 }
 
 #[test]

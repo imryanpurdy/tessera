@@ -56,6 +56,8 @@ pub enum Site {
     Residual,
     Attention,
     Matmul,
+    /// Floats between a head's input and its picks.
+    Pick,
 }
 
 /// How default float activations choose their storage form.

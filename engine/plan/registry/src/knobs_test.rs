@@ -1,5 +1,21 @@
-use crate::{Knob, Knobs, find_knob, register_knob};
+use crate::{Knob, Knobs, Target, find_knob, register_knob};
 use tessera_steps::{define_prefix, prefixed};
+
+/// Only sums of one round run the step after them.
+#[test]
+fn sums_join_steps() {
+    let mut k = Knobs::default();
+    let joins = |k: &Knobs, chip| {
+        let at = |rows| k.sum_joins(Target { rows, chip }).len();
+        [0, 1, 64, 65].map(at)
+    };
+    assert_eq!(joins(&k, "0xe223"), [0, 2, 2, 0]);
+    for other in ["", "0xe20b", "sm_121", "gfx1201"] {
+        assert_eq!(joins(&k, other), [0; 4], "{other}");
+    }
+    k.parse("p2p_sum:intel_fuse_wide=0").unwrap();
+    assert_eq!(joins(&k, "0xe223"), [0; 4]);
+}
 
 #[test]
 fn knobs_and_prefixes() {
@@ -27,7 +43,7 @@ fn knobs_and_prefixes() {
         ("ranks:own_rows".into(), 16),
         ("ranks:split_rows".into(), 32),
     ]);
-    assert_eq!(merged.rank_thresholds(), (12, 32));
+    assert_eq!(merged.rank_thresholds("0xe223"), (12, 32));
 
     let def = define_prefix([("BLK_N", "16"), ("USE_X", "1")]).unwrap();
     assert!(def.contains("#define BLK_N 16\n#define USE_X 1\n#line 1\n"));
@@ -198,7 +214,9 @@ fn own_sketch_knob() {
     let mut k = Knobs::default();
     k.parse("ranks:own_sketch=8").unwrap();
     assert_eq!(k.own_sketch(), 8);
-    assert_eq!(k.rank_thresholds(), Knobs::default().rank_thresholds());
+    for (chip, own) in [("", 64), ("sm_120", 64), ("0xe223", 65)] {
+        assert_eq!(k.rank_thresholds(chip), (own, 4096), "{chip}");
+    }
     assert!(k.parse("ranks:own_sketch=64").is_err());
     assert!(!k.own_sketch_bare());
     k.parse("ranks:own_sketch_bare=1").unwrap();
@@ -217,9 +235,10 @@ fn own_part8_knob() {
 #[test]
 fn phase_knobs() {
     let mut k = Knobs::default();
+    assert_eq!(k.own_router_rows("0xe223"), 1);
     assert_eq!(
         (
-            k.own_router_rows(),
+            k.own_router_rows(""),
             k.eager_rows(),
             k.phase_heavy(),
             k.phase_lane()
@@ -236,7 +255,7 @@ fn phase_knobs() {
     }
     assert_eq!(
         (
-            k.own_router_rows(),
+            k.own_router_rows(""),
             k.eager_rows(),
             k.phase_heavy(),
             k.phase_lane()
@@ -244,6 +263,27 @@ fn phase_knobs() {
         (2048, 2048, 2, 1)
     );
     k.parse("ranks:own_router_rows=0").unwrap();
-    assert_eq!(k.own_router_rows(), 0);
+    assert_eq!(k.own_router_rows(""), 0);
     assert!(k.parse("ranks:phase_lane=0").is_err());
+}
+
+/// Another crate reads what a kernel's own table says.
+#[test]
+fn tables_answer_others() {
+    crate::knob_table! {
+        kernel "table_test_own" as Own;
+        cap = 16, knob 0..=99;
+        cap = 64, chip "0xe223";
+    }
+    let mut knobs = Knobs::default();
+    let on = |knobs: &Knobs, chip| {
+        let knobs = knobs.for_plan(None, chip);
+        let own = Own::of(&knobs).cap();
+        assert_eq!(knobs.get_tabled("table_test_own", "cap"), Some(own));
+        own
+    };
+    assert_eq!(["", "0xe223"].map(|chip| on(&knobs, chip)), [16, 64]);
+    knobs.parse("table_test_own:cap=32").unwrap();
+    assert_eq!(["", "0xe223"].map(|chip| on(&knobs, chip)), [32; 2]);
+    assert_eq!(knobs.get_tabled("table_test_own", "other"), None);
 }

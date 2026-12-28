@@ -741,6 +741,14 @@ impl Knobs {
         self.read_opt(kernel, knob, None, &[])
     }
 
+    /// As `get`, else what its own table or default says.
+    pub fn get_tabled(&self, kernel: &str, knob: &str) -> Option<usize> {
+        let tables = KNOB_TABLES.iter().filter(|t| t.kernel == kernel);
+        let entries: Vec<_> = tables.flat_map(|t| t.entries).copied().collect();
+        let default = || find_knob(kernel, knob)?.default.map(|v| v as usize);
+        self.read_opt(kernel, knob, None, &entries).or_else(default)
+    }
+
     /// Active `(kernel:knob, value)` pairs for this scope.
     pub fn resolved(&self) -> Vec<(String, u64)> {
         let mut seen = Vec::new();
@@ -782,15 +790,15 @@ impl Knobs {
         base.then(self)
     }
 
-    /// Resolved `(own_rows, split_rows)` rank thresholds.
-    pub fn rank_thresholds(&self) -> (usize, usize) {
-        let tune = RankKnobs::of(self);
+    /// Resolved `(own_rows, split_rows)` rank thresholds on `chip`.
+    pub fn rank_thresholds(&self, chip: &str) -> (usize, usize) {
+        let tune = RankKnobs::at(self, Target { rows: 0, chip });
         (tune.own_rows(), tune.split_rows())
     }
 
     /// Minimum launch rows for owned-row MoE routing (`0` always replicates).
-    pub fn own_router_rows(&self) -> usize {
-        RankKnobs::of(self).own_router_rows()
+    pub fn own_router_rows(&self, chip: &str) -> usize {
+        RankKnobs::at(self, Target { rows: 0, chip }).own_router_rows()
     }
 
     /// Block width of `ranks:own_sketch` pick norms. Zero is off.
@@ -818,6 +826,15 @@ impl Knobs {
         RankKnobs::of(self).phase_heavy() as u64
     }
 
+    /// Steps a sum just before them runs itself at `target`.
+    pub fn sum_joins(&self, target: Target) -> &'static [&'static str] {
+        let on = JoinKnobs::at(self, target).intel_fuse_wide() != 0;
+        match on && (1..=JOIN_ROWS).contains(&target.rows) {
+            true => &WIDE_STEPS,
+            false => &[],
+        }
+    }
+
     /// `ranks:phase_lane`: the lane a sum group's readers run on.
     pub fn phase_lane(&self) -> u8 {
         RankKnobs::of(self).phase_lane() as u8
@@ -828,11 +845,27 @@ impl Knobs {
     }
 }
 
+/// Wide-residual steps that also norm what the next block reads.
+const WIDE_STEPS: [&str; 2] = ["intel_wide_write_read_norm", "intel_wide_write_read_norm2"];
+/// Most rows whose sums still take one round.
+const JOIN_ROWS: u64 = 64;
+
+knob_table! {
+    kernel "p2p_sum" as JoinKnobs;
+    // 1 runs a wide-residual step inside the sum before it.
+    intel_fuse_wide = 0, knob 0..=1;
+    intel_fuse_wide = 1, chip "0xe223";
+}
+
 knob_table! {
     kernel "ranks" as RankKnobs;
     split_rows = 4096, knob 0..=(u32::MAX as u64), env "TESSERA_SPLIT_ROWS";
     own_rows = 64, knob 0..=(u32::MAX as u64), env "TESSERA_OWN_ROWS";
+    // Checks up to 64 rows add up like one row.
+    own_rows = 65, chip "0xe223";
     own_router_rows = 1024, knob 0..=(u32::MAX as u64);
+    // The owned graph's twin has no card times yet.
+    own_router_rows = 1, chip "0xe223";
     own_sketch = 0, knob 0..=32;
     own_sketch_bare = 0, knob 0..=1;
     own_part8 = 0, knob 0..=1;

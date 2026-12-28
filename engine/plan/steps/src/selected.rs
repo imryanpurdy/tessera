@@ -129,6 +129,12 @@ pub struct Selected {
     pub strip_edges: Vec<(usize, usize)>,
     /// Ops strictly inside a strip region.
     pub strip_interior: Vec<bool>,
+    /// Whether freed scratch waits for the next sum.
+    pub apart: bool,
+    /// Whether a plan across ranks may pause between layers.
+    pub pauses: bool,
+    /// Whether each commit writes scratch of its own, to overlap.
+    pub commits_apart: bool,
 }
 
 impl Selected {
@@ -138,5 +144,16 @@ impl Selected {
             Home::Slice(of, _) => of,
             _ => v,
         }
+    }
+
+    /// Every value `op` writes, and the kept rows it compacts.
+    pub(crate) fn writes(&self, op: &Op) -> Vec<Val> {
+        let mut out = vec![op.write];
+        out.extend(&op.also);
+        if op.rule.contains("kv_compact") {
+            let kept = |v: &Val| matches!(self.values[v.0 as usize].home, Home::Kept { .. });
+            out.extend(op.reads.iter().map(|&r| self.base_val(r)).filter(kept));
+        }
+        out
     }
 }
