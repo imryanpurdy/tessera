@@ -2,11 +2,13 @@
 
 use tessera_engine_forward::probe::{launch_of, sample_at};
 use tessera_engine_forward::variants::{
-    Buckets, bucket_ranks, row_bucket_capped, row_bucket_for, zigzag_order,
+    Buckets, GraphVariant, bucket_ranks, own_thresholds, pick_graph, row_bucket_capped,
+    row_bucket_for, zigzag_order,
 };
 use tessera_engine_hooks::{Row, row_bucket};
 use tessera_engine_settings::FAST_MAX_ROWS;
-use tessera_lower::{Device, Knobs, Settings};
+use tessera_lower::{Device, Knobs, Platform, Settings};
+use tessera_models::mla;
 
 #[test]
 fn zigzag_balances_chunks() {
@@ -91,6 +93,29 @@ fn row_bucket_for_ranks() {
         }
     }
     assert_eq!(row_bucket_for(2048, 5), 2080);
+}
+
+/// A B70 splits rows from 65 on, over any ranks.
+#[test]
+fn split_rows_start() {
+    let plain = mla::stepper::<mla::RotatedMoe>(&mla::Config::glm53_small());
+    let splits = |(kind, chip): (&str, &str), ranks: usize, rows: usize| {
+        let device = Device::default().on(Platform::preset(kind, chip).unwrap());
+        let device = device.ranked(vec![0; ranks]);
+        let owned = Some(GraphVariant::new(plain.clone(), own_thresholds(&device).0));
+        let filled = row_bucket_capped(rows, bucket_ranks(&device), usize::MAX);
+        let graphs = (&plain, &owned, &None, &None);
+        let taken = pick_graph(graphs, &device, true, filled, &mut Vec::new());
+        !std::ptr::eq(taken, &plain)
+    };
+    let (b70, other) = (("intel", "0xe223"), ("cuda", "sm_120"));
+    for ranks in 2..=24 {
+        for rows in [1, 16, 33, 63, 64, 65, 80, 81, 96, 512, 2048] {
+            let split = splits(b70, ranks, rows);
+            assert_eq!(split, rows > 64, "{rows} rows on {ranks} ranks");
+        }
+    }
+    assert!(splits(other, 4, 64) && !splits(other, 4, 32));
 }
 
 #[test]

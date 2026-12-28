@@ -3,6 +3,7 @@
 use tessera_engine_hooks::{Row, row_bucket};
 use tessera_engine_settings::Asks;
 use tessera_graph::Graph;
+use tessera_graph_passes::Unshard;
 use tessera_lower::{Device, Wants};
 use tessera_run::Ranks;
 
@@ -51,13 +52,8 @@ pub(crate) fn build_split(graph: &Graph, entry: usize, min: usize) -> Variant {
         .map(|g| GraphVariant::new(g, min))
 }
 
-/// Builds the row-owned graph and replicated-router twin.
-pub(crate) fn build_owned(
-    graph: &Graph,
-    min: usize,
-    attn: bool,
-    (max_unshard, pairs): (usize, bool),
-) -> Variant {
+/// Builds the row-owned graph with `whole` weights and its router twin.
+pub(crate) fn build_owned(graph: &Graph, min: usize, whole: Option<Unshard>) -> Variant {
     let has_sum = graph.nodes.iter().any(|n| {
         matches!(
             &n.op,
@@ -67,10 +63,9 @@ pub(crate) fn build_owned(
     if !has_sum {
         return None;
     }
-    let opts = if attn {
-        tessera_graph_passes::OwnOpts::attn(max_unshard, pairs)
-    } else {
-        tessera_graph_passes::OwnOpts::PLAIN
+    let opts = match whole {
+        Some(whole) => tessera_graph_passes::OwnOpts::attn(whole),
+        None => tessera_graph_passes::OwnOpts::PLAIN,
     };
     let owned = tessera_graph_passes::own_rows_opts(graph, opts).ok()?;
     let rep_router = tessera_graph_passes::has_owned_router(&owned)
@@ -165,16 +160,21 @@ pub fn row_bucket_for(n: usize, ranks: usize) -> usize {
         .unwrap_or(n)
 }
 
+/// Least rows for owned rows and for splits on `device`.
+pub fn own_thresholds(device: &Device) -> (usize, usize) {
+    device.knobs.rank_thresholds(&device.platform.arch)
+}
+
 /// Rank alignment and own-rows floor (`1` legacy).
 pub fn bucket_ranks(device: &Device) -> (usize, usize) {
     let r = device.ranks();
-    let min_own = device.knobs.rank_thresholds().0;
+    let min_own = own_thresholds(device).0;
     if r <= 1 || r.is_power_of_two() || r > 24 || min_own == 0 {
         return (1, 0);
     }
     let w = device.division().0;
     if w.first().copied().unwrap_or(0) > 0 && w.windows(2).all(|p| p[0] == p[1]) {
-        (r, row_bucket(min_own))
+        (r, row_bucket_for(min_own, r))
     } else {
         (1, 0)
     }
@@ -265,7 +265,7 @@ fn even_rows(device: &Device, rows: usize) -> bool {
 }
 
 fn pick_owned<'a>(v: &'a GraphVariant, device: &Device, rows: usize) -> &'a Graph {
-    let cut = device.knobs.own_router_rows();
+    let cut = device.knobs.own_router_rows(&device.platform.arch);
     v.select(cut == 0 || rows < cut)
 }
 

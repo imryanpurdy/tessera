@@ -17,9 +17,12 @@ tessera-run = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
+tessera-engine-comm = { workspace = true }
+tessera-gpukit = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-models = { workspace = true }
 tessera-rules = { workspace = true }
 tessera-run-device = { workspace = true }
+tessera-steps = { workspace = true }
 tessera-testkit = { workspace = true }
 tessera-trace = { workspace = true }

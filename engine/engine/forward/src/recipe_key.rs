@@ -210,6 +210,7 @@ fn site_tag(site: Site) -> u32 {
         Site::Residual => 4,
         Site::Attention => 5,
         Site::Matmul => 6,
+        Site::Pick => 7,
     }
 }
 
