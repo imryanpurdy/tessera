@@ -8,6 +8,7 @@ mod mm;
 mod mm_bf16_narrow;
 mod mm_tall;
 mod picked_mxfp8;
+mod top_k;
 
 pub use gemv::{COMMON, GemvSite, accepts_epi, rows_site, rows_target};
 

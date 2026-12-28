@@ -970,6 +970,7 @@ mod mm_splitk_harness;
 pub mod mm_tall;
 pub mod mm_tall_card;
 pub mod picked;
+pub mod top_k;
 pub use gemv_harness::{
     gemv_epi_accepts, gemv_rowchunk_gate, mxfp4_off, mxfp8_v2_gpu_parity, narrow_bf16_checks,
     parity, picked_size_gate, xe2_gemv_dispatch,

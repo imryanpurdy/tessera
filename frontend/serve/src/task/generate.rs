@@ -343,6 +343,15 @@ pub(crate) fn most_draft_rows(slots: usize, draft_k: usize, copies: usize, chunk
     slots.saturating_mul(each).min(chunk)
 }
 
+/// Offline checks always cover all buckets.
+pub(super) fn warm_selection(o: &Options) -> Option<&[usize]> {
+    if tessera_engine::check::active() {
+        Some(&[])
+    } else {
+        o.warm.then_some(&o.warm_buckets)
+    }
+}
+
 /// Reports lowering on rank 0 and warms plans.
 pub(super) fn check_lowering(
     o: &Options,
@@ -351,7 +360,8 @@ pub(super) fn check_lowering(
 ) -> Result<(), String> {
     let show = !o.ranks.follows();
     let checking = tessera_engine::check::active();
-    if !(o.warm || checking || o.explain_lowering || o.require_fast_path) {
+    let selection = warm_selection(o);
+    if selection.is_none() && !o.explain_lowering && !o.require_fast_path {
         return Ok(());
     }
     let chunk = engine.chunk(o.max_batch_rows);
@@ -401,12 +411,19 @@ pub(super) fn check_lowering(
         Ok(())
     };
     agree_verdict(engine, &lowered)?;
+    let Some(only) = selection else {
+        return Ok(());
+    };
+    let selected = |r: &usize| only.is_empty() || only.contains(r);
     if !checking {
         let mut minimal = vec![("decode", 1, false, 1)];
         if chunk >= 2 {
             minimal.push(("prefill", 2, true, 2));
         }
         for (kind, rows, prefill, context) in minimal {
+            if !selected(&rows) {
+                continue;
+            }
             let w = engine.warm_minimal(rows, prefill);
             let r = warm_bucket((false, show, true), (kind, rows, context), w);
             agree_verdict(engine, &r)?;
@@ -425,6 +442,7 @@ pub(super) fn check_lowering(
             buckets.extend(decode.iter().map(|&r| ("decode", r, false, deep)));
         }
     }
+    buckets.retain(|(_, rows, _, _)| selected(rows));
     let warming = (o.progress).step("warm plans", Unit::Items, Some(buckets.len() as u64));
     let inner = warming.progress();
     engine.building(inner.clone());

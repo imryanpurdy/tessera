@@ -33,7 +33,20 @@ pub(crate) fn warm_contexts(base_end: usize, max_ctx: usize, deep: bool) -> Vec<
 
 impl DraftCore {
     /// Lowers and builds the plans of `items`.
-    pub(crate) fn warm_items(&mut self, items: Vec<WarmItem>) -> Result<(), Error> {
+    ///
+    /// `only` selects row counts. Empty selects all.
+    pub(crate) fn warm_items(
+        &mut self,
+        mut items: Vec<WarmItem>,
+        only: &[usize],
+    ) -> Result<(), Error> {
+        if !only.is_empty() {
+            items.retain(|(_, _, sizes)| {
+                sizes
+                    .iter()
+                    .any(|&(dim, n)| dim == Rows && only.contains(&(n as usize)))
+            });
+        }
         let graph = &self.graph;
         let specs: Vec<PlanSpec<'_>> = items
             .into_iter()
@@ -142,6 +155,11 @@ impl Drafter {
 
     /// Warms drafter plans across solo, batched, sampled, and deep-context buckets.
     pub fn warm(&mut self, max_prefill: usize) -> Result<(), Error> {
+        self.warm_buckets(max_prefill, &[])
+    }
+
+    /// Warms selected rows. Empty selects all buckets.
+    pub fn warm_buckets(&mut self, max_prefill: usize, only: &[usize]) -> Result<(), Error> {
         if let Some(steps) = self.core.runner.sync_cache_budget()? {
             self.core.plans.set_max_steps(steps);
         }
@@ -202,6 +220,6 @@ impl Drafter {
         self.push_ctx_pre_items(&prefill_buckets, &mut items);
         self.push_cached_warm_items(&mut items);
         self.push_overlap_warm_items(&solo_wants, &mut items);
-        self.core.warm_items(items)
+        self.core.warm_items(items, only)
     }
 }
