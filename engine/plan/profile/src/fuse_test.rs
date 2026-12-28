@@ -1,6 +1,6 @@
 use crate::fuse::{
-    AddNorm, check_add_norm, check_hc_post, check_map_norm_with, check_narrow_add_norm,
-    check_narrow_step, check_plain_add_with, rs_scratch_bytes, slot_dead_after,
+    AddNorm, WideSum, check_add_norm, check_hc_post, check_map_norm_with, check_narrow_add_norm,
+    check_narrow_step, check_plain_add_with, check_wide, rs_scratch_bytes, slot_dead_after,
 };
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::kernels::{AllReduce, Map, MapStage, ReduceScatter};
@@ -297,6 +297,102 @@ fn hc_post_gates() {
     // A live all-reduce output blocks the fold.
     let live = pl(p.steps, Some(ar));
     assert!(post(&live, &live.steps[1], &vals).is_none());
+}
+
+/// A bf16 sum, then a wide-residual step with `norms` norms.
+fn wide_case(norms: usize) -> Plan {
+    let (rows, width) = (2, 8);
+    let (narrow, wide) = (rows * width, rows * 3 * width);
+    let at = |b, len| slot(b, len, true);
+    let (src, total) = (at(0, narrow), at(1, narrow));
+    let mut reads = vec![at(2, wide), total, at(3, 3), at(4, 3)];
+    for k in 0..norms as u32 {
+        reads.extend([at(5 + 2 * k, 3), at(6 + 2 * k, width)]);
+    }
+    let mut outs = vec![at(9, narrow), at(10, narrow), at(11, wide)];
+    if norms == 1 {
+        outs.remove(1);
+    }
+    let sum = Step::new(ar_k(total, DType::Bf16), "t", vec![src], total);
+    two(
+        sum,
+        st(&reads, outs[0], &outs[1..], "intel_wide_write_read_norm"),
+    )
+}
+
+/// Checks the last step of `p` after `change`.
+fn wide_after(
+    p: &Plan,
+    norms: usize,
+    change: impl Fn(&mut Plan, &mut Vec<u32>),
+) -> Option<WideSum> {
+    let floors = [1e-5f32, 1e-6].map(f32::to_bits);
+    let head = [2, 3, 8, 0.5f32.to_bits(), 0.25f32.to_bits()];
+    let mut vals = [&head, &floors[..norms], &[1, 0xff]].concat();
+    let mut p = p.clone();
+    change(&mut p, &mut vals);
+    let wide = |s: &Step| s.kernel.name() == "intel_wide_write_read_norm";
+    let i = p.steps.iter().position(wide)?;
+    let ptr = |s: Slot| off(s) + s.offset as u64;
+    check_wide(&p, &p.steps[0], (i, &p.steps[i]), &vals, ptr)
+}
+
+/// A step that only reads `slot`.
+fn reader(slot: Slot) -> Step {
+    st(&[slot], Slot { buffer: 12, ..slot }, &[], "map")
+}
+
+#[test]
+fn wide_step_gates() {
+    let (one, both) = (wide_case(1), wide_case(2));
+    let a = wide_after(&one, 1, |_, _| ()).unwrap();
+    assert_eq!((a.from, a.outs), (10, [0, 19, 21]));
+    assert_eq!(a.reads, [12, 13, 14, 0, 0, 15, 16]);
+    assert_eq!((a.rows, a.streams, a.width), (2, 3, 8));
+    assert_eq!((a.floats, a.more), ([0.5, 0.25, 0.0, 1e-5], 0));
+    let b = wide_after(&both, 2, |_, _| ()).unwrap();
+    assert_eq!((b.outs, b.floats), ([20, 19, 21], [0.5, 0.25, 1e-5, 1e-6]));
+    assert_eq!(b.reads, [12, 13, 14, 15, 16, 17, 18]);
+    // One norm's values never fit two, nor a silent step.
+    let bad = |p: &Plan, norms, change: &dyn Fn(&mut Plan, &mut Vec<u32>)| {
+        assert!(wide_after(p, norms, change).is_none());
+    };
+    bad(&one, 2, &|_, _| ());
+    bad(&both, 1, &|_, _| ());
+    bad(&one, 1, &|_, vals| vals[6] = 0);
+    // One norm may send its floor twice, never two floors.
+    let twice = |b: f32| wide_after(&one, 1, |_, vals| vals.insert(6, b.to_bits()));
+    assert_eq!(twice(1e-5).unwrap().floats, a.floats);
+    assert!(twice(1e-6).is_none());
+    // A step between them may read all but the total.
+    let (src, total) = (one.steps[0].reads[0], one.steps[0].write);
+    let between = |read| wide_after(&one, 1, |p, _| p.steps.insert(1, reader(read))).is_some();
+    assert!(between(src) && !between(total));
+    // Each of these leaves the pair apart.
+    bad(&one, 1, &|p, _| p.steps[1].write = src);
+    bad(&one, 1, &|p, _| p.steps[1].also[0].buffer = 2);
+    bad(&one, 1, &|p, _| p.steps[1].reads[1] = src);
+    bad(&one, 1, &|p, _| p.steps[1].write.form = F32_FORM);
+    bad(&one, 1, &|p, _| p.steps[1].reads[5].len = 4);
+    bad(&one, 1, &|p, _| p.steps[0].kernel = ar_k(total, DType::F32));
+    bad(&one, 1, &|p, _| p.outputs = pl(vec![], Some(total)).outputs);
+    // Four more values a row ride behind the update.
+    let mut longer = one.clone();
+    let (src, total) = (slot(0, 24, true), slot(1, 24, true));
+    longer.steps[0] = Step::new(ar_k(total, DType::Bf16), "t", vec![src], total);
+    longer.steps[1].reads[1] = win(total, 0, 16);
+    let c = wide_after(&longer, 1, |_, _| ()).unwrap();
+    assert_eq!((c.reads[0], c.more, c.more_out), (12, 4, 11 + 32));
+    // Later steps may read those, never the update.
+    let later = |read| wide_after(&longer, 1, |p, _| p.steps.push(reader(read))).is_some();
+    assert!(later(win(total, 32, 8)) && !later(win(total, 0, 16)));
+    // The update leads, and every row brings as many values.
+    bad(&longer, 1, &|p, _| p.steps[1].reads[1].offset = 16);
+    bad(&longer, 1, &|p, _| p.steps[0].write.len = 23);
+    // The rest lands apart from what the launch still needs.
+    bad(&longer, 1, &|p, _| p.steps[1].write = win(total, 32, 16));
+    bad(&longer, 1, &|p, _| p.steps[1].reads[4] = win(total, 32, 3));
+    bad(&longer, 1, &|p, _| p.steps[0].reads[0] = win(total, 32, 24));
 }
 
 /// Rows and width of the reduce-scatter cases.

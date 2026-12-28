@@ -40,6 +40,24 @@ pub struct HcPostSum {
     pub io_bf16: bool,
 }
 
+/// Parameters for a fused all-reduce and wide-residual step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WideSum {
+    pub from: u64,
+    /// Streams, write, retain, then two read gates with gains.
+    pub reads: [u64; 7],
+    /// The sibling's input, this step's input and the streams.
+    pub outs: [u64; 3],
+    pub rows: usize,
+    pub streams: usize,
+    pub width: usize,
+    /// Values a row behind all updates, only added.
+    pub more: usize,
+    pub more_out: u64,
+    /// Write scale, most forget and two norm floors.
+    pub floats: [f32; 4],
+}
+
 /// The wire dtype of all-reduce `step`.
 pub fn wire(step: &Step) -> DType {
     step.kernel
@@ -516,6 +534,99 @@ pub fn check_hc_post(
         flags,
         wire: wire(step),
         io_bf16,
+    })
+}
+
+/// Checks an all-reduce and the wide-residual step reading it.
+pub fn check_wide(
+    plan: &Plan,
+    step: &Step,
+    (next_i, next): (usize, &Step),
+    vals: &[u32],
+    ptr: impl Fn(Slot) -> u64,
+) -> Option<WideSum> {
+    // Two norms bring one more gate, gain, floor and output.
+    let (two, n) = match (next.reads.len(), next.also.len()) {
+        (6, 1) => (false, 6),
+        (8, 2) => (true, 8),
+        _ => return None,
+    };
+    // The last two say whether and how streams come out.
+    let [rows, streams, width, scale, forget, floors @ .., 1, _] = vals else {
+        return None;
+    };
+    let floors = match floors {
+        [b] if !two => [0, *b],
+        // One norm may name its floor twice.
+        [a, b] if !two && a == b => [0, *b],
+        [a, b] if two => [*a, *b],
+        _ => return None,
+    };
+    let [rows, streams, width] = [rows, streams, width].map(|&v| v as usize);
+    let (src, total) = (step.reads[0], step.write);
+    let (wide, narrow) = (rows * streams * width, rows * width);
+    // Joined sums may carry other values behind the update.
+    let rest = total.len.checked_sub(narrow)?;
+    let more = rest.checked_div(rows).filter(|m| m * rows == rest)?;
+    let part = |skip: usize, len: usize| Slot {
+        offset: total.at(skip),
+        len,
+        ..total
+    };
+    let update = part(0, narrow);
+    let behind = (more > 0).then(|| part(narrow, rest));
+    let some = |k: usize| two.then_some(k);
+    let from = [
+        Some(0),
+        Some(2),
+        Some(3),
+        some(4),
+        some(5),
+        Some(n - 2),
+        Some(n - 1),
+    ];
+    let reads = from.map(|k| k.map(|k| next.reads[k]));
+    let outs = [
+        two.then(|| next.also[0]),
+        Some(next.write),
+        next.also.last().copied(),
+    ];
+    let lens = [wide, streams, streams, streams, width, streams, width];
+    let sized = |slots: &[Option<Slot>], lens: &[usize]| {
+        let fits = |(s, len): (&Slot, _)| s.len == len && form_bf16(*s) == Some(true);
+        let pairs = slots.iter().zip(lens);
+        pairs.filter_map(|(s, &l)| Some((s.as_ref()?, l))).all(fits)
+    };
+    // The update never lands, so nothing else may read it.
+    let since = plan.steps[..next_i].iter().rev();
+    let mut since = since.take_while(|s| !slot_same(s.write, total));
+    let other = since.any(|s| s.reads.iter().any(|&r| slot_overlaps(r, update)));
+    // Rows write while the first group still sends `src`.
+    let clear = |o: &Slot| {
+        let apart = |r: &Slot| !slot_overlaps(*o, *r);
+        apart(&src) && next.reads.iter().all(apart)
+    };
+    let mixed = |o: &Slot| behind.is_some_and(|b| slot_overlaps(*o, b));
+    let fits = wire(step) == DType::Bf16
+        && io_bf16(src, total) == Some(true)
+        && slot_same(next.reads[1], update)
+        && sized(&reads, &lens)
+        && sized(&outs, &[narrow, narrow, wide])
+        && outs.iter().chain([&behind]).flatten().all(clear)
+        && !outs.iter().flatten().any(mixed)
+        && !other
+        && slot_dead_after(plan, next_i, update);
+    let at = |s: Option<Slot>| s.map_or(0, &ptr);
+    fits.then(|| WideSum {
+        from: ptr(src),
+        reads: reads.map(at),
+        outs: outs.map(at),
+        rows,
+        streams,
+        width,
+        more,
+        more_out: at(behind),
+        floats: [*scale, *forget, floors[0], floors[1]].map(f32::from_bits),
     })
 }
 

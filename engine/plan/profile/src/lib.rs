@@ -19,6 +19,9 @@ mod overrides_test;
 #[cfg(test)]
 mod profile_test;
 mod tally;
+pub mod vote;
+#[cfg(test)]
+mod vote_test;
 mod watch;
 
 use std::collections::BTreeMap;
