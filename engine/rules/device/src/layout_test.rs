@@ -127,6 +127,17 @@ fn form_kinds_hold() {
     assert_eq!(form_kind("trellis_k4_rot"), form_kind("trellis_k4"));
 }
 
+/// Forms outside the header have numbers of their own.
+#[test]
+fn host_kinds_hold() {
+    let mut codes: Vec<u32> = FORM_KINDS.iter().map(|e| e.1).collect();
+    codes.extend(HOST_KINDS.iter().map(|k| k.2));
+    let all = codes.len();
+    codes.sort_unstable();
+    codes.dedup();
+    assert_eq!(codes.len(), all);
+}
+
 /// Exhaustive 2^20 parity test for FP16/CVT `decode_q7x_e4m3x4`.
 #[test]
 fn q7x_cvt_exact() {
