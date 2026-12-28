@@ -36,7 +36,7 @@ pub use mtp_headless::{
     BatchDrafts, draft_batch_headless, flush_mtp, run_first_batch, split_tail_prefill,
     warm_batch_ple,
 };
-pub use solo_pool::SoloPool;
+pub use solo_pool::{PagedPool, SoloPool};
 pub use speculate::{Drafter, TapJob};
 pub use tessera_engine_hooks::DraftProbe;
 use tessera_speculate_core::spec_len;
@@ -96,7 +96,23 @@ pub fn run_dflash_chunks<T>(
     jobs: &[T],
     taps: &mut impl ChunkTaps<T>,
 ) -> Result<DraftBatch, tessera_engine_hooks::Error> {
-    let max_rows = draft_ctx.max(drafter.slots() * block);
+    run_dflash_chunks_wide(drafter, (draft_ctx, block), jobs, taps, false)
+}
+
+/// Runs `jobs` in chunks on narrow or wide entry.
+pub fn run_dflash_chunks_wide<T>(
+    drafter: &mut Drafter,
+    (draft_ctx, block): (usize, usize),
+    jobs: &[T],
+    taps: &mut impl ChunkTaps<T>,
+    wide: bool,
+) -> Result<DraftBatch, tessera_engine_hooks::Error> {
+    let entry = if wide && drafter.wide_block().is_some() {
+        3
+    } else {
+        0
+    };
+    let max_rows = draft_ctx.max(drafter.slots() * block.max(drafter.max_block()));
     let mut raw = Vec::with_capacity(jobs.len());
     let mut i = 0;
     while i < jobs.len() {
@@ -116,8 +132,11 @@ pub fn run_dflash_chunks<T>(
                 let tap_jobs: Vec<TapJob<'_>> =
                     jobs[i..end].iter().map(|j| taps.tap_job(j)).collect();
                 let keys: Vec<_> = tap_jobs.iter().map(|j| j.gumbel).collect();
-                let wants = drafter.draft_wants_for_keys(&keys);
-                (drafter.pack_taps_batch(&tap_jobs, wants), keys)
+                let wants = drafter.draft_wants_keys_at(entry, &keys);
+                (
+                    drafter.pack_taps_batch_wide(&tap_jobs, wants, entry == 3),
+                    keys,
+                )
             };
             let packed = {
                 let mut sync = |code| taps.sync_min(code);
@@ -169,12 +188,13 @@ pub fn dflash_sig(d: &Drafter) -> [usize; 11] {
         | (usize::from(d.d2t().is_some()) << 7)
         | (usize::from(has_markov) << 8)
         | (usize::from(has_logits) << 9)
-        | (usize::from(d.has_ctx_pre()) << 10);
+        | (usize::from(d.has_ctx_pre()) << 10)
+        | (usize::from(d.wide_cached()) << 11);
     [
         d.slots(),
         d.context(),
-        d.block(),
-        d.draft_k(),
+        d.block() | (d.wide_block().unwrap_or(0) << 16),
+        d.draft_k() | (d.wide_draft_k().unwrap_or(0) << 16),
         d.sliding_window().unwrap_or(0),
         d.stage_cap(),
         d.tap_width(),
@@ -243,3 +263,128 @@ macro_rules! impl_kept_peer {
 
 impl_kept_peer!(MtpDrafter);
 impl_kept_peer!(DflyDrafter);
+
+#[doc(hidden)]
+pub mod entry_deps {
+    pub use tessera_engine_hooks as hooks;
+    pub use tessera_engine_settings as settings;
+    pub use tessera_lower as lower;
+    pub use tessera_speculate_core as core;
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! spec_entry {
+    (
+        $ty:ty,
+        $policy:ty,
+        $field:ident $(, boot = $boot:ident)? $(, gumbel = $gumbel:ident $(, draft_temp_cap = $cap:ident $(, tree = $tree:ident)?)?)?,
+        |$this:ident, $target:ident, $req:ident, $p:ident, $emit:ident| $body:expr
+    ) => {
+        impl<'a> $ty {
+            $(
+                /// Configures adaptive or truncated draft length selection.
+                pub fn with_spec_len(
+                    mut self,
+                    spec_len: $crate::entry_deps::core::spec_len::SpecLen,
+                ) -> Self {
+                    self.$boot = spec_len.clone();
+                    self.$field.spec = spec_len;
+                    self
+                }
+
+                /// Takes runtime speculation knobs.
+                pub fn with_knobs(
+                    mut self,
+                    knob: impl Fn(&str, &str) -> Option<usize>,
+                ) -> Self {
+                    self.$field.apply_knobs(&self.$boot, &knob);
+                    self
+                }
+
+                /// Swaps live knobs without dropping timing state.
+                pub fn apply_knobs(&mut self, knobs: &$crate::entry_deps::lower::Knobs) {
+                    self.target.set_knobs(knobs);
+                    self.$field
+                        .apply_knobs(&self.$boot, &|k, n| self.target.knob(k, n));
+                }
+            )?
+
+            /// Sets the maximum prompt rows per prefill step.
+            pub fn with_prefill_chunk(mut self, rows: usize) -> Self {
+                self.prefill_chunk = Some(rows.max(1));
+                self
+            }
+
+            /// Starts or flushes dynamic profiling on the target engine.
+            pub fn settle(&mut self) -> Result<(), $crate::entry_deps::hooks::Error> {
+                self.target.settle()
+            }
+
+            /// Follows rank 0's speculative requests until dismissed.
+            pub fn follow(&mut self) -> Result<(), $crate::entry_deps::hooks::Error> {
+                let $this = self;
+                $crate::solo::follow_loop(
+                    $this.target,
+                    <$policy>::decode,
+                    |$target, $req, $p| {
+                        let $emit: &mut dyn FnMut($crate::entry_deps::hooks::Event) -> bool =
+                            &mut |_| true;
+                        $crate::entry_deps::core::follow::agree_solo_target($target)?;
+                        $body?;
+                        Ok(())
+                    },
+                )
+            }
+
+            /// Greedy speculative decoding matching target output token-for-token.
+            pub fn generate(
+                &mut self,
+                request: $crate::entry_deps::hooks::Request,
+                emit: &mut dyn FnMut($crate::entry_deps::hooks::Event) -> bool,
+            ) -> Result<$crate::entry_deps::core::spec_len::SpecStats, $crate::entry_deps::hooks::Error> {
+                let $this = self;
+                let $p = $this.$field.fresh();
+                #[allow(unused_mut, unused_assignments)]
+                let mut gumbel = false;
+                #[allow(unused_mut, unused_assignments)]
+                let mut draft_temp_cap = None;
+                #[allow(unused_mut, unused_assignments)]
+                let mut tree = None;
+                $(
+                    gumbel = $this.$gumbel;
+                    $(
+                        draft_temp_cap = $this.$cap;
+                        $(tree = $this.$tree;)?
+                    )?
+                )?
+                let mut $req = $crate::solo::SpecReq {
+                    guided: request.is_guided(),
+                    request,
+                    chunk: $this.prefill_chunk,
+                    gumbel,
+                    draft_temp_cap,
+                    tree,
+                    residual: true,
+                };
+                $this.target.settle()?;
+                if !$crate::solo::start_req($this.target, &mut $req, emit, |w| $p.encode(w))? {
+                    $this.target.settle()?;
+                    return Ok($crate::entry_deps::core::spec_len::SpecStats::default());
+                }
+                let _guard = $crate::entry_deps::settings::metrics::enter_request(
+                    $req.request.tokens.len(),
+                    $crate::entry_deps::core::is_lead($this.target),
+                );
+                let ($target, $emit) = (&mut *$this.target, emit);
+                let stats = $crate::entry_deps::core::follow::agree_solo_target($target)
+                    .and_then(|()| $body);
+                $target.clear_slot_visual_local(0);
+                if stats.is_ok() || $target.rank().is_none() {
+                    $target.settle()?;
+                }
+                stats
+            }
+        }
+    };
+}

@@ -2949,6 +2949,7 @@ name = "tessera-cuda-ds41"
 version = "0.1.0"
 dependencies = [
  "tessera-cuda-attention",
+ "tessera-cuda-ds41-index",
  "tessera-cuda-ds41-route",
  "tessera-cuda-int8",
  "tessera-cuda-linear",
@@ -2959,6 +2960,24 @@ dependencies = [
  "tessera-interp",
  "tessera-kernels",
  "tessera-linear",
+ "tessera-lower",
+ "tessera-rule-cases",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
+]
+
+[[package]]
+name = "tessera-cuda-ds41-index"
+version = "0.1.0"
+dependencies = [
+ "tessera-cuda-attention",
+ "tessera-device",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-hca",
+ "tessera-interp",
+ "tessera-kernels",
  "tessera-lower",
  "tessera-rule-cases",
  "tessera-run",
@@ -3156,6 +3175,7 @@ name = "tessera-cuda-relu2"
 version = "0.1.0"
 dependencies = [
  "tessera-cuda-ds41",
+ "tessera-cuda-ds41-index",
  "tessera-cuda-ds41-route",
  "tessera-cuda-int8",
  "tessera-cuda-linear",
@@ -3755,6 +3775,23 @@ dependencies = [
  "tessera-kernels",
  "tessera-linear",
  "tessera-lower",
+ "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
+name = "tessera-intel-relu2"
+version = "0.1.0"
+dependencies = [
+ "tessera-device",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-intel-relu2",
+ "tessera-linear",
+ "tessera-lower",
+ "tessera-mem",
+ "tessera-rules",
  "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
@@ -4543,6 +4580,7 @@ dependencies = [
  "tessera-cuda-delta",
  "tessera-cuda-dflash",
  "tessera-cuda-ds41",
+ "tessera-cuda-ds41-index",
  "tessera-cuda-ds41-route",
  "tessera-cuda-fitq",
  "tessera-cuda-gqa256",
@@ -4568,6 +4606,7 @@ dependencies = [
  "tessera-hca",
  "tessera-intel-attention",
  "tessera-intel-linear",
+ "tessera-intel-relu2",
  "tessera-intel-trellis",
  "tessera-interp",
  "tessera-kernels",
@@ -4747,6 +4786,7 @@ dependencies = [
  "tessera-engine",
  "tessera-engine-comm",
  "tessera-engine-hooks",
+ "tessera-engine-settings",
  "tessera-graph",
  "tessera-interp",
  "tessera-kv",

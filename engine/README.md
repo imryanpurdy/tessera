@@ -67,6 +67,7 @@ and tokens.
 <tr><td>&emsp;<a href="rules/cuda-delta">cuda-delta/</a></td><td>tessera-cuda-delta</td><td>CUDA Gated DeltaNet, Mamba-2 SSM and conv kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-dflash">cuda-dflash/</a></td><td>tessera-cuda-dflash</td><td>CUDA fused DFlash bridge, refine, and selector kernels</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-ds41">cuda-ds41/</a></td><td>tessera-cuda-ds41</td><td>CUDA Blackwell rules for DeepSeek-V4.1 sparse attention and pooling</td></tr>
+<tr><td>&emsp;<a href="rules/cuda-ds41-index">cuda-ds41-index/</a></td><td>tessera-cuda-ds41-index</td><td>CUDA Blackwell rule for DeepSeek-V4.1 sparse indexing</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-ds41-route">cuda-ds41-route/</a></td><td>tessera-cuda-ds41-route</td><td>CUDA Blackwell rules for DeepSeek-V4.1 routing, engram and RoPE tails</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-fitq">cuda-fitq/</a></td><td>tessera-cuda-fitq</td><td>CUDA FITQ 1.0 dense and MoE kernels and lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-gqa256">cuda-gqa256/</a></td><td>tessera-cuda-gqa256</td><td>CUDA GQA-256, D=512 GQA, shared ReLU^2 and small matmul kernels</td></tr>
@@ -92,6 +93,7 @@ and tokens.
 <tr><td>&emsp;<a href="rules/hca">hca/</a></td><td>tessera-hca</td><td>Hierarchical compressed attention kernels registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/intel-attention">intel-attention/</a></td><td>tessera-intel-attention</td><td>Intel Xe2 OpenCL C attention lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/intel-linear">intel-linear/</a></td><td>tessera-intel-linear</td><td>Intel Xe2 OpenCL C linear matmul and GEMV lowering rules</td></tr>
+<tr><td>&emsp;<a href="rules/intel-relu2">intel-relu2/</a></td><td>tessera-intel-relu2</td><td>Intel Xe2 rules for picked MXFP4 experts</td></tr>
 <tr><td>&emsp;<a href="rules/intel-trellis">intel-trellis/</a></td><td>tessera-intel-trellis</td><td>Intel Xe2 EXLR8 trellis decode rules</td></tr>
 <tr><td>&emsp;<a href="rules/kernels">kernels/</a></td><td>tessera-kernels</td><td>Kernels and the lowering rules for each</td></tr>
 <tr><td>&emsp;<a href="rules/linear">linear/</a></td><td>tessera-linear</td><td>Generated matmul kernels, registered as lowering rules</td></tr>
