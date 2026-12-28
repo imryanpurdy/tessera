@@ -1,239 +1,241 @@
 // Picked MXFP4 products: a thread owns sixteen output rows.
 
-#ifndef INTEL_RELU2_LANES
-#define INTEL_RELU2_LANES
+#pragma OPENCL FP_CONTRACT OFF
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+#pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 
-#define L_ALL __attribute__((opencl_unroll_hint))
+#define UNROLL __attribute__((opencl_unroll_hint))
 
-// One lane's weight dwords in a chunk, read eight wide.
-#define L_DW (17 * L_UNITS)
-#define L_WIDE (L_DW / 8)
-#define L_IN (128u * L_UNITS)
+// A part: 256 inputs, 34 weight words per output row.
+#define PART 256u
+#define WORDS 34u
 
 // Rows interleave until the pitch is a legal surface.
-#define L_PITCH (4 * L_STEP * L_ROW)
-#define L_COL(tile, lane) \
-    ((tile) / L_STEP * (16u * L_STEP) + (tile) % L_STEP + L_STEP * (lane))
+#define STEP (1u + PARTS % 2u)
+#define PITCH ((int)(4u * STEP * PARTS * WORDS))
+#define COLUMN(tile, lane) \
+    ((tile) / STEP * (16u * STEP) + (tile) % STEP + STEP * (lane))
 
-// Reads and prefetches of 128 inputs.
+// Runs of 128 inputs, eight a lane.
 #ifdef X_BF16
-#define L_RAW ushort8
-#define L_XREAD(p) intel_sub_group_block_read_us8(p)
-#define L_XFETCH(p) intel_sub_group_block_prefetch_us8(p)
-#define L_XVAL(r, j) as_float((uint)((const ushort *)(r))[j] << 16u)
+#define X_T ushort
+#define X_RUN ushort8
+#define X_READ(p) intel_sub_group_block_read_us8(p)
+#define X_AT(runs, j) from_bf16(((const ushort *)(runs))[j])
 #else
-#define L_RAW uint8
-#define L_XREAD(p) intel_sub_group_block_read8((global const uint *)(p))
-#define L_XFETCH(p) intel_sub_group_block_prefetch_ui8((global const uint *)(p))
-#define L_XVAL(r, j) as_float(((const uint *)(r))[j])
+#define X_T float
+#define X_RUN uint8
+#define X_READ(p) intel_sub_group_block_read8((global const uint *)(p))
+#define X_AT(runs, j) as_float(((const uint *)(runs))[j])
 #endif
 
-// Starts one chunk's weight reads without waiting.
-static inline void lane_load(global const uint *w, int2 at, uint ch, uint *q) {
-    int px = at.x + (int)(ch * L_DW);
-    L_ALL for (uint j = 0u; j < L_WIDE; j++) {
-        intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
-            (global void *)w, L_PITCH, L_N / L_STEP, L_PITCH,
-            (int2)(px + 8 * (int)j, at.y), q + 8u * j);
-    }
-    ulong row = (ulong)at.y + (ulong)get_sub_group_local_id();
-    global const uint *tail = w + row * (L_PITCH / 4) + (ulong)px;
-    L_ALL for (uint j = 8u * L_WIDE; j < L_DW; j++) {
-        q[j] = tail[j];
-    }
+#ifdef Y_BF16
+#define Y_T ushort
+#define Y_OF(v) to_bf16(v)
+#else
+#define Y_T float
+#define Y_OF(v) (v)
+#endif
+
+#ifdef GATE_BF16
+#define GATE_T ushort
+#define GATE_AT(v) from_bf16(v)
+#else
+#define GATE_T float
+#define GATE_AT(v) (v)
+#endif
+
+static inline float from_bf16(ushort v) {
+    return as_float((uint)v << 16u);
 }
 
-// The same, with the chunk's inputs on their way.
-static inline void lane_ahead(
-    global const uint *w,
-    int2 at,
-    uint ch,
-    uint *q,
-    A_PTR x) {
-    lane_load(w, at, ch, q);
-    L_ALL for (uint u = 0u; u < L_UNITS; u++) {
-        L_XFETCH(x + ch * L_IN + u * 128u);
+static inline ushort to_bf16(float v) {
+    uint b = as_uint(v);
+    return (ushort)((b + 0x7fffu + ((b >> 16u) & 1u)) >> 16u);
+}
+
+// Rounds a product to its stored format.
+static inline float product(float v) {
+#ifdef MID_BF16
+    return from_bf16(to_bf16(v));
+#else
+    return v;
+#endif
+}
+
+static inline float finish(float v) {
+    v = product(v);
+#ifdef CLAMP_BITS
+    float cap = as_float((uint)CLAMP_BITS);
+    v = cap * tanh(fmin(fmax(v * (1.0f / cap), -8.0f), 8.0f));
+#endif
+#ifdef RELU2
+    v = fmax(v, 0.0f);
+    v *= v;
+#endif
+    return v;
+}
+
+// Reads one part of sixteen rows, a row a lane.
+static inline void load_part(global const uint *w, int2 at, uint *q) {
+    UNROLL for (int j = 0; j < 4; j++) {
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
+            (global void *)w, PITCH, N / STEP, PITCH,
+            (int2)(at.x + 8 * j, at.y), q + 8 * j);
     }
+    ulong row = (ulong)at.y + (ulong)get_sub_group_local_id();
+    global const uint *tail = w + row * (PITCH / 4) + (ulong)at.x;
+    q[32] = tail[32];
+    q[33] = tail[33];
 }
 
 // Nibble `i` of block `b` as its value times 2^-126.
-static inline float lane_code(const uint *q, uint b, uint i) {
+static inline float code(const uint *q, uint b, uint i) {
     uint bit = b * 136u + 8u + i * 4u;
-    uint t = q[bit >> 5u] << (28u - (bit & 31u));
-    return as_float((uint)((int)t >> 6) & 0x81c00000u);
+    uint top = q[bit >> 5u] << (28u - (bit & 31u));
+    return as_float((uint)((int)top >> 6) & 0x81c00000u);
 }
 
-// Sums one chunk. Scaling by powers of two is exact.
-static inline float lane_sum(const uint *q, A_PTR x) {
-    L_RAW raw[L_UNITS];
-    L_ALL for (uint u = 0u; u < L_UNITS; u++) {
-        raw[u] = L_XREAD(x + u * 128u);
+// Sums one part. Scaling by powers of two is exact.
+static inline float sum_part(const uint *q, global const X_T *x) {
+    X_RUN runs[2] = {X_READ(x), X_READ(x + 128)};
+    float v[16];
+    float most = 0.0f;
+    UNROLL for (uint j = 0u; j < 16u; j++) {
+        v[j] = X_AT(runs, j);
+        most = fmax(most, fabs(v[j]));
     }
-    float xv[8 * L_UNITS];
-    float top = 0.0f;
-    L_ALL for (uint j = 0u; j < 8u * L_UNITS; j++) {
-        xv[j] = L_XVAL(raw, j);
-        top = fmax(top, fabs(xv[j]));
-    }
-    uint e = max(as_uint(sub_group_reduce_max(top)) >> 23u, 127u);
+    uint e = max(as_uint(sub_group_reduce_max(most)) >> 23u, 127u);
     float lift = as_float((381u - e) << 23u);
-    L_ALL for (uint j = 0u; j < 8u * L_UNITS; j++) {
-        xv[j] *= lift;
+    UNROLL for (uint j = 0u; j < 16u; j++) {
+        v[j] *= lift;
     }
     float acc = 0.0f;
-    L_ALL for (uint b = 0u; b < 4u * L_UNITS; b++) {
+    UNROLL for (uint b = 0u; b < 8u; b++) {
         // An initializer list costs every thread a load.
         float s[4];
-        L_ALL for (uint i = 0u; i < 4u; i++) {
+        UNROLL for (uint i = 0u; i < 4u; i++) {
             s[i] = 0.0f;
         }
-        L_ALL for (uint i = 0u; i < 32u; i++) {
+        UNROLL for (uint i = 0u; i < 32u; i++) {
             uint at = b * 32u + i;
-            float xi = sub_group_broadcast(xv[at >> 4u], at & 15u);
-            s[i & 3u] = fma(lane_code(q, b, i), xi, s[i & 3u]);
+            float xi = sub_group_broadcast(v[at >> 4u], at & 15u);
+            s[i & 3u] = fma(code(q, b, i), xi, s[i & 3u]);
         }
-        uint eb = q[(b * 17u) >> 2u] >> (((b * 17u) & 3u) << 3u);
-        acc = fma(mx4_e8m0(eb), (s[0] + s[1]) + (s[2] + s[3]), acc);
+        uint scale = q[(b * 17u) >> 2u] >> (((b * 17u) & 3u) << 3u);
+        float block = (s[0] + s[1]) + (s[2] + s[3]);
+        acc = fma(as_float((scale & 0xffu) << 23u), block, acc);
     }
     return acc * as_float((e - 1u) << 23u);
 }
 
-// One thread's share of an expert, two chunks in flight.
-static inline float lane_part(
+// One thread's share of the expert `raw`.
+static inline float share(
     global const uchar *w,
-    A_PTR x,
+    uint raw,
+    global const X_T *x,
     uint tile,
     uint part) {
-    global const uint *wp = (global const uint *)w;
-    // Block reads need cache-line bases.
-    if (((ulong)w & 63ul) != 0ul) {
-        return as_float(0x7fc00000u);
-    }
-    x += part * (L_IN * L_CHUNKS);
+    ulong row = (ulong)(raw - FIRST) * STRIDE + OFFSET;
+    global const uint *expert =
+        (global const uint *)w + row * (PARTS * WORDS);
     int2 at = (int2)(
-        (int)(tile % L_STEP * L_ROW + part * (L_DW * L_CHUNKS)),
-        (int)(tile / L_STEP * 16u));
-    uint a[L_DW];
-    lane_load(wp, at, 0u, a);
-#if L_CHUNKS == 1
-    return lane_sum(a, x);
-#else
-    uint b[L_DW];
-    lane_ahead(wp, at, 1u, b, x);
-    float acc = 0.0f;
-    __attribute__((opencl_unroll_hint(1)))
-    for (uint ch = 0u; ch < L_CHUNKS; ch += 2u) {
-        bool more = ch + 2u < L_CHUNKS;
-        acc += lane_sum(a, x + ch * L_IN);
-        if (more) {
-            lane_ahead(wp, at, ch + 2u, a, x);
-        }
-        acc += lane_sum(b, x + (ch + 1u) * L_IN);
-        if (more) {
-            lane_ahead(wp, at, ch + 3u, b, x);
-        }
-    }
-    return acc;
-#endif
+        (int)((tile % STEP * PARTS + part) * WORDS),
+        (int)(tile / STEP * 16u));
+    uint q[WORDS];
+    load_part(expert, at, q);
+    return sum_part(q, x + part * PART);
 }
 
-// Adds each team's shares first, then the parts.
-static inline float lane_total(local const float *sums, uint lane) {
-    float total = 0.0f;
-    L_ALL for (uint p = 0u; p < L_SPLIT; p += L_TEAM) {
-        float part = sums[p * 16u + lane];
-        L_ALL for (uint s = 1u; s < L_TEAM; s++) {
-            part += sums[(p + s) * 16u + lane];
-        }
-        total = p == 0u ? part : total + part;
+// The parts of one expert, added in order.
+static inline float total(local const float *sums, uint lane) {
+    float v = sums[lane];
+    UNROLL for (uint p = 1u; p < PARTS; p++) {
+        v += sums[p * 16u + lane];
     }
-    return total;
+    return v;
 }
 
-#define L_SIG(NAME, THREADS) \
+// Whether this card holds the expert `raw`.
+#define HELD(raw) ((raw) - FIRST < COUNT)
+
+#define ENTRY(NAME, THREADS) \
     __attribute__((intel_reqd_sub_group_size(16))) \
     __attribute__((reqd_work_group_size(16 * (THREADS), 1, 1))) \
     kernel void NAME
 
-#define L_EXPERT(raw) \
-    (w + ((ulong)((raw) - L_FIRST) * L_STRIDE + L_OFFSET) * (4ul * L_ROW))
+#ifndef TOP
 
-// Whether this card holds expert `raw`.
-#define L_HELD(raw) ((raw) - L_FIRST < L_COUNT)
-
-// Neighbouring tiles start together, then the next row's.
-#define L_GROUP_ROW ((uint)get_group_id(0) / L_NEAR)
-#define L_GROUP_TILE \
-    ((uint)get_group_id(1) * L_NEAR + (uint)get_group_id(0) % L_NEAR)
-
-#ifndef L_TOP
-
-// Up products: the parts of one expert, added in order.
-L_SIG(intel_mxfp4_up_lanes, L_SPLIT)(
-    A_PTR x, global const uchar *w, global const uint *ids, O_PTR out) {
-    local float sums[L_SPLIT][16];
+// Products of one pick a row.
+ENTRY(intel_mxfp4_up, PARTS)(
+    global const X_T *x,
+    global const uchar *w,
+    global const uint *ids,
+    global Y_T *out) {
+    local float sums[PARTS][16];
     uint part = get_sub_group_id();
     uint lane = get_sub_group_local_id();
-    uint row = L_GROUP_ROW;
-    uint tile = L_GROUP_TILE;
-    ulong to = (ulong)row * L_N + (ulong)L_COL(tile, lane);
+    uint row = get_group_id(0);
+    uint tile = get_group_id(1);
+    ulong to = (ulong)row * N + COLUMN(tile, lane);
     uint raw = ids[row];
-    if (!L_HELD(raw)) {
+    if (!HELD(raw)) {
         if (part == 0u) {
-            O_ST1(out, to, 0.0f);
+            out[to] = Y_OF(0.0f);
         }
         return;
     }
-    A_PTR xp = x + (ulong)(row / L_REPEAT) * L_K;
-    sums[part][lane] = lane_part(L_EXPERT(raw), xp, tile, part);
+    x += (ulong)(row / REPEAT) * (PARTS * PART);
+    sums[part][lane] = share(w, raw, x, tile, part);
     barrier(CLK_LOCAL_MEM_FENCE);
     if (part == 0u) {
-        O_ST1(out, to, mx4_finish(lane_total(sums[0], lane)));
+        out[to] = Y_OF(finish(total(sums[0], lane)));
     }
 }
 
 #else
 
-// Down products of all picks, mixed in pick order.
-L_SIG(intel_mxfp4_mix_lanes, L_SPLIT * L_TOP)(
-    A_PTR x, global const uchar *w, global const uint *ids,
-    G_PTR gates, O_PTR out) {
-    local float sums[L_TOP][L_SPLIT][16];
-    uint sg = get_sub_group_id();
+// Products of all picks, mixed in pick order.
+ENTRY(intel_mxfp4_mix, PARTS * TOP)(
+    global const X_T *x,
+    global const uchar *w,
+    global const uint *ids,
+    global const GATE_T *gates,
+    global Y_T *out) {
+    local float sums[TOP][PARTS][16];
+    uint thread = get_sub_group_id();
     uint lane = get_sub_group_local_id();
-    uint tok = L_GROUP_ROW;
-    uint pick = sg / L_SPLIT;
-    uint row = tok * L_TOP;
+    uint token = get_group_id(0);
+    uint tile = get_group_id(1);
+    uint pick = thread / PARTS;
+    uint part = thread % PARTS;
+    ulong row = (ulong)token * TOP;
     // One pick a lane, loaded before anything needs `out`.
     uint own = 0u;
     float gate = 0.0f;
-    if (lane < L_TOP) {
+    if (lane < TOP) {
         own = ids[row + lane];
-        gate = G_AT(gates, row + lane);
+        gate = GATE_AT(gates[row + lane]);
     }
     uint raw = sub_group_broadcast(own, pick);
     float sum = 0.0f;
-    if (L_HELD(raw)) {
-        A_PTR xp = x + (ulong)((row + pick) / L_REPEAT) * L_K;
-        sum = lane_part(L_EXPERT(raw), xp, L_GROUP_TILE, sg % L_SPLIT);
+    if (HELD(raw)) {
+        x += (row + pick) / REPEAT * (PARTS * PART);
+        sum = share(w, raw, x, tile, part);
     }
-    sums[pick][sg % L_SPLIT][lane] = sum;
+    sums[pick][part][lane] = sum;
     barrier(CLK_LOCAL_MEM_FENCE);
-    if (sg != 0u) {
+    if (thread != 0u) {
         return;
     }
     float acc = 0.0f;
-    L_ALL for (uint p = 0u; p < L_TOP; p++) {
-        float val = lane_total(sums[p][0], lane);
-#ifdef MID_BF16
-        val = bf2f(f2bf(val));
-#endif
-        float next = fma(sub_group_broadcast(gate, p), val, acc);
-        acc = L_HELD(sub_group_broadcast(own, p)) ? next : acc;
+    UNROLL for (uint p = 0u; p < TOP; p++) {
+        float v = product(total(sums[p][0], lane));
+        float next = fma(sub_group_broadcast(gate, p), v, acc);
+        // Absent experts add nothing, whatever their gate.
+        acc = HELD(sub_group_broadcast(own, p)) ? next : acc;
     }
-    ulong to = (ulong)tok * L_N + (ulong)L_COL(L_GROUP_TILE, lane);
-    O_ST1(out, to, acc);
+    out[(ulong)token * N + COLUMN(tile, lane)] = Y_OF(acc);
 }
 
-#endif
 #endif

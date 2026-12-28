@@ -6,6 +6,7 @@ use tessera_graph::{
     Act, DType, Dim, DimExpr, Entry, EntryKind, Graph, Op, Output, Port, Role, Row, Stage,
     TensorType,
 };
+use tessera_intel_relu2::testutil::base::{PLAIN, b70_platform, bf16_bytes};
 use tessera_intel_relu2::testutil::pf_mix::{
     bf16_ulp, pf_chain_parity, pf_host_bf16, pf_mix_cpu_parity, pf_mix_host, pf_mix_lowering_gate,
     pf_mix_ocloc_gate,
@@ -18,7 +19,6 @@ use tessera_intel_relu2::testutil::tile::{
     both_host_parity, both_plans, lines_host_parity, tile_cuts_agree, tile_epilogue,
     tile_host_parity, tile_ocloc, tile_plans, tile_strange,
 };
-use tessera_intel_relu2::testutil::{b70_platform, bf16_bytes};
 use tessera_interp::run as interp_run;
 use tessera_lower::form::named;
 use tessera_lower::{Backend, Compute, Device, Pick, Pins, Settings, Tensor, Weight, lower};
@@ -64,10 +64,11 @@ fn pf_shares_groups() {
         node,
     });
     let (mx4, bf16) = (named("mxfp4").unwrap(), named("bf16").unwrap());
-    let dev = Device::default()
+    let mut dev = Device::default()
         .on(b70_platform())
         .pinned(Pins::all(mx4).activations(bf16).outputs(bf16))
         .with_compute(Compute::Bf16);
+    dev.knobs.parse(PLAIN).expect("a knob");
     let plan = lower(&g, 0, &[(Rows, 100)], &dev).expect("lower two passes");
     let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
     let count = |want: &str| names.iter().filter(|n| **n == want).count();

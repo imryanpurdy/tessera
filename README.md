@@ -213,7 +213,8 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/rules/composites">composites/</a></td><td>tessera-composites</td><td>Named composites: the ports and values a rule reads, checked against traces</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cpu">cpu/</a></td><td>tessera-cpu</td><td>CPU kernels for matmuls: short bodies over a dot primitive</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-attention">cuda-attention/</a></td><td>tessera-cuda-attention</td><td>CUDA MLA, GQA, and indexer kernels, registered as lowering rules</td></tr>
-<tr><td>&emsp;&emsp;<a href="engine/rules/cuda-delta">cuda-delta/</a></td><td>tessera-cuda-delta</td><td>CUDA Gated DeltaNet, Mamba-2 SSM and conv kernels, registered as lowering rules</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/cuda-conv">cuda-conv/</a></td><td>tessera-cuda-conv</td><td>CUDA ragged causal conv kernels, registered as lowering rules</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/cuda-delta">cuda-delta/</a></td><td>tessera-cuda-delta</td><td>CUDA Gated DeltaNet and Mamba-2 SSM kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-dflash">cuda-dflash/</a></td><td>tessera-cuda-dflash</td><td>CUDA fused DFlash bridge, refine, and selector kernels</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-ds41">cuda-ds41/</a></td><td>tessera-cuda-ds41</td><td>CUDA Blackwell rules for DeepSeek-V4.1 sparse attention and pooling</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-ds41-index">cuda-ds41-index/</a></td><td>tessera-cuda-ds41-index</td><td>CUDA Blackwell rule for DeepSeek-V4.1 sparse indexing</td></tr>
@@ -246,7 +247,7 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/rules/intel-joined">intel-joined/</a></td><td>tessera-intel-joined</td><td>Intel Xe2 kernels that join small neighbouring launches</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/intel-kernels">intel-kernels/</a></td><td>tessera-intel-kernels</td><td>Intel Xe2 wide-residual, routing, and activation lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/intel-linear">intel-linear/</a></td><td>tessera-intel-linear</td><td>Intel Xe2 OpenCL C linear matmul and GEMV lowering rules</td></tr>
-<tr><td>&emsp;&emsp;<a href="engine/rules/intel-relu2">intel-relu2/</a></td><td>tessera-intel-relu2</td><td>Intel Xe2 MXFP4 MoE and ReLU^2 lowering rules</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/intel-relu2">intel-relu2/</a></td><td>tessera-intel-relu2</td><td>Intel Xe2 rules for picked MXFP4 experts</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/intel-trellis">intel-trellis/</a></td><td>tessera-intel-trellis</td><td>Intel Xe2 EXLR8 trellis decode rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/intel-xrows">intel-xrows/</a></td><td>tessera-intel-xrows</td><td>Intel Xe2 DPAS matmul for 1 to 64 rows</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/kernels">kernels/</a></td><td>tessera-kernels</td><td>Kernels and the lowering rules for each</td></tr>

@@ -12,11 +12,12 @@ use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Backend, Compute, Device, Pins, Plan, Source, lower};
 use tessera_testkit::graphs::push_node;
 
+use super::base::{
+    CL_SHIM, HOST_RT, bf2f, e2m1_decode, e8m0_decode, f2bf, ref_relu2, run_host_cl, with_knobs,
+    ze_fields,
+};
 use super::live::lined;
 use super::prefill::{build_meta, picked_graph};
-use super::{
-    CL_SHIM, HOST_RT, bf2f, e2m1_decode, e8m0_decode, f2bf, ref_relu2, run_host_cl, ze_fields,
-};
 use crate::prefill::{PF_BM, PF_BN, PF_THREADS, PfKey};
 use crate::prefill_tile::{Cut, Fixed, Then, tile_entry, tile_text};
 
@@ -24,10 +25,10 @@ use crate::prefill_tile::{Cut, Fixed, Then, tile_entry, tile_text};
 pub const TOP: usize = 10;
 
 /// Knob that turns the tile kernel off.
-pub const OFF: &str = "intel_picked_mxfp4:pf_tile=0";
+pub const OFF: &str = "intel_lined_mxfp4:pf_tile=0";
 
 /// Knob that keeps both products in launches of their own.
-pub const ON: &str = "intel_picked_mxfp4:pf_tile=1";
+pub const ON: &str = "intel_lined_mxfp4:pf_tile=1";
 
 /// Bound of the epilogue's tanh.
 const CAP: f32 = 16.0;
@@ -860,13 +861,11 @@ pub fn try_plan(
         pins = pins.pin(path, named(form).expect("a form"));
     }
     let chip = Platform::preset("intel", "0xe223").expect("the chip");
-    let mut dev = Device::default()
+    let dev = Device::default()
         .on(chip)
         .pinned(pins)
         .with_compute(Compute::Bf16);
-    for knob in knobs.split_whitespace() {
-        dev.knobs.parse(knob).expect("a knob");
-    }
+    let dev = with_knobs(dev, knobs);
     lower(g, 0, &[(Rows, rows as u64)], &dev)
 }
 

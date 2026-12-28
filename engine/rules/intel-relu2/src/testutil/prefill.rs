@@ -12,12 +12,12 @@ use tessera_testkit::graphs::{push_node, push_picked_entry};
 use crate::common::MXFP4_KILL;
 use crate::group::{max_tiles, meta_len};
 use crate::prefill::{PF_BM, PF_BN, PF_SLM, PF_THREADS, PfKey, match_prefill, pf_load};
-use crate::testutil::group::assert_ze_slm;
-use crate::testutil::pf_mix::mix_graph;
-use crate::testutil::{
+use crate::testutil::base::{
     ALONE, CL_SHIM, HOST_RT, RefSpec, b70_platform, bf2f, check_ze_spec, e2m1_decode, e8m0_decode,
     f2bf, other_platform, pack_mx4_block, pack_mx4_edge, ref_mx4_picked, run_host_cl, with_knobs,
 };
+use crate::testutil::group::assert_ze_slm;
+use crate::testutil::pf_mix::mix_graph;
 
 const CAP16_BITS: u32 = 16.0f32.to_bits();
 
@@ -328,10 +328,7 @@ pub fn pf_lowering_gate() {
     assert!(match_prefill(&t_ot, r_ot).is_none(), "non-B70 must reject");
 
     let mut dev_off = dev_b70.clone();
-    dev_off
-        .knobs
-        .parse("intel_picked_mxfp4:on=0")
-        .expect("knob");
+    dev_off.knobs.parse("intel_lined_mxfp4:on=0").expect("knob");
     let (t_off, r_off) = build_tree(&g_tp4, 20, &dev_off, 1, 0);
     assert!(match_prefill(&t_off, r_off).is_none(), "on=0 must reject");
 
@@ -864,7 +861,7 @@ pub fn pf_card_plan(g: &Graph, rows: usize, on: bool) -> Plan {
         .on(b70_platform())
         .pinned(pins)
         .with_compute(Compute::Bf16);
-    let knobs = if on { ALONE } else { "intel_picked_mxfp4:on=0" };
+    let knobs = if on { ALONE } else { "intel_lined_mxfp4:on=0" };
     let dev = with_knobs(dev, knobs);
     lower(g, 0, &[(Rows, rows as u64)], &dev).expect("lower card plan")
 }

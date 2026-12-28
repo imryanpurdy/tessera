@@ -44,7 +44,8 @@ fn device(down: &str, knob: Option<&str>) -> Device {
         compute: Compute::Bf16,
         ..Recipe::default()
     };
-    if let Some(knob) = knob {
+    // As the server for this model sets it.
+    for knob in ["intel_picked_mxfp4:on=0"].into_iter().chain(knob) {
         recipe.shape.parse(knob).expect("a knob");
     }
     recipe.settle();

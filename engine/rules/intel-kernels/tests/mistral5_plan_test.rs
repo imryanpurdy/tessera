@@ -270,6 +270,9 @@ fn clamp_graph(dt: DType) -> Graph {
     g
 }
 
+/// Leaves plain experts to the larger kernels.
+const PLAIN: &str = "intel_picked_mxfp4:on=0";
+
 /// Checks Mistral 5 Intel rules fire on B70 only.
 #[test]
 fn mistral5_plan_audit() {
@@ -285,10 +288,11 @@ fn mistral5_plan_audit() {
         let form = if bf16 { BF16_FORM } else { F32_FORM };
         let mp = Pins::all(mx4).activations(form).outputs(form);
         let ip = Pins::default().activations(form).outputs(form);
-        let b70_m = Device::default()
+        let mut b70_m = Device::default()
             .on(b70.clone())
             .pinned(mp.clone())
             .with_compute(Compute::Bf16);
+        b70_m.knobs.parse(PLAIN).expect("a knob");
         let oth_m = Device::default()
             .on(other.clone())
             .pinned(mp)
@@ -359,10 +363,11 @@ fn mistral5_prompt_experts() {
     ] {
         let mut g = moe_graph(dt);
         g.dims[0] = Dim::bounded(Rows, 4096);
-        let dev = Device::default()
+        let mut dev = Device::default()
             .on(Platform::preset("intel", "0xe223").expect("the chip"))
             .pinned(Pins::all(mx4).activations(form).outputs(form))
             .with_compute(Compute::Bf16);
+        dev.knobs.parse(PLAIN).expect("a knob");
         for rows in [65, 512, 2048, 4096] {
             let tags = plan_tags(&g, rows, &dev);
             let ours = |(_, kernel): &&(String, String)| {

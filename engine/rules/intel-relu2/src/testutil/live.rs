@@ -7,12 +7,12 @@ use std::thread;
 use tessera_graph::{DimExpr, Graph, Op, Port, Role};
 use tessera_testkit::graphs::push_node;
 
+use super::base::{CL_SHIM, HOST_RT, check_ze_spec, round_bf16, run_host_cl};
+use super::flight::{Data, EXCHANGE, Product, SHIM, TOP, floats, four_cards, same_bits};
 use super::group::floats_bytes;
-use super::lanes::{Data, EXCHANGE, Product, SHIM, TOP, floats, four_cards, same_bits};
 use super::order::{Case, DOWN, Launch, cases};
 use super::tile::{self, both_graph, steps, try_plan};
-use super::{CL_SHIM, HOST_RT, check_ze_spec, round_bf16, run_host_cl};
-use crate::lanes::UP_ENTRY;
+use crate::flight::UP_ENTRY;
 pub use crate::live::LIVE_ENTRY as ENTRY;
 use crate::live::{self, live_text};
 
@@ -342,12 +342,12 @@ pub fn plans() {
         }
     }
     // The first product may take its prompt kernel earlier.
-    let early = "intel_picked_mxfp4:pf_min_rows=161";
+    let early = "intel_lined_mxfp4:pf_min_rows=161";
     for rows in [17, 64] {
         let got = names(rows, early).expect("a plan");
         assert_eq!(got, ["intel_mxfp4_group", "intel_mxfp4_tile", ENTRY]);
     }
-    let none = names(1, "intel_picked_mxfp4:live_max_rows=0");
+    let none = names(1, "intel_lined_mxfp4:live_max_rows=0");
     let why = none.expect_err("no plan");
     assert!(why.contains("mxfp4_lines"), "{why}");
 }

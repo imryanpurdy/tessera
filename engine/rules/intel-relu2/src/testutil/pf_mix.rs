@@ -15,13 +15,13 @@ use tessera_testkit::graphs::push_node;
 use crate::group::{GROUP_KERNEL, GROUP_THREADS, group_groups, max_tiles, meta_len};
 use crate::pf_mix::{PF_MIX_MAX_GX, PF_MIX_THREADS, PfMixKey, pf_mix_grid, propose_pf_mix};
 use crate::prefill::{PF_BM, PF_BN, PF_THREADS, PfKey};
-use crate::testutil::group::{GROUP_SHIM, group_rt};
-use crate::testutil::prefill::{KillGuard, PfCardCase, build_tree, make_x};
-use crate::testutil::{
+use crate::testutil::base::{
     ALONE, CL_SHIM, HOST_RT, RefSpec, b70_platform, bf2f, bf16_bytes, check_ze_spec, e2m1_decode,
     e8m0_decode, f2bf, other_platform, pack_mx4_block, ref_mx4_picked, ref_relu2, round_bf16,
     run_host_cl, with_knobs,
 };
+use crate::testutil::group::{GROUP_SHIM, group_rt};
+use crate::testutil::prefill::{KillGuard, PfCardCase, build_tree, make_x};
 
 /// Builds one picked MXFP4 down-projection followed by `Op::Mix(1)`.
 pub(crate) fn mix_graph(experts: u64, k_top: u64, n: u64, k: u64, bf16: bool, ep: bool) -> Graph {
@@ -175,10 +175,7 @@ pub fn pf_mix_lowering_gate() {
         .pinned(pins_bf)
         .with_compute(Compute::Bf16);
     let mut dev_off = dev_bf.clone();
-    dev_off
-        .knobs
-        .parse("intel_picked_mxfp4:on=0")
-        .expect("knob");
+    dev_off.knobs.parse("intel_lined_mxfp4:on=0").expect("knob");
     for (tag, dev) in [
         ("exact", &dev_exact),
         ("other", &dev_other),

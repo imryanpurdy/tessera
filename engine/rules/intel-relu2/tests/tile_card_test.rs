@@ -49,8 +49,8 @@ fn knobs(short: &str) -> String {
     let each = ["min_rows=161"].into_iter().chain(short.split_whitespace());
     let full: Vec<_> = each
         .map(|k| match k.starts_with("live") {
-            true => format!("intel_picked_mxfp4:{k}"),
-            false => format!("intel_picked_mxfp4:pf_{k}"),
+            true => format!("intel_lined_mxfp4:{k}"),
+            false => format!("intel_lined_mxfp4:pf_{k}"),
         })
         .collect();
     full.join(" ")
@@ -616,7 +616,7 @@ fn few_rows_keep_their_kernel() {
         assert_eq!(kept, few, "{toks} rows: {names:?}");
     }
     // The limit counts picks, so 65 ends the kernel early.
-    let early = "intel_picked_mxfp4:pf_min_rows=65";
+    let early = "intel_lined_mxfp4:pf_min_rows=65";
     for (toks, few) in [(6, true), (7, false)] {
         let names = steps(&tile_plan(&graph, toks, early));
         assert_eq!(names == ["intel_mxfp4_up_lanes"], few, "{toks} rows");

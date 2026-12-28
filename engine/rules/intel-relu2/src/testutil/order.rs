@@ -1,8 +1,8 @@
 //! One order of additions for 1 to 64 rows.
 
-use super::lanes::{Data, Product, TOP};
+use super::base::{bf2f, e2m1_decode, e8m0_decode};
+use super::flight::{Data, Product, TOP};
 use super::tile::stream;
-use super::{bf2f, e2m1_decode, e8m0_decode};
 
 /// Launch sizes at which a row keeps the same bits.
 pub const ROWS: [usize; 10] = [1, 2, 4, 8, 16, 17, 24, 32, 48, MOST];

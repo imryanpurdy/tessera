@@ -15,7 +15,7 @@ use crate::common::{
     COMMON_KERNEL, LINES, LINES_KERNEL, Mx4Site, Mx4Tune, build_defs, lined_site, mx4_on, mx4_tune,
     token_rows,
 };
-use crate::lanes::{Fixed, Forms};
+use crate::flight::{Fixed, Forms};
 use crate::{GUESS, INTEL_LACKS, Leaked, group_needs, intel, leak_cached};
 
 /// OpenCL source body.

@@ -12,12 +12,12 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Compute, Device, Pins, Plan, Recipe, Scoped, Site, Source, lower};
 
 use crate::common::MXFP4_KILL;
-use crate::lanes::UP_ENTRY;
+use crate::flight::UP_ENTRY;
+use crate::testutil::base::{b70_platform, other_platform, with_knobs, xe2_platform};
 use crate::testutil::group::{StepSig, add_relu2, add_ty, add_weight, make_moe, sig_of};
-use crate::testutil::{b70_platform, other_platform, with_knobs, xe2_platform};
 
 /// Knob for the same text at every row count.
-pub(super) const SAME: &str = "intel_picked_mxfp4:lane_fine_rows=65536";
+pub(super) const SAME: &str = "intel_lined_mxfp4:lane_fine_rows=65536";
 
 #[derive(Clone, Copy)]
 pub(super) struct GraphCfg {
@@ -178,7 +178,7 @@ pub fn lower_gate() {
     }
     // Eight runs of inputs do not split in three.
     let odd = GraphCfg::new([64, 128, 1024, 4], true, true, 16.0);
-    let halves = Some("intel_picked_mxfp4:lane_up_split=2");
+    let halves = Some("intel_lined_mxfp4:lane_up_split=2");
     for (knobs, want) in [(None, None), (halves, Some(UP_ENTRY))] {
         let got = entry(&b70, odd, 2, Compute::Bf16, knobs);
         assert_eq!(got.as_deref(), want);
@@ -198,6 +198,7 @@ pub fn lower_gate() {
             .on(b70.clone())
             .pinned(pins)
             .with_compute(Compute::Bf16);
+        let dev = with_knobs(dev, "");
         let plan = lower(&g_mid, 0, &[(Rows, 1)], &dev).expect("lower mid");
         let step = plan
             .steps
@@ -218,7 +219,7 @@ pub fn lower_gate() {
         let got = entry(&b70, up, toks, Compute::Exact, None);
         assert_eq!(got.as_deref(), want, "exact t={toks}");
     }
-    let off = Some("intel_picked_mxfp4:on=0");
+    let off = Some("intel_lined_mxfp4:on=0");
     for (chip, toks, knobs) in [
         (&b70, 65u64, None),
         (&other_platform(), 1, None),

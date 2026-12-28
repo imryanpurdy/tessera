@@ -8,6 +8,8 @@ use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::{Coded, Matmul};
 use tessera_lower::{T, Term, Tree, plan_target};
 
+use crate::site::PickedMxfp4Tune;
+
 /// Shared OpenCL C helpers prepended to every MXFP4 kernel.
 pub(crate) const COMMON_KERNEL: &str = include_str!("common.kernel");
 
@@ -21,7 +23,7 @@ pub(crate) const MXFP4_KILL: &str = "TESSERA_DISABLE_INTEL_MXFP4";
 const MAX_DIM: usize = (u32::MAX as usize) - 1024;
 
 tessera_lower::knob_table! {
-    kernel "intel_picked_mxfp4" as Mx4Tune;
+    kernel "intel_lined_mxfp4" as Mx4Tune;
     on = 0, knob 0..=1;
     on = 1, chip "0xe223";
     pf_min_rows = 161, knob 1..=65536;
@@ -119,9 +121,11 @@ pub(crate) struct Mx4Site {
 /// Storage of experts with a line for each input.
 pub(crate) const LINES: &str = "mxfp4_lines";
 
-/// Checks picked MXFP4 site forms, dimensions, and overflow bounds.
+/// Plain MXFP4, where `IntelPickedMxfp4` is turned off.
 pub(crate) fn check_site(tree: &Tree, mat: T) -> Option<Mx4Site> {
-    site_of(tree, mat, "mxfp4")
+    let site = site_of(tree, mat, "mxfp4")?;
+    let taken = PickedMxfp4Tune::at(&tree.knobs, plan_target(tree, site.rows)).on() == 1;
+    (!taken).then_some(site)
 }
 
 /// The same for whole experts stored as `LINES`.

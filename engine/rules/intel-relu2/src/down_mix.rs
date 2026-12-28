@@ -6,7 +6,7 @@ use tessera_lower::{Compute, Draft, Read, T, Tree};
 
 use crate::INTEL_LACKS;
 use crate::common::{check_site, mx4_on, mx4_tune, token_rows, use_prefill};
-use crate::lanes::{Forms, IntelMxfp4Lanes};
+use crate::flight::{Forms, IntelMxfp4Lanes};
 
 fn propose_dmix(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let mix = match_mix(tree, at)?;

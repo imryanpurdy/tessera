@@ -138,6 +138,7 @@ impl Spec {
             ..Recipe::default()
         };
         r.share_kept((self.slots * self.context) as usize);
+        r.shape.parse("intel_picked_mxfp4:on=0").expect("a knob");
         for knob in knobs.split(',').map(str::trim).filter(|k| !k.is_empty()) {
             match knob.strip_prefix("bar:") {
                 Some(rule) => r.scoped.push(barred(rule)),

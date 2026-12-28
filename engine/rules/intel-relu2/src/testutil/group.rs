@@ -21,8 +21,8 @@ use crate::group::{
     GROUP_ENTRY, GROUP_KERNEL, GROUP_SLM, GROUP_THREADS, group_draft, group_groups, max_tiles,
     meta_len,
 };
-use crate::testutil::{
-    CL_SHIM, HOST_RT, b70_platform, check_ze_limits, f2bf, run_host_cl, ze_fields,
+use crate::testutil::base::{
+    CL_SHIM, HOST_RT, b70_platform, check_ze_limits, f2bf, run_host_cl, with_knobs, ze_fields,
 };
 
 /// OpenCL shim additions for subgroup operations on words.
@@ -866,15 +866,12 @@ fn group_card_plan(bf16: bool, m: usize, force_pf: bool) -> Plan {
     let pins = tessera_lower::Pins::all(mx4)
         .activations(form)
         .outputs(form);
-    let mut dev = Device::default()
+    let dev = Device::default()
         .on(b70_platform())
         .pinned(pins)
         .with_compute(Compute::Bf16);
-    if force_pf {
-        dev.knobs
-            .parse("intel_picked_mxfp4:pf_min_rows=1")
-            .expect("pf knob");
-    }
+    let early = "intel_lined_mxfp4:pf_min_rows=1";
+    let dev = with_knobs(dev, if force_pf { early } else { "" });
     lower(&g, 0, &[(Rows, m as u64)], &dev).expect("lower group card")
 }
 

@@ -2566,7 +2566,7 @@ name = "tessera-attention"
 version = "0.1.0"
 dependencies = [
  "tessera-codegen",
- "tessera-cuda-delta",
+ "tessera-cuda-conv",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-host",
@@ -2897,6 +2897,23 @@ dependencies = [
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
+ "tessera-lower",
+ "tessera-rule-cases",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
+name = "tessera-cuda-conv"
+version = "0.1.0"
+dependencies = [
+ "tessera-attention",
+ "tessera-device",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-kernels",
  "tessera-lower",
  "tessera-rule-cases",
  "tessera-run",
@@ -3248,7 +3265,7 @@ version = "0.1.0"
 dependencies = [
  "tessera-attention",
  "tessera-cuda-attention",
- "tessera-cuda-delta",
+ "tessera-cuda-conv",
  "tessera-cuda-rocm-attention",
  "tessera-device",
  "tessera-gpukit",
@@ -3851,10 +3868,12 @@ dependencies = [
  "tessera-interp",
  "tessera-linear",
  "tessera-lower",
+ "tessera-mem",
  "tessera-rules",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
+ "tessera-trace",
 ]
 
 [[package]]
@@ -4666,6 +4685,7 @@ dependencies = [
  "tessera-attention",
  "tessera-cpu",
  "tessera-cuda-attention",
+ "tessera-cuda-conv",
  "tessera-cuda-delta",
  "tessera-cuda-dflash",
  "tessera-cuda-ds41",
@@ -4880,6 +4900,7 @@ dependencies = [
  "tessera-engine",
  "tessera-engine-comm",
  "tessera-engine-hooks",
+ "tessera-engine-settings",
  "tessera-graph",
  "tessera-interp",
  "tessera-kv",

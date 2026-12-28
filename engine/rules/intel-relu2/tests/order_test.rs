@@ -1,6 +1,6 @@
 //! The reference order of additions for 1 to 64 rows.
 
-use tessera_intel_relu2::testutil::lanes::{Product, four_cards};
+use tessera_intel_relu2::testutil::flight::{Product, four_cards};
 use tessera_intel_relu2::testutil::order::{UNIT, UNITS, Unit, cases, row};
 use tessera_intel_relu2::testutil::tile::stream;
 use tessera_rules as _;

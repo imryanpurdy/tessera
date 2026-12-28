@@ -12,11 +12,11 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Arg, Compute, Device, Knobs, Pins, Plan, Recipe, Scoped, Site, lower};
 use tessera_testkit::graphs::{push_node, push_picked_entry};
 
+use super::base::{b70_platform, other_platform, with_knobs};
 use super::decode::SAME;
 use super::group::{add_ty, sig_of, step_defs};
-use super::{b70_platform, other_platform, with_knobs};
 use crate::common::MXFP4_KILL;
-use crate::lanes::MIX_ENTRY;
+use crate::flight::MIX_ENTRY;
 
 /// Rule name registered by `down_mix`.
 const RULE: &str = "intel_mxfp4_dmix";
@@ -181,7 +181,7 @@ pub fn dmix_lowering_gate() {
     let short = dmix_graph([64, 4, 64, 96, 64, 0], true, false);
     for p in [
         lower_dmix(&other, &gb, 1, true, None, None),
-        lower_dmix(&b70, &gb, 1, true, None, Some("intel_picked_mxfp4:on=0")),
+        lower_dmix(&b70, &gb, 1, true, None, Some("intel_lined_mxfp4:on=0")),
         lower_dmix(&b70, &gb, 65, true, None, None),
         lower_dmix(&b70, &short, 1, true, None, None),
     ] {
@@ -272,6 +272,7 @@ fn dmix_row_invar() {
             scoped: sc,
             ..Recipe::default()
         });
+        let dev = with_knobs(dev, "");
         let prompts = many.iter().filter(|_| pf);
         for &m in few.iter().chain(prompts) {
             let plan = lower(&g, 0, &[(Rows, m)], &dev).expect("scoped");
@@ -284,8 +285,8 @@ fn dmix_row_invar() {
     // Fixed-dim graph resolves row knobs by token count.
     let g_fix = dmix_graph_at([512, 10, 768, 1024, 768, 0], true, false, Some(2));
     for (spec, on) in [
-        ("intel_picked_mxfp4:on=0,rows=16..64", true),
-        ("intel_picked_mxfp4:on=0,rows=1..8", false),
+        ("intel_lined_mxfp4:on=0,rows=16..64", true),
+        ("intel_lined_mxfp4:on=0,rows=1..8", false),
     ] {
         let mut shape = Knobs::default();
         shape.parse(spec).expect("row knob");
@@ -298,6 +299,7 @@ fn dmix_row_invar() {
             .on(b70.clone())
             .with(&rec)
             .with_compute(Compute::Exact);
+        let dev = with_knobs(dev, "");
         let plan = lower(&g_fix, 0, &[], &dev).expect("fixed");
         assert_eq!(plan.steps.iter().any(|s| s.rule == RULE), on, "{spec}");
     }

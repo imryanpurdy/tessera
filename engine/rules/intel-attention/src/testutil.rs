@@ -1,6 +1,7 @@
 //! Shared builders for Intel Xe2 attention rule tests.
 
 pub mod dsa;
+mod fibers;
 mod listed_fp8_card;
 mod listed_fp8_gate;
 mod listed_fp8_harness;

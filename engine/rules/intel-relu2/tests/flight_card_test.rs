@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use tessera_gpukit::testing;
 use tessera_graph::DType;
-use tessera_intel_relu2::testutil::lanes::{Data, Product, TOP, four_cards, same_bits};
+use tessera_intel_relu2::testutil::flight::{Data, Product, TOP, four_cards, same_bits};
 use tessera_interp::{Tensor, run};
 use tessera_lower::{Backend, Pick, Plan, Settings, Slot};
 use tessera_rules as _;
@@ -268,8 +268,8 @@ fn every_expert_on_card() {
 
 /// Knobs that cut the work in other ways.
 fn variants(p: Product) -> [Vec<String>; 2] {
-    let knob = |text: String| format!("intel_picked_mxfp4:{text}");
-    let fine = "lane_mix_split=2 intel_picked_mxfp4:lane_fine_rows";
+    let knob = |text: String| format!("intel_lined_mxfp4:{text}");
+    let fine = "lane_mix_split=2 intel_lined_mxfp4:lane_fine_rows";
     let splits = match p.mix {
         true => vec![
             "lane_mix_split=1".into(),

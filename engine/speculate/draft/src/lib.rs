@@ -36,7 +36,7 @@ pub use mtp_headless::{
     BatchDrafts, draft_batch_headless, flush_mtp, run_first_batch, split_tail_prefill,
     warm_batch_ple,
 };
-pub use solo_pool::SoloPool;
+pub use solo_pool::{PagedPool, SoloPool};
 pub use speculate::{Drafter, TapJob};
 pub use tessera_engine_hooks::DraftProbe;
 use tessera_speculate_core::spec_len;
@@ -265,20 +265,48 @@ impl_kept_peer!(MtpDrafter);
 impl_kept_peer!(DflyDrafter);
 
 #[doc(hidden)]
+pub mod entry_deps {
+    pub use tessera_engine_hooks as hooks;
+    pub use tessera_engine_settings as settings;
+    pub use tessera_lower as lower;
+    pub use tessera_speculate_core as core;
+}
+
+#[doc(hidden)]
 #[macro_export]
 macro_rules! spec_entry {
     (
         $ty:ty,
         $policy:ty,
-        $field:ident $(=> $setter:ident)? $(, gumbel = $gumbel:ident $(, draft_temp_cap = $cap:ident $(, tree = $tree:ident)?)?)?,
+        $field:ident $(, boot = $boot:ident)? $(, gumbel = $gumbel:ident $(, draft_temp_cap = $cap:ident $(, tree = $tree:ident)?)?)?,
         |$this:ident, $target:ident, $req:ident, $p:ident, $emit:ident| $body:expr
     ) => {
         impl<'a> $ty {
             $(
                 /// Configures adaptive or truncated draft length selection.
-                pub fn $setter(mut self, $field: $policy) -> Self {
-                    self.$field = $field;
+                pub fn with_spec_len(
+                    mut self,
+                    spec_len: $crate::entry_deps::core::spec_len::SpecLen,
+                ) -> Self {
+                    self.$boot = spec_len.clone();
+                    self.$field.spec = spec_len;
                     self
+                }
+
+                /// Takes runtime speculation knobs.
+                pub fn with_knobs(
+                    mut self,
+                    knob: impl Fn(&str, &str) -> Option<usize>,
+                ) -> Self {
+                    self.$field.apply_knobs(&self.$boot, &knob);
+                    self
+                }
+
+                /// Swaps live knobs without dropping timing state.
+                pub fn apply_knobs(&mut self, knobs: &$crate::entry_deps::lower::Knobs) {
+                    self.target.set_knobs(knobs);
+                    self.$field
+                        .apply_knobs(&self.$boot, &|k, n| self.target.knob(k, n));
                 }
             )?
 
@@ -289,20 +317,20 @@ macro_rules! spec_entry {
             }
 
             /// Starts or flushes dynamic profiling on the target engine.
-            pub fn settle(&mut self) -> Result<(), tessera_engine_hooks::Error> {
+            pub fn settle(&mut self) -> Result<(), $crate::entry_deps::hooks::Error> {
                 self.target.settle()
             }
 
             /// Follows rank 0's speculative requests until dismissed.
-            pub fn follow(&mut self) -> Result<(), tessera_engine_hooks::Error> {
+            pub fn follow(&mut self) -> Result<(), $crate::entry_deps::hooks::Error> {
                 let $this = self;
                 $crate::solo::follow_loop(
                     $this.target,
                     <$policy>::decode,
                     |$target, $req, $p| {
-                        let $emit: &mut dyn FnMut(tessera_engine_hooks::Event) -> bool =
+                        let $emit: &mut dyn FnMut($crate::entry_deps::hooks::Event) -> bool =
                             &mut |_| true;
-                        tessera_speculate_core::follow::agree_solo_target($target)?;
+                        $crate::entry_deps::core::follow::agree_solo_target($target)?;
                         $body?;
                         Ok(())
                     },
@@ -312,9 +340,9 @@ macro_rules! spec_entry {
             /// Greedy speculative decoding matching target output token-for-token.
             pub fn generate(
                 &mut self,
-                request: tessera_engine_hooks::Request,
-                emit: &mut dyn FnMut(tessera_engine_hooks::Event) -> bool,
-            ) -> Result<tessera_speculate_core::spec_len::SpecStats, tessera_engine_hooks::Error> {
+                request: $crate::entry_deps::hooks::Request,
+                emit: &mut dyn FnMut($crate::entry_deps::hooks::Event) -> bool,
+            ) -> Result<$crate::entry_deps::core::spec_len::SpecStats, $crate::entry_deps::hooks::Error> {
                 let $this = self;
                 let $p = $this.$field.fresh();
                 #[allow(unused_mut, unused_assignments)]
@@ -342,14 +370,14 @@ macro_rules! spec_entry {
                 $this.target.settle()?;
                 if !$crate::solo::start_req($this.target, &mut $req, emit, |w| $p.encode(w))? {
                     $this.target.settle()?;
-                    return Ok(tessera_speculate_core::spec_len::SpecStats::default());
+                    return Ok($crate::entry_deps::core::spec_len::SpecStats::default());
                 }
-                let _guard = tessera_engine_settings::metrics::enter_request(
+                let _guard = $crate::entry_deps::settings::metrics::enter_request(
                     $req.request.tokens.len(),
-                    tessera_speculate_core::is_lead($this.target),
+                    $crate::entry_deps::core::is_lead($this.target),
                 );
                 let ($target, $emit) = (&mut *$this.target, emit);
-                let stats = tessera_speculate_core::follow::agree_solo_target($target)
+                let stats = $crate::entry_deps::core::follow::agree_solo_target($target)
                     .and_then(|()| $body);
                 $target.clear_slot_visual_local(0);
                 if stats.is_ok() || $target.rank().is_none() {

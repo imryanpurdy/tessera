@@ -8,14 +8,14 @@ use tessera_graph::{DType, DimExpr, Graph, NodeId, Op, Output, Port, Role, Tenso
 use tessera_lower::{Backend, Compute, Plan, Source, Step};
 use tessera_testkit::graphs::{push_node, push_typed};
 
-use super::decode::{GraphCfg, dec_graph, lower_dec_at};
-use super::down_mix::{dmix_graph, lower_dmix_at};
-use super::group::{floats_bytes, gen_f32};
-use super::{
+use super::base::{
     CL_SHIM, HOST_RT, b70_platform, check_ze_limits, e2m1_decode, e8m0_decode, other_platform,
     ref_relu2, round_bf16, run_host_cl,
 };
-use crate::lanes::{Cut, Fixed, Forms, MIX_ENTRY, UP_ENTRY, lanes_text};
+use super::decode::{GraphCfg, dec_graph, lower_dec_at};
+use super::down_mix::{dmix_graph, lower_dmix_at};
+use super::group::{floats_bytes, gen_f32};
+use crate::flight::{Cut, Fixed, Forms, MIX_ENTRY, UP_ENTRY, lanes_text};
 
 /// Picks of one token row.
 pub const TOP: usize = 10;
@@ -444,7 +444,7 @@ fn host_runs(p: &Product, d: &Data, launches: &[usize]) -> Option<Vec<Vec<f32>>>
 pub(super) fn floats(raw: &[u8], bf16: bool) -> Vec<f32> {
     match bf16 {
         true => (raw.as_chunks::<2>().0.iter())
-            .map(|b| super::bf2f(u16::from_le_bytes(*b)))
+            .map(|b| super::base::bf2f(u16::from_le_bytes(*b)))
             .collect(),
         false => (raw.as_chunks::<4>().0.iter())
             .map(|b| f32::from_le_bytes(*b))
@@ -709,7 +709,7 @@ pub fn plan_gate() {
                 );
             }
             for (knob, toks) in [("lane_min_rows=2", 1), ("lane_max_rows=63", 64)] {
-                let knob = format!("intel_picked_mxfp4:{knob}");
+                let knob = format!("intel_lined_mxfp4:{knob}");
                 assert!(!runs(&p, &p.plan(toks, Some(&knob))), "{p:?} with {knob}");
             }
             for (chip, toks) in [(b70_platform(), 65), (other_platform(), 1)] {

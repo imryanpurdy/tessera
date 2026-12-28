@@ -278,7 +278,7 @@ fn why_prefill(tree: &Tree, at: T) -> Option<String> {
         why.push("compute is not bf16".to_string());
     }
     if !mx4_on(tree, site.x_rows) {
-        why.push("intel_picked_mxfp4:on=0".to_string());
+        why.push("intel_lined_mxfp4:on=0".to_string());
     }
     let tune = mx4_tune(tree, site.x_rows);
     if !use_prefill(site.rows, &tune) {
