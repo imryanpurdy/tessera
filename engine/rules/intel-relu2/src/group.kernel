@@ -1,0 +1,197 @@
+// Parallel expert bucketer for grouped Intel Xe2 MXFP4 prefill.
+
+#ifndef INTEL_RELU2_GROUP
+#define INTEL_RELU2_GROUP
+
+#pragma OPENCL FP_CONTRACT OFF
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+
+#define GRP_THREADS 1024u
+#define GRP_LANES 16u
+#define GRP_CHUNK 128u
+#define GRP_BUCKETS 2048u
+
+// Maps raw expert id into local bucket or OOB.
+static inline uint grp_bucket(uint raw, uint first, uint count) {
+    return min(raw - first, count);
+}
+
+// Power-of-two tiles holding n rows.
+static inline uint grp_tiles(uint n, uint bm) {
+    return (n >> ctz(bm)) + ((n & (bm - 1u)) != 0u ? 1u : 0u);
+}
+
+// Sums n count vectors lane by lane, optionally as tiles.
+static inline uint grp_sum(local const uint *p, uint n, uint bm) {
+    uint sum = 0u;
+    for (uint t = 0u; t < n; t += 8u) {
+        uint8 v = intel_sub_group_block_read8(p + t * GRP_LANES);
+        uint c[8] = {v.s0, v.s1, v.s2, v.s3, v.s4, v.s5, v.s6, v.s7};
+#pragma unroll
+        for (uint j = 0u; j < 8u; j++) {
+            sum += t + j < n ? (bm != 0u ? grp_tiles(c[j], bm) : c[j]) : 0u;
+        }
+    }
+    return sum;
+}
+
+// Loads eight vectors of picks, none past the end.
+static inline uint8 grp_picks(global const uint *ids, uint at, uint rows) {
+    if (at + GRP_CHUNK <= rows) {
+        return intel_sub_group_block_read8(ids + at);
+    }
+    uint v[8];
+    uint r = at + get_sub_group_local_id();
+#pragma unroll
+    for (uint j = 0u; j < 8u; j++) {
+        v[j] = r + j * GRP_LANES < rows ? ids[r + j * GRP_LANES] : 0u;
+    }
+    return (uint8)(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+}
+
+// Counts picks by bucket and by group bucket.
+static inline void grp_count(
+    global const uint *ids,
+    local uint *hist,
+    local uint *mine,
+    uint begin,
+    uint end,
+    uint rows,
+    uint first,
+    uint count,
+    uint own,
+    bool all) {
+    uint lane = get_sub_group_local_id();
+    uint8 next = grp_picks(ids, begin, rows);
+    for (uint at = begin; at < end; at += GRP_CHUNK) {
+        uint8 v = next;
+        if (at + GRP_CHUNK < end) {
+            next = grp_picks(ids, at + GRP_CHUNK, rows);
+        }
+        uint raw[8] = {v.s0, v.s1, v.s2, v.s3, v.s4, v.s5, v.s6, v.s7};
+#pragma unroll
+        for (uint j = 0u; j < 8u; j++) {
+            if (at + j * GRP_LANES + lane < end) {
+                uint b = grp_bucket(raw[j], first, count);
+                if (all) {
+                    atomic_inc(hist + b);
+                }
+                if (b - own < GRP_LANES) {
+                    atomic_inc(mine + (b - own));
+                }
+            }
+        }
+    }
+}
+
+// Counts all picks, then writes this group's buckets.
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(GRP_THREADS, 1, 1)))
+kernel void intel_mxfp4_group(
+    global const uint *ids,
+    global uint *meta,
+    uint rows,
+    uint count,
+    uint first,
+    uint bm,
+    uint max_tiles) {
+    uint lid = get_local_id(0);
+    uint lane = get_sub_group_local_id();
+    uint sg = get_sub_group_id();
+
+    // Shared memory footprint: 12,288 B total.
+    local uint hist[GRP_BUCKETS];
+    local uint mine[GRP_THREADS];
+
+    uint buckets = count + 1u;
+    uint idx_off = 1u + 3u * max_tiles;
+    uint span = ((rows - 1u) / GRP_THREADS + 1u) * GRP_LANES;
+    uint begin = sg * span;
+    uint end = min(begin + span, rows);
+    uint own = (uint)get_group_id(0) * GRP_LANES;
+    uint step = (uint)get_num_groups(0) * GRP_LANES;
+    local uint *row = mine + sg * GRP_LANES;
+
+    // Whole vectors, so that block reads see zeros.
+    for (uint b = lid; b < GRP_BUCKETS && b < buckets + GRP_LANES; b += GRP_THREADS) {
+        hist[b] = 0u;
+    }
+    mine[lid] = 0u;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (begin < end) {
+        grp_count(ids, hist, row, begin, end, rows, first, count, own, true);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // One thread of the first group sums up all tiles.
+    if (own == 0u && sg == 1u) {
+        uint sum = sub_group_reduce_add(grp_sum(hist, (buckets + 15u) / GRP_LANES, bm));
+        if (lane == 0u) {
+            meta[0] = sum;
+        }
+    }
+
+    for (bool again = false; own < buckets; own += step, again = true) {
+        uint here = hist[own + lane];
+        if (sub_group_reduce_add(here) == 0u) {
+            continue;
+        }
+        if (again) {
+            barrier(CLK_LOCAL_MEM_FENCE);
+            mine[lid] = 0u;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (begin < end) {
+                grp_count(ids, hist, row, begin, end, rows, first, count, own, false);
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+
+        // Where each bucket of this group starts.
+        uint cur = sub_group_reduce_add(grp_sum(hist, own / GRP_LANES, 0u)) +
+            sub_group_scan_exclusive_add(here);
+        if (sg == 0u) {
+            uint nt = grp_tiles(here, bm);
+            uint t0 = sub_group_reduce_add(grp_sum(hist, own / GRP_LANES, bm)) +
+                sub_group_scan_exclusive_add(nt);
+            uint most = sub_group_reduce_max(nt);
+            for (uint p = 0u; p < most; p++) {
+                if (p < nt) {
+                    uint start = p * bm;
+                    uint3 tile = (uint3)(own + lane, cur + start, min(bm, here - start));
+                    vstore3(tile, 0, meta + 1u + 3u * (t0 + p));
+                }
+            }
+        }
+
+        // Stable places: earlier threads first, then lane by lane.
+        cur += grp_sum(mine, sg, 0u);
+        for (uint at = begin; at < end; at += GRP_CHUNK) {
+            uint8 v = grp_picks(ids, at, rows);
+            uint raw[8] = {v.s0, v.s1, v.s2, v.s3, v.s4, v.s5, v.s6, v.s7};
+#pragma unroll
+            for (uint j = 0u; j < 8u; j++) {
+                uint r = at + j * GRP_LANES + lane;
+                uint k = grp_bucket(raw[j], first, count) - own;
+                bool in = r < end && k < GRP_LANES;
+                uint left = sub_group_reduce_add(in ? 1u << lane : 0u);
+                if (left == 0u) {
+                    continue;
+                }
+                uint pos = 0u;
+                while (left != 0u) {
+                    uint l = ctz(left);
+                    uint bucket = sub_group_broadcast(k, l);
+                    uint place = sub_group_broadcast(cur, bucket);
+                    pos = lane == l ? place : pos;
+                    cur += lane == bucket ? 1u : 0u;
+                    left &= left - 1u;
+                }
+                if (in) {
+                    meta[idx_off + pos] = r;
+                }
+            }
+        }
+    }
+}
+
+#endif
