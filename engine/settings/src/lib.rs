@@ -6,6 +6,9 @@ mod lib_test;
 pub mod metrics;
 #[cfg(test)]
 mod metrics_test;
+pub mod pulse;
+#[cfg(test)]
+mod pulse_test;
 
 pub use ledger::{Lease, Ledger};
 pub use tessera_registry::progress;
