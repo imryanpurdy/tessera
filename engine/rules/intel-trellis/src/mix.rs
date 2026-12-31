@@ -148,6 +148,7 @@ fn mix_launches(k: &IntelMix, step: &Step) -> Vec<Launch> {
             step.out(),
             Arg::count(k.n),
             Arg::count(k.k),
+            Arg::count(k.count),
             Arg::count(k.first),
             Arg::count(k.repeat),
             Arg::count(k.max_t),

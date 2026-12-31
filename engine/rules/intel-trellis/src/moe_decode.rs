@@ -9,13 +9,12 @@ use tessera_lower::{
 };
 use tessera_sites::Coded;
 
-use crate::prefill::{PRE_BM, PickedPlan, WT_MAX_K2, picked_drafts};
+use crate::prefill::{PRE_BM, PickedPlan, picked_drafts};
 use crate::tune::PickedPrefillTune;
 use crate::{
     BLOCK, DOWN_ENTRY, FC1_ENTRY, INTEL_LACKS, Leaked, MOE, THREADS, down_meta, fc1_meta,
     group_needs, leak_cached, parse_book,
 };
-use tessera_mem::trellis::parse_mix_half;
 
 const MOE_V2_KILL: &str = "TESSERA_DISABLE_MOE_DEC_V2";
 const MOE_V2_SLM: usize = 8 * BLOCK * 4;
@@ -65,13 +64,10 @@ fn largest_div(n: usize, cap: usize) -> usize {
     (1..=cap).rev().find(|d| n.is_multiple_of(*d)).unwrap_or(1)
 }
 
-/// Half-width and book of a picked form, mix or plain.
+/// Half-width and book of a plain picked form.
 fn chain_book(form: &str) -> Option<(u32, u32, bool)> {
-    if let Some((k2, book)) = parse_book(form) {
-        return Some((k2, book, false));
-    }
-    let book = parse_mix_half(form)?;
-    Some((WT_MAX_K2, book, true))
+    let (k2, book) = parse_book(form)?;
+    (k2 <= 8).then_some((k2, book, false))
 }
 
 /// `x` is stored as bf16.

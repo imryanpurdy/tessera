@@ -7,7 +7,7 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Compute, Device, Kernel, Knobs, Limits, Pins, Plan, Platform, Step, T, lower};
 use tessera_testkit::graphs::{linear, turned};
 
-use crate::decode::{DenseTune, dense_flags, stripe_count, tile_read};
+use crate::decode::{DenseTune, dense_flags, dims_ok, stripe_count, tile_read};
 use crate::mix::mix_flags;
 use crate::moe_decode::{down_flags, fc1_flags};
 use crate::prefill::{
@@ -745,4 +745,69 @@ fn pair_decode_kill() {
     unsafe { std::env::remove_var("TESSERA_DISABLE_TRELLIS_PAIR_DECODE") };
     assert_eq!(plan_entries(&killed), plan_entries(&off));
     assert_eq!(plan_text(&killed), plan_text(&off));
+}
+
+#[test]
+fn moe_mix_guards() {
+    let plan = crate::testutil::moe_plan("trellis_mix_pmcgx");
+    let entries = plan_entries(&plan);
+    let bad = |n: &str| n.starts_with("intel_trellis_fc1") || n.starts_with("intel_trellis_down");
+    assert!(!entries.iter().any(|n| bad(n)), "{entries:?}");
+    let mix = plan
+        .steps
+        .iter()
+        .find(|s| s.kernel.name() == "intel_trellis_mix")
+        .expect("mix step");
+    let count = match &mix.launches()[0].args[10] {
+        tessera_lower::Arg::Value(bytes) => {
+            u32::from_ne_bytes(bytes.as_slice().try_into().expect("four bytes"))
+        }
+        _ => panic!("mix count is not a scalar"),
+    };
+    assert_eq!(count, 4);
+    assert!(crate::ROUTE.contains("if (ids[s] < first || ids[s] >= first + count) b = count;"));
+    assert!(crate::MIX.contains("if (raw >= count)"));
+    assert!(crate::MIX.contains("tstoref(out, (ulong)order[j] * n + col, 0.0f, y_bf);"));
+    assert_eq!(f32::min(f32::max(f32::NAN, -1.0), 1.0), -1.0);
+    assert!(crate::MIX.contains("v = fmin(fmax(v, -cap), cap);"));
+    assert!(PREFILL.contains("v[i] = fmin(fmax(v[i], -cap), cap);"));
+}
+
+#[test]
+fn wide_tile_guards() {
+    let wide = dense_plan_form(4, 2560, 128, "trellis_k4p5_pmul1x_f16", None, true);
+    assert!(
+        plan_entries(&wide)
+            .iter()
+            .all(|e| !e.starts_with("intel_trellis_"))
+    );
+    for form in [
+        "trellis_k1p5_pmul1x_f16",
+        "trellis_k2p5_pmul1x_f16",
+        "trellis_k3_pmul1x_f16",
+        "trellis_k4_pmul1x_f16",
+    ] {
+        let entries = plan_entries(&dense_plan_form(4, 2560, 128, form, None, true));
+        assert!(entries[0].starts_with("intel_trellis_"), "{form}");
+    }
+    let moe_wide = plan_entries(&crate::testutil::moe_plan("trellis_k4p5_pmul1x_f16"));
+    assert!(
+        moe_wide
+            .iter()
+            .all(|e| !e.starts_with("intel_trellis_fc1") && !e.starts_with("intel_trellis_down"))
+    );
+    for form in [
+        "trellis_k1p5_pmul1x_f16",
+        "trellis_k2p5_pmul1x_f16",
+        "trellis_k4_pmul1x_f16",
+    ] {
+        let entries = plan_entries(&crate::testutil::moe_plan(form));
+        assert!(entries.iter().any(|e| e.starts_with("intel_trellis_fc1")));
+        assert!(entries.iter().any(|e| e.starts_with("intel_trellis_down")));
+    }
+    assert!(dims_ok(1, 128, 128));
+    assert!(!dims_ok(1, 0, 128));
+    assert!(!dims_ok(1, u32::MAX as usize + 1, 128));
+    assert!(!dims_ok(u32::MAX as usize + 1, 128, 128));
+    assert!(crate::DECODE_MULTI.contains("xv[i_] = 0.0f;"));
 }

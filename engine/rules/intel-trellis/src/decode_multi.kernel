@@ -87,9 +87,16 @@ static inline void mstage_push(float v[8], bool turned, local float *sa) {
 #define TRELLIS_M_PULL_ROWS(CB)                                                    \
     do {                                                                           \
         uint r_ = sg;                                                              \
-        if (r_ < TRELLIS_FOLD && (r_base + r_) < m) {                              \
-            mstage_pull(x, (ulong)(r_base + r_) * k + (CB), x_bf, suh, (CB),       \
-                        turned, xv);                                               \
+        if (r_ < TRELLIS_FOLD) {                                                   \
+            if ((r_base + r_) < m) {                                               \
+                mstage_pull(x, (ulong)(r_base + r_) * k + (CB), x_bf, suh, (CB),   \
+                            turned, xv);                                           \
+            } else {                                                               \
+                _Pragma("unroll")                                                  \
+                for (uint i_ = 0u; i_ < 8u; i_++) {                                \
+                    xv[i_] = 0.0f;                                                 \
+                }                                                                  \
+            }                                                                      \
         }                                                                          \
     } while (0)
 
@@ -97,7 +104,7 @@ static inline void mstage_push(float v[8], bool turned, local float *sa) {
 #define TRELLIS_M_PUSH_ROWS(BUF)                                                   \
     do {                                                                           \
         uint r_ = sg;                                                              \
-        if (r_ < TRELLIS_FOLD && (r_base + r_) < m) {                              \
+        if (r_ < TRELLIS_FOLD) {                                                   \
             mstage_push(xv, turned, (BUF)[r_]);                                    \
         }                                                                          \
     } while (0)

@@ -31,6 +31,7 @@ kernel void intel_trellis_mix(
     global float *out,
     uint n,
     uint k,
+    uint count,
     uint first,
     uint repeat,
     uint max_t,
@@ -48,16 +49,22 @@ kernel void intel_trellis_mix(
     uint b = meta[1u + 3u * t], off = meta[2u + 3u * t], nr = meta[3u + 3u * t];
     uint raw = b;
     (void)first;
+    global const uint *order = meta + 1u + 3u * max_t + off;
+    bool y_bf = (flags & MIX_OUT_BF16) != 0u;
+    if (raw >= count) {
+        for (uint j = 0u; j < nr; j++) {
+            tstoref(out, (ulong)order[j] * n + col, 0.0f, y_bf);
+        }
+        return;
+    }
     uint row = TRELLIS_TABLE + MIX_ROW * b;
     ulong at = *(global const ulong *)(w + row);
     uint k2 = 2u * (*(global const uint *)(w + row + 8u));
     uint wc = 4u * k2;
     uint stsh = 32u - ((TRELLIS_BOOK >= BOOK_PMCGX) ? 20u : 16u);
     uint side = *(global const uint *)(w + 8u) & TRELLIS_SIDE_MASK;
-    global const uint *order = meta + 1u + 3u * max_t + off;
     bool x_bf = (flags & MIX_X_BF16) != 0u;
     bool o_bf = (flags & MIX_OTHER_BF16) != 0u;
-    bool y_bf = (flags & MIX_OUT_BF16) != 0u;
     uint post = (flags >> MIX_POST_AT) & MIX_POST_MASK;
     local float sa[MIX_ROWS * 128u];
     local uint sw[MIX_SLOTS * MIX_WORDS];
