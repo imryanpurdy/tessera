@@ -22,7 +22,7 @@ static inline float4 e4m3_u32_to_f4(uint w) {
     half4 sub_f = convert_half4(mag) * (half4)(half)0.001953125f;
     ushort4 sub_h = sgn | as_ushort4(sub_f);
     ushort4 h = select(norm_h, sub_h, sub_m);
-    h = select(h, (ushort4)0u, nan_m);
+    h = select(h, sgn | (ushort4)0x7e00u, nan_m);
     return convert_float4(as_half4(h));
 }
 
@@ -155,7 +155,7 @@ static inline void mx_v2_zero_row(O_PTR out, ulong base, uint cols, uint n) {
     m = 1u; \
     x += (ulong)(pair / repeat) * k; \
     out += (ulong)pair * n; \
-    w_raw += (ulong)((raw - first) * set_stride + offset) * ((ulong)(k >> 5) * 33ul);
+    w_raw += ((ulong)(raw - first) * (ulong)set_stride + (ulong)offset) * ((ulong)(k >> 5) * 33ul);
 
 #else
 

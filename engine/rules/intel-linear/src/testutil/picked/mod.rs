@@ -229,13 +229,16 @@ int main(int argc, char **argv) {
     size_t rows = (size_t)count * stride;
     g_wbase = (uchar *)malloc(rows * g_rb);
     if (!g_wbase) { fprintf(stderr, "oom weights\n"); return 2; }
-    for (size_t i = 0; i < rows * g_rb; i++) g_wbase[i] = (uchar)(next_u32() >> 8);
+    for (size_t i = 0; i < rows * g_rb; i++) {
+        uchar q = (uchar)(next_u32() >> 8);
+        g_wbase[i] = ((q & 0x7fu) == 0x7fu) ? (uchar)(q ^ 1u) : q;
+    }
     for (size_t b = 0; b < rows * ng; b++) {
         uchar *blk = g_wbase + b * 33u;
         blk[0] = (uchar)(117u + (next_u32() % 6u));
         if ((b & 3u) == 0u) {
             blk[1] = 0x00u; blk[2] = 0x80u; blk[3] = 0x01u; blk[4] = 0x07u;
-            blk[5] = 0x81u; blk[6] = 0x87u; blk[7] = 0x7fu; blk[8] = 0xffu;
+            blk[5] = 0x81u; blk[6] = 0x87u; blk[7] = 0x7du; blk[8] = 0xfdu;
             blk[9] = 0x08u; blk[10] = 0x7eu; blk[11] = 0xfeu;
         }
     }
@@ -321,15 +324,17 @@ int main(int argc, char **argv) {
             float want = (float)acc;
             elem_t got = row_of(p)[c];
 #ifdef Y_BF16
-            double err = fabs((double)bf2f(got) - (double)bf2f(f2bf(want)));
+            float got_f = bf2f(got);
+            double err = fabs((double)got_f - (double)bf2f(f2bf(want)));
             // One bf16 step either side of the tie between the kernel's f32
             // total and the f64 one.
             double tol = 1e-3 * (fabs((double)want) + 1.0) + 0.016 * fabs((double)want);
 #else
-            double err = fabs((double)got - (double)want);
+            float got_f = got;
+            double err = fabs((double)got_f - (double)want);
             double tol = 1e-3 * (fabs((double)want) + 1.0);
 #endif
-            if (err > tol) {
+            if (!isfinite(got_f) || !isfinite(want) || err > tol) {
                 fprintf(stderr, "REF_MISMATCH pair=%u col=%u err=%g want=%g\n", p, c, err, want);
                 return 5;
             }

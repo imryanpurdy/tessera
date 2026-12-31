@@ -285,7 +285,7 @@ static double e4m3_ref(uchar b) {
     uint s = (b >> 7u) & 1u;
     uint e = (b >> 3u) & 0x0fu;
     uint m = b & 7u;
-    if (e == 15u && m == 7u) return 0.0;
+    if (e == 15u && m == 7u) return s ? -NAN : NAN;
     double v = (e == 0u) ? ((double)m / 512.0) : ldexp(1.0 + (double)m / 8.0, (int)e - 7);
     return s ? -v : v;
 }
@@ -312,14 +312,17 @@ pub(crate) const FIBER_MAIN: &str = r#"int main(int argc, char **argv) {
     uint ng = k >> 5u;
     size_t w_bytes = (size_t)n * ng * 33u;
     uchar *w = (uchar *)calloc(w_bytes, 1);
-    for (size_t i = 0; i < w_bytes; i++) w[i] = (uchar)(next_u32() & 0xffu);
+    for (size_t i = 0; i < w_bytes; i++) {
+        uchar q = (uchar)(next_u32() & 0xffu);
+        w[i] = ((q & 0x7fu) == 0x7fu) ? (uchar)(q ^ 1u) : q;
+    }
     for (uint c = 0u; c < n; c++) {
         for (uint g = 0u; g < ng; g++) {
             uchar *blk = w + ((size_t)c * ng + g) * 33u;
             blk[0] = (uchar)(117u + (next_u32() % 6u));
             if ((g & 3u) == 0u) {
                 blk[1] = 0x00u; blk[2] = 0x80u; blk[3] = 0x01u; blk[4] = 0x07u;
-                blk[5] = 0x81u; blk[6] = 0x87u; blk[7] = 0x7fu; blk[8] = 0xffu;
+                blk[5] = 0x81u; blk[6] = 0x87u; blk[7] = 0x7du; blk[8] = 0xfdu;
                 blk[9] = 0x08u; blk[10] = 0x7eu; blk[11] = 0xfeu;
             }
         }
@@ -474,6 +477,7 @@ pub(crate) const FIBER_MAIN: &str = r#"int main(int argc, char **argv) {
                     float got = ((float *)out_cur)[(size_t)r * n + c];
                     double err = fabs((double)got - (double)want);
 #endif
+                    if (!isfinite(got) || !isfinite(want)) return 6;
                     if (err > max_err) max_err = err;
                 }
             }

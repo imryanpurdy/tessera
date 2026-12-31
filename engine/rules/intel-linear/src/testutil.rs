@@ -953,7 +953,7 @@ fn run_decode_cpu(dir: &std::path::Path, fmt: u32, kpf: u32, body: &str) -> Stri
 
 mod gemv_guards;
 mod gemv_harness;
-pub use gemv_guards::{gemv_e4m3_nan_gate, gemv_guards_gate};
+pub use gemv_guards::{common_nan_gate, gemv_e4m3_nan_gate, gemv_guards_gate, picked_bounds_gate};
 mod gemv_mxfp8_v2;
 mod mm_harness;
 mod mm_splitk_harness;

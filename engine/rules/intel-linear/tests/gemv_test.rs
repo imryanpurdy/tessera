@@ -3,10 +3,10 @@
 use tessera_gpukit::testing;
 use tessera_intel_linear::testutil::picked;
 use tessera_intel_linear::testutil::{
-    gemv_e4m3_nan_gate, gemv_epi_accepts, gemv_guards_gate, gemv_rowchunk_gate, mxfp4_off,
-    mxfp8_v2_compile_gate, mxfp8_v2_cpu_gate, mxfp8_v2_gpu_parity, mxfp8_v2_kill_gate,
-    mxfp8_v2_plan_gate, mxfp8_v2_probe_gate, narrow_bf16_checks, parity, picked_size_gate,
-    xe2_gemv_dispatch,
+    common_nan_gate, gemv_e4m3_nan_gate, gemv_epi_accepts, gemv_guards_gate, gemv_rowchunk_gate,
+    mxfp4_off, mxfp8_v2_compile_gate, mxfp8_v2_cpu_gate, mxfp8_v2_gpu_parity, mxfp8_v2_kill_gate,
+    mxfp8_v2_plan_gate, mxfp8_v2_probe_gate, narrow_bf16_checks, parity, picked_bounds_gate,
+    picked_size_gate, xe2_gemv_dispatch,
 };
 
 #[test]
@@ -142,4 +142,11 @@ fn picked_gpu_sizes() {
 fn gemv_safety_guards() {
     gemv_guards_gate();
     gemv_e4m3_nan_gate();
+}
+
+/// Picked bounds, offset widening, and common NaN conversions.
+#[test]
+fn picked_nan_guards() {
+    picked_bounds_gate();
+    common_nan_gate();
 }

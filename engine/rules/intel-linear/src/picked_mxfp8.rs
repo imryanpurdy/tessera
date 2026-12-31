@@ -11,7 +11,9 @@ use tessera_lower::{
 };
 use tessera_sites::Matmul;
 
-use crate::gemv::{GemvForm, Sched, SchedChoice, V2_SOURCE, scaled_choice, scaled_dims};
+use crate::gemv::{
+    GemvForm, Sched, SchedChoice, V2_SOURCE, gemv_shape_ok, scaled_choice, scaled_dims,
+};
 
 pub(crate) const COMMON: &str = include_str!("common.kernel");
 pub(crate) const DOTS_END: &str = concat!(include_str!("gemv_dots.kernel"), "#endif\n");
@@ -50,6 +52,28 @@ struct Site {
     choice: SchedChoice,
 }
 
+/// True when pick fields fit the kernel's `u32` indices.
+pub(crate) fn picks_fit(pick: &tessera_sites::Picked) -> bool {
+    let first = pick.first.unwrap_or(0);
+    let fits = |v: usize| u32::try_from(v).is_ok();
+    pick.repeat != 0
+        && fits(pick.count)
+        && fits(pick.stride)
+        && fits(pick.offset)
+        && fits(pick.repeat)
+        && fits(first)
+        && first.checked_add(pick.count).is_some_and(fits)
+}
+
+/// True when `x` holds `pairs / repeat` full rows.
+fn x_rows_fit(tree: &Tree, site: &Matmul, pick: &tessera_sites::Picked) -> bool {
+    if site.k == 0 || pick.repeat == 0 {
+        return false;
+    }
+    let elems = tree.elements(site.x);
+    elems.is_multiple_of(site.k) && (elems / site.k).checked_mul(pick.repeat) == Some(site.m)
+}
+
 /// The site when `at` is a bare picked matmul.
 fn site_at(tree: &Tree, at: T) -> Option<Site> {
     // A stage reading the product keeps its own kernel.
@@ -59,10 +83,17 @@ fn site_at(tree: &Tree, at: T) -> Option<Site> {
     if !picked_on(tree, site.m) {
         return None;
     }
-    if site.form.name() != "mxfp8" || !site.k.is_multiple_of(128) {
+    if site.form.name() != "mxfp8" || site.k == 0 || !site.k.is_multiple_of(128) {
         return None;
     }
     if site.m == 0 || site.m > MAX_PAIRS {
+        return None;
+    }
+    if site.n == 0 || !gemv_shape_ok(site.m, site.n, site.k) || !picks_fit(&pick) {
+        return None;
+    }
+    // One x row feeds `repeat` output rows.
+    if !x_rows_fit(tree, &site, &pick) {
         return None;
     }
     let x_bf16 = match tree.node(site.x).form.name() {
@@ -365,7 +396,7 @@ fn propose_picked_mxfp8(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 /// Why the site skips the GEMV, for the explain pass.
 fn why_picked_mxfp8(tree: &Tree, at: T) -> Option<String> {
     let site: Matmul = tree.site(at)?;
-    site.picked?;
+    let pick = site.picked?;
     let mut why = Vec::new();
     if !picked_on(tree, site.m) {
         why.push("intel_picked_mxfp8:on=0".to_string());
@@ -373,11 +404,26 @@ fn why_picked_mxfp8(tree: &Tree, at: T) -> Option<String> {
     if site.form.name() != "mxfp8" {
         why.push(format!("weight form {}", site.form.name()));
     }
-    if !site.k.is_multiple_of(128) {
-        why.push(format!("k={} is not a multiple of 128", site.k));
+    if site.k == 0 || !site.k.is_multiple_of(128) {
+        why.push(format!("k={} is zero or misses 128", site.k));
     }
     if site.m == 0 || site.m > MAX_PAIRS {
         why.push(format!("{} pairs, at most {MAX_PAIRS}", site.m));
+    }
+    if site.n == 0 || !gemv_shape_ok(site.m, site.n, site.k) {
+        why.push(format!(
+            "shape {}x{}x{} exceeds kernel bounds",
+            site.m, site.n, site.k
+        ));
+    }
+    if !picks_fit(&pick) {
+        why.push("pick fields pass 32 bits or repeat is zero".to_string());
+    } else if site.k != 0 && !x_rows_fit(tree, &site, &pick) {
+        let elems = tree.elements(site.x);
+        why.push(format!(
+            "x elements ({elems}) miss {} pairs at repeat {} and k={}",
+            site.m, pick.repeat, site.k
+        ));
     }
     let tune = crate::gemv::Tune::of(&tree.knobs);
     let choice = scaled_choice(&tune, GemvForm::Mxfp8, site.n, site.k);

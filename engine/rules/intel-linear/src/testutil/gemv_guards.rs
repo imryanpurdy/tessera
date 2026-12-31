@@ -1,4 +1,4 @@
-//! GEMV alignment, mixed epilogue, overflow, E4M3 NaN, and top_k checks.
+//! GEMV, picked bounds, and common NaN regression gates.
 
 use std::process::Command;
 
@@ -6,11 +6,14 @@ use tessera_device::epilogue::{EPI_ADD, EPI_BIAS_ADD, EPI_MUL};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DType, Dim, Graph, Stage};
 use tessera_lower::form::named;
-use tessera_lower::{Device, Pins, lower};
+use tessera_lower::{Device, Pins, T, lower};
+use tessera_sites::Picked;
 use tessera_testkit::Scratch;
 use tessera_testkit::graphs::{linear, with_stage};
 
 use super::b70_platform;
+use crate::gemv::{MAX_K, gemv_shape_ok};
+use crate::picked_mxfp8::picks_fit;
 
 fn epilogue(stage: Stage, other: DType, bias: bool) -> Graph {
     let base = linear(&[Dim::bounded(Rows, 64)], 256, 256);
@@ -96,6 +99,36 @@ pub fn gemv_guards_gate() {
     assert!(top_k.contains("out[(ulong)row * k + lane]"));
 }
 
+fn run_host_c(stem: &str, src: &str) {
+    let dir = Scratch::new(stem);
+    let (file, bin) = (dir.join("host.c"), dir.join("host"));
+    std::fs::write(&file, src).expect("write host.c");
+    let mut out = None;
+    for cc in ["clang", "cc", "gcc"] {
+        if let Ok(candidate) = Command::new(cc)
+            .args(["-std=c11", "-O2", "-w", "-o"])
+            .arg(&bin)
+            .arg(&file)
+            .arg("-lm")
+            .output()
+        {
+            let success = candidate.status.success();
+            out = Some(candidate);
+            if success {
+                break;
+            }
+        }
+    }
+    let out = out.expect("C compiler (clang, cc, or gcc) required");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ran = Command::new(&bin).output().expect("run");
+    assert!(ran.status.success(), "status {}", ran.status);
+}
+
 /// Checks `gemv_dots.kernel` E4M3 NaN decoding on host C.
 pub fn gemv_e4m3_nan_gate() {
     let dots = include_str!("../gemv_dots.kernel");
@@ -120,33 +153,104 @@ pub fn gemv_e4m3_nan_gate() {
          if (signbit(E4M3_LUT[0x7f]) || !signbit(E4M3_LUT[0xff])) return 4;\n\
          return 0;\n}\n",
     );
-    let dir = Scratch::new("gemv-e4m3-nan");
-    let (file, bin) = (dir.join("host.c"), dir.join("host"));
-    std::fs::write(&file, src).expect("write host.c");
-    let mut out = None;
-    for cc in ["clang", "cc", "gcc"] {
-        if let Ok(candidate) = Command::new(cc)
-            .args(["-std=c11", "-O2", "-w", "-o"])
-            .arg(&bin)
-            .arg(&file)
-            .arg("-lm")
-            .output()
-        {
-            let success = candidate.status.success();
-            out = Some(candidate);
-            if success {
-                break;
-            }
-        }
-    }
-    let Some(out) = out else {
-        return;
+    run_host_c("gemv-e4m3-nan", &src);
+}
+
+/// Verifies `picks_fit` and picked shape bounds reject overflow.
+pub fn picked_bounds_gate() {
+    let pick = |count, stride, offset, repeat, first| Picked {
+        ids: T(0),
+        count,
+        stride,
+        offset,
+        repeat,
+        first,
     };
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+    assert!(picks_fit(&pick(128, 2560, 0, 10, Some(128))));
+    assert!(!picks_fit(&pick(128, 2560, 0, 0, Some(128))));
+    assert!(!picks_fit(&pick(
+        128,
+        2560,
+        0,
+        10,
+        Some(u32::MAX as usize - 3)
+    )));
+    assert!(!picks_fit(&pick(128, 1usize << 32, 0, 10, None)));
+    assert!(!picks_fit(&pick(1usize << 32, 1, 0, 10, None)));
+    assert!(gemv_shape_ok(16, 2048, 4096));
+    assert!(!gemv_shape_ok(16, 1usize << 32, 4096));
+    assert!(!gemv_shape_ok(16, 2048, MAX_K + 128));
+    let v2 = include_str!("../gemv_mxfp8_v2.kernel");
+    assert!(v2.contains("((ulong)(raw - first) * (ulong)set_stride + (ulong)offset)"));
+}
+
+/// Verifies `common.kernel` and V2 E4M3 NaN conversions.
+pub fn common_nan_gate() {
+    let common = include_str!("../common.kernel");
+    let f2bf_at = common.find("static inline ushort f2bf").expect("f2bf");
+    let bf2f_end = common.find("static inline float2 bf2_to_f2").expect("bf2f");
+    let e4_at = common.find("static inline ushort e4m3_bf").expect("e4m3");
+    let e4_end = common
+        .find("static inline float load_f16_le")
+        .expect("e4m3 end");
+    let v2 = include_str!("../gemv_mxfp8_v2.kernel");
+    let v2_at = v2.find("static inline float4 e4m3_u32_to_f4").expect("v2");
+    let v2_end = v2.find("static inline float dot8_f4").expect("v2 end");
+    let mut src = String::from(
+        "#include <math.h>\n#include <stdint.h>\n#include <string.h>\n\
+         typedef uint32_t uint; typedef uint16_t ushort; typedef uint8_t uchar;\n\
+         static uint as_uint(float f) { uint u; memcpy(&u, &f, 4); return u; }\n\
+         static float as_float(uint u) { float f; memcpy(&f, &u, 4); return f; }\n",
     );
-    let ran = Command::new(&bin).output().expect("run");
-    assert!(ran.status.success(), "status {}", ran.status);
+    src.push_str(&common[f2bf_at..bf2f_end]);
+    src.push_str(&common[e4_at..e4_end]);
+    src.push_str(
+        "int main(void) {\n\
+         if (f2bf(as_float(0x7f800001u)) != 0x7fc0u) return 1;\n\
+         if (f2bf(as_float(0x7fffffffu)) != 0x7fc0u) return 2;\n\
+         if (f2bf(as_float(0xff800001u)) != 0xffc0u) return 3;\n\
+         if (pack2_bf(as_float(0x7f800001u), as_float(0xff800001u)) != 0xffc07fc0u) return 4;\n\
+         if (e4m3_bf(0x7fu) != 0x7fc0u || e4m3_bf(0xffu) != 0xffc0u) return 5;\n\
+         if (as_uint(e4m3_f32(0x7fu)) != 0x7fc00000u) return 6;\n\
+         if (as_uint(e4m3_f32(0xffu)) != 0xffc00000u) return 7;\n\
+         return 0;\n}\n",
+    );
+    run_host_c("common-nan-gate", &src);
+
+    let mut v2_src = String::from(
+        "#include <stdint.h>\n#include <string.h>\n\
+         typedef uint32_t uint; typedef uint16_t ushort; typedef _Float16 half;\n\
+         typedef float float4 __attribute__((ext_vector_type(4)));\n\
+         typedef short short4 __attribute__((ext_vector_type(4)));\n\
+         typedef ushort ushort4 __attribute__((ext_vector_type(4)));\n\
+         typedef half half4 __attribute__((ext_vector_type(4)));\n\
+         static uint as_uint(float f) { uint u; memcpy(&u, &f, 4); return u; }\n\
+         static float as_float(uint u) { float f; memcpy(&f, &u, 4); return f; }\n\
+         static half4 as_half4(ushort4 u) { half4 h; memcpy(&h, &u, 8); return h; }\n\
+         static ushort4 as_u4_s(short4 s) { ushort4 u; memcpy(&u, &s, 8); return u; }\n\
+         static ushort4 as_u4_h(half4 h) { ushort4 u; memcpy(&u, &h, 8); return u; }\n\
+         #define as_ushort4(x) _Generic((x), short4: as_u4_s, half4: as_u4_h)(x)\n\
+         static half4 convert_half4(ushort4 u) {\n\
+             return (half4){(half)u.x, (half)u.y, (half)u.z, (half)u.w};\n\
+         }\n\
+         static float4 convert_float4(half4 h) {\n\
+             return (float4){(float)h.x, (float)h.y, (float)h.z, (float)h.w};\n\
+         }\n\
+         static ushort4 select(ushort4 a, ushort4 b, ushort4 c) {\n\
+             ushort4 r;\n\
+             for (int i = 0; i < 4; i++) r[i] = (c[i] & 0x8000u) ? b[i] : a[i];\n\
+             return r;\n\
+         }\n",
+    );
+    v2_src.push_str(&common[f2bf_at..bf2f_end]);
+    v2_src.push_str(&v2[v2_at..v2_end]);
+    v2_src.push_str(
+        "int main(void) {\n\
+         float4 v = e4m3_u32_to_f4(0x0138ff7fu);\n\
+         if (as_uint(v.x) != 0x7fc00000u || f2bf(v.x) != 0x7fc0u) return 1;\n\
+         if (as_uint(v.y) != 0xffc00000u || f2bf(v.y) != 0xffc0u) return 2;\n\
+         if (v.z != 1.0f || v.w != 0.001953125f) return 3;\n\
+         return 0;\n}\n",
+    );
+    run_host_c("v2-e4m3-nan-gate", &v2_src);
 }

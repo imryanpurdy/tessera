@@ -19,7 +19,7 @@ const GUESS: f64 = 1.0e-12;
 const SG_COUNT: usize = 8;
 const MXFP8_V2_KILL: &str = "TESSERA_DISABLE_GEMV_MXFP8_V2";
 // Keep every uint k-loop increment below u32::MAX.
-const MAX_K: usize = (u32::MAX - 1024) as usize;
+pub(crate) const MAX_K: usize = (u32::MAX - 1024) as usize;
 
 #[allow(
     clippy::disallowed_methods,
@@ -317,7 +317,7 @@ fn gemv_work(k: &IntelGemv) -> f64 {
     k.m as f64 * k.n as f64 * k.k as f64
 }
 
-fn gemv_shape_ok(m: usize, n: usize, k: usize) -> bool {
+pub(crate) fn gemv_shape_ok(m: usize, n: usize, k: usize) -> bool {
     m <= u32::MAX as usize
         && n <= u32::MAX as usize
         && n.checked_mul(256).is_some()

@@ -22,8 +22,12 @@
 #define EPI_CODE_MASK 15u
 #define EPI_BIAS_BF16 16u
 
+// NaNs narrow to one quiet NaN, like the reference.
 static inline ushort f2bf(float x) {
     uint b = as_uint(x);
+    if ((b & 0x7fffffffu) > 0x7f800000u) {
+        return (ushort)(((b >> 16u) & 0x8000u) | 0x7fc0u);
+    }
     return (ushort)((b + 0x7fffu + ((b >> 16u) & 1u)) >> 16u);
 }
 
@@ -76,9 +80,13 @@ static inline float4 bf4_to_f4(global const ushort *p) {
 #endif
 
 static inline ushort e4m3_bf(uchar x) {
-    uint s = ((uint)x & 0x80u) << 8u;
-    uint e = ((uint)x >> 3u) & 0x0fu;
-    uint m = (uint)x & 0x07u;
+    uint v = (uint)x;
+    uint s = (v & 0x80u) << 8u;
+    uint e = (v >> 3u) & 0x0fu;
+    uint m = v & 0x07u;
+    if (e == 0x0fu && m == 0x07u) {
+        return (ushort)(s | 0x7fc0u);
+    }
     if (e != 0u) {
         return (ushort)(s | ((e + 120u) << 7u) | (m << 4u));
     }
@@ -87,6 +95,11 @@ static inline ushort e4m3_bf(uchar x) {
 }
 
 static inline float e4m3_f32(uchar x) {
+    uint v = (uint)x;
+    uint sign = (v & 0x80u) << 24u;
+    if ((v & 0x7fu) == 0x7fu) {
+        return as_float(0x7fc00000u | sign);
+    }
     return bf2f(e4m3_bf(x));
 }
 
