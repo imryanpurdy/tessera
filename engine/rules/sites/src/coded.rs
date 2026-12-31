@@ -6,6 +6,9 @@ use tessera_lower::form::{Load as Stored, bf16_flag, is_plain, plain_bytes};
 use tessera_lower::sites::match_clamp;
 use tessera_lower::{Arg, Launch, Load, Read, Shape, Step, T, Term, Tree};
 
+#[cfg(test)]
+mod coded_test;
+
 /// Each output row multiplies by the coded matrix it picks.
 #[derive(Clone, Copy, Debug)]
 pub struct Coded {
@@ -173,6 +176,9 @@ impl Coded {
         let &[count, n, k] = tree.node(codes).shape.as_slice() else {
             return None;
         };
+        if count == 0 || n == 0 || k == 0 {
+            return None;
+        }
         let (orig_bf16, x_bf16);
         orig_bf16 = named(orig_x, "bf16");
         if !tree.leaf(codes)
