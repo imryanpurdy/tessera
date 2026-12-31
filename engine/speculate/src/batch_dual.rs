@@ -33,32 +33,12 @@ pub use live::{LiveDraft, align_df, ingest_df_slice, slide_df, sync_lanes};
 /// Context rows retained per slot for DFlash tail promotion.
 pub(crate) const DFLASH_TAIL_WIN: usize = 128;
 
-/// Remaining-row threshold for short-first prefill ordering.
-const SHORT_PREFILL_ROWS: usize = 1024;
+pub(crate) use tessera_speculate_core::pool::prefill_key;
 
 tessera_lower::knob_table! {
     kernel "batch" as PrefillOrderKnobs;
     // Prefill order: 0 SRPT, 1 FIFO, 2 short-first.
     prefill_order = 0, knob 0..=2;
-}
-
-/// Sort key for chunked prefill ordering policies.
-pub(crate) fn prefill_key(
-    order: usize,
-    rem: usize,
-    arrival: u64,
-    slot: u32,
-) -> (bool, usize, u64, u32) {
-    match order {
-        1 => (false, 0, arrival, slot),
-        2 => (
-            rem >= SHORT_PREFILL_ROWS,
-            if rem < SHORT_PREFILL_ROWS { rem } else { 0 },
-            arrival,
-            slot,
-        ),
-        _ => (false, rem, 0, slot),
-    }
 }
 
 /// Optional DFlash peer for solo and tail acceleration.
@@ -901,40 +881,34 @@ pub struct PackedSlice<P> {
     pub len: usize,
 }
 
-/// Packs shortest-remaining prefill sequences into one target batch within `budget`.
+/// Packs prefill sequences under the requested ordering within `budget`.
 pub(crate) fn pack_prefill<P>(
     prefilling: &mut VecDeque<P>,
-    budget: usize,
+    packing: (usize, usize, &[u64], usize),
     tail_split: impl Fn(&P) -> usize,
     info: impl Fn(&P) -> (u32, usize, usize, bool),
     tokens: impl Fn(&P) -> &[u32],
 ) -> (Vec<Row>, Vec<PackedSlice<P>>) {
-    pack_prefill_capped(prefilling, budget, |_| usize::MAX, tail_split, info, tokens)
+    let no_cap = |_| usize::MAX;
+    pack_prefill_capped(prefilling, packing, no_cap, tail_split, info, tokens)
 }
 
 /// Packs prefill slices into `budget` rows, respecting per-slot caps.
 pub(crate) fn pack_prefill_capped<P>(
     prefilling: &mut VecDeque<P>,
-    budget: usize,
+    packing: (usize, usize, &[u64], usize),
     slot_cap: impl Fn(u32) -> usize,
     tail_split: impl Fn(&P) -> usize,
     info: impl Fn(&P) -> (u32, usize, usize, bool),
     tokens: impl Fn(&P) -> &[u32],
 ) -> (Vec<Row>, Vec<PackedSlice<P>>) {
-    pack_prefill_ordered(
-        prefilling,
-        (budget, 0, &[]),
-        slot_cap,
-        tail_split,
-        info,
-        tokens,
-    )
+    pack_prefill_ordered(prefilling, packing, slot_cap, tail_split, info, tokens)
 }
 
 /// Packs prefill slices into `budget` rows under `order` and `arrivals`.
 pub(crate) fn pack_prefill_ordered<P>(
     prefilling: &mut VecDeque<P>,
-    (mut budget, order, arrivals): (usize, usize, &[u64]),
+    (mut budget, order, arrivals, line_rows): (usize, usize, &[u64], usize),
     slot_cap: impl Fn(u32) -> usize,
     tail_split: impl Fn(&P) -> usize,
     info: impl Fn(&P) -> (u32, usize, usize, bool),
@@ -944,7 +918,7 @@ pub(crate) fn pack_prefill_ordered<P>(
     ordered.sort_by_key(|s| {
         let (slot, pos, len, _) = info(s);
         let arrival = arrivals.get(slot as usize).copied().unwrap_or(0);
-        prefill_key(order, len.saturating_sub(pos), arrival, slot)
+        prefill_key(order, len.saturating_sub(pos), arrival, slot, line_rows)
     });
     let mut queue: VecDeque<P> = ordered.into();
     let mut rows = Vec::new();

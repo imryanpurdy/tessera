@@ -160,7 +160,7 @@ impl BatchMtp<'_> {
             };
             pack_prefill_ordered(
                 &mut this.prefilling,
-                (budget, order, &this.slot_arrival),
+                (budget, order, &this.slot_arrival, this.cfg.line_rows),
                 |slot| target.bounded_chunk_cap(slot).unwrap_or(usize::MAX),
                 split,
                 info,

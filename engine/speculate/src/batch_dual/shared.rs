@@ -472,6 +472,8 @@ pub struct DualCfg {
     pub pending_timing: Option<(u32, f64)>,
     pub tap_width: usize,
     pub prefill_order: usize,
+    /// Boot-only cap on remaining-row sort key (`0` disables, non-live).
+    pub(crate) line_rows: usize,
     pub interleave: Box<dyn Interleave>,
 }
 
@@ -505,6 +507,10 @@ impl DualCfg {
                 .set_regime_cut(target.knob("ranks", "own_rows").unwrap_or(64));
         }
         cfg.prefill_order = target.knob("batch", "prefill_order").unwrap_or(0).min(2);
+        cfg.line_rows = target
+            .knob("spec", "line_rows")
+            .unwrap_or(0)
+            .min(tessera_speculate_core::pool::MAX_LINE_ROWS);
         cfg
     }
 
@@ -520,6 +526,7 @@ impl DualCfg {
             pending_timing: None,
             tap_width: 0,
             prefill_order: 0,
+            line_rows: 0,
             interleave: Box::new(Cooldown::default()),
         }
     }
@@ -543,6 +550,9 @@ impl DualCfg {
             self.adaptive
                 .set_regime_cut(knob("ranks", "own_rows").unwrap_or(64));
         }
+        self.line_rows = knob("spec", "line_rows")
+            .unwrap_or(0)
+            .min(tessera_speculate_core::pool::MAX_LINE_ROWS);
         self.interleave = Box::new(Cooldown::from_knobs(knob));
         self.spec_sync = true;
     }

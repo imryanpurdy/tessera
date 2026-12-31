@@ -381,7 +381,7 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
         let order = self.cfg.prefill_order;
         cands.sort_by_key(|&(rem, slot, _, _)| {
             let arrival = self.slot_arrival.get(slot as usize).copied().unwrap_or(0);
-            prefill_key(order, rem, arrival, slot)
+            prefill_key(order, rem, arrival, slot, self.cfg.line_rows)
         });
         let (mut budget, mut next_rows, mut next_taps) = (chunk, Vec::new(), false);
         for (_, slot, s, pos0) in cands {
@@ -504,7 +504,7 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
         let order = self.cfg.prefill_order;
         let (rows, packed) = pack_prefill_ordered(
             &mut self.prefilling,
-            (chunk, order, &self.slot_arrival),
+            (chunk, order, &self.slot_arrival, self.cfg.line_rows),
             |slot| target.bounded_chunk_cap(slot).unwrap_or(usize::MAX),
             |s| split_for(s.slot, s.request.tokens.len(), s.start_pos, s.pos),
             |s| (s.slot, s.pos, s.request.tokens.len(), D::fast(s)),

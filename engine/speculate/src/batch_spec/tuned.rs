@@ -18,6 +18,8 @@ use tessera_speculate_core::spec_len::{LoadDepth, StepTiming};
 tessera_lower::knob_table! {
     kernel "spec" as SpecKnobs;
     headroom_rows = Headroom::DEFAULT_ROWS, knob 0..=1_048_576;
+    // Boot-only cap on remaining-row sort key (0 disables, non-live).
+    line_rows = 0, knob 0..=1_048_576;
     solo_least = Lone::DEFAULT_LEAST, knob 1..=65_536;
     tail_answers = Lone::DEFAULT_NEAR, knob 0..=4_096;
     // At four streams: 0 normal, 1 off, 2 single.
@@ -200,6 +202,9 @@ impl BatchMtp<'_> {
         if let Some(o) = knob("batch", "prefill_order") {
             self.cfg.prefill_order = o.min(2);
         }
+        if let Some(rows) = knob("spec", "line_rows") {
+            self.cfg.line_rows = rows.min(MAX_LINE_ROWS);
+        }
         if self.draft.dual.is_none() {
             self.cfg.tune_spec_len(&knob);
             self.draft.batch_depth = knob("spec", "batch_depth").unwrap_or(0);
@@ -217,7 +222,7 @@ impl BatchMtp<'_> {
     }
 }
 
-pub(crate) use tessera_speculate_core::pool::Policy;
+pub(crate) use tessera_speculate_core::pool::{MAX_LINE_ROWS, Policy};
 
 /// The knobs `host` runs with on this rank.
 pub(crate) fn policy_of<'a, D: SlotDraft<'a>>(r: &mut Round<'a, D>) -> Policy {
@@ -243,6 +248,7 @@ pub(crate) fn policy_of<'a, D: SlotDraft<'a>>(r: &mut Round<'a, D>) -> Policy {
         headroom: core.headroom,
         chain_cfg,
         chain_max_batch,
+        line_rows: r.cfg.line_rows,
         wide_conf,
     }
 }
@@ -265,6 +271,7 @@ pub(crate) fn policy_set<'a, D: SlotDraft<'a>>(policy: Policy, r: &mut Round<'a,
         *wide_conf = policy.wide_conf;
     }
     r.cfg.prefill_order = policy.prefill_order;
+    r.cfg.line_rows = policy.line_rows.min(MAX_LINE_ROWS);
     let core = &mut r.core;
     core.prefill_chunk = policy.chunk;
     core.prefill_rows = (policy.prefill_rows > 0).then_some(policy.prefill_rows);
@@ -285,6 +292,9 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
     pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
         self.core.tune(&knob);
         D::take_knobs(&mut self, &knob);
+        if let Some(rows) = knob("spec", "line_rows") {
+            self.cfg.line_rows = rows.min(MAX_LINE_ROWS);
+        }
         self
     }
 
@@ -297,6 +307,12 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
             .knob("batch", "prefill_order")
             .unwrap_or(0)
             .min(2);
+        self.cfg.line_rows = self
+            .core
+            .target
+            .knob("spec", "line_rows")
+            .unwrap_or(0)
+            .min(MAX_LINE_ROWS);
         D::swap_knobs(self);
     }
 

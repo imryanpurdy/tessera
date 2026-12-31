@@ -1,7 +1,10 @@
 use crate::adaptive::ModeTokens;
 use crate::admit::mode::Lone;
 use crate::follow::{BATCH_GROW_TAG, bad_markers, decode_grow, decode_told, encode_grow};
-use crate::pool::{Admitted, Policy, WireMsg, decode_msg, encode_round};
+use crate::pool::{
+    Admitted, MAX_LINE_ROWS, Policy, SHORT_PREFILL_ROWS, WireMsg, decode_msg, encode_round,
+    prefill_key,
+};
 use crate::spec_len::SpecLen;
 use crate::suffix::SuffixCfg;
 use tessera_engine_comm::{Reader, Writer};
@@ -98,6 +101,7 @@ fn grow_and_request_codec() {
         headroom: 512,
         chain_cfg: [1, 50, 0],
         chain_max_batch: 0,
+        line_rows: 0,
         wide_conf: 50,
     };
     let rt = |p: Policy| {
@@ -127,8 +131,20 @@ fn grow_and_request_codec() {
         prefill_rows: 32,
         pack: false,
         prefill_order: 2,
+        line_rows: 17,
         ..off
     });
+    let (mut max, mut clamped, mut invalid) = (off, Writer(Vec::new()), Writer(Vec::new()));
+    max.line_rows = MAX_LINE_ROWS;
+    rt(max);
+    let mut over = max;
+    over.line_rows = MAX_LINE_ROWS + 99;
+    over.encode(&mut clamped);
+    assert_eq!(Policy::decode(&mut Reader(&clamped.0)), Some(max));
+    sent.encode(&mut invalid);
+    let at = invalid.0.len() - 8;
+    invalid.0[at..].copy_from_slice(&((MAX_LINE_ROWS + 1) as u64).to_le_bytes());
+    assert_eq!(Policy::decode(&mut Reader(&invalid.0)), None);
 }
 
 #[test]
@@ -161,6 +177,7 @@ fn round_wire_codec() {
         headroom: 64,
         chain_cfg: [1, 50, 0],
         chain_max_batch: 0,
+        line_rows: 0,
         wide_conf: 25,
     };
     let (spec, toks) = (SpecLen::fixed(2), ModeTokens::default());
@@ -223,4 +240,22 @@ fn round_wire_codec() {
         (9, true, -2, Some((tuned, mtoks)))
     );
     assert!(decode_told(&[], decode_msg).unwrap().is_none());
+}
+
+#[test]
+fn prefill_key_order() {
+    let s = SHORT_PREFILL_ROWS;
+    assert!(prefill_key(2, 2048, 7, 0, 32).0);
+    for (order, rem, line_rows, want) in [
+        (0, 100, 0, (false, 100, 0, 1)),
+        (0, 100, 32, (false, 32, 0, 1)),
+        (1, 100, 32, (false, 0, 7, 1)),
+        (2, s - 1, 0, (false, s - 1, 7, 1)),
+        (2, s, 0, (true, 0, 7, 1)),
+        (2, s + 1, 0, (true, 0, 7, 1)),
+        (2, 100, 32, (false, 32, 7, 1)),
+        (2, 100, 128, (false, 100, 7, 1)),
+    ] {
+        assert_eq!(prefill_key(order, rem, 7, 1, line_rows), want);
+    }
 }

@@ -222,10 +222,11 @@ impl BatchMtp<'_> {
         let yoco_tail = usize::from(tail == 1 || self.core.kept.is_none()) * tail;
         let (period, draft_off) = (self.core.target.state_period(), self.core.draft_off);
         let yoco_pad = yoco_tail + usize::from(yoco_tail > 0) * period.saturating_sub(1);
+        let (order, line_rows) = (self.cfg.prefill_order, self.cfg.line_rows);
         let Some((rows, packed)) = self.pack_and_ensure(|this| {
             pack_prefill(
                 &mut this.prefilling,
-                chunk,
+                (chunk, order, &this.slot_arrival, line_rows),
                 |s| {
                     let y = usize::from(draft_off || s.request.max_tokens <= 1) * yoco_pad;
                     let n = s.request.tokens.len();

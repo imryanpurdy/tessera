@@ -328,7 +328,7 @@ pub fn tp_packed_sync() {
         )
     };
 
-    for (pack, order) in [(1usize, 2usize), (0, 0)] {
+    for (pack, order, line_rows) in [(1usize, 2usize, 1usize), (0, 0, 0)] {
         let lead_reqs = mk_reqs();
         let (lead, fol) = ranks(
             open,
@@ -340,6 +340,7 @@ pub fn tp_packed_sync() {
                     .with_knobs(|k, n| match (k, n) {
                         ("spec", "pack_prefill") => Some(pack),
                         ("batch", "prefill_order") => Some(order),
+                        ("spec", "line_rows") => Some(line_rows),
                         _ => None,
                     })
                     .with_admit_headroom(0);

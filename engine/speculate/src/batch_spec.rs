@@ -1,7 +1,9 @@
 //! Generic continuous-batching MTP and dual speculative decoding.
 
 use crate::batch_dual::round::{Prefill, Res, Round, Slot, SlotDraft};
-use crate::batch_dual::{DualCfg, DualPeer, LiveDraft, dual_shrink_pool, finish_admit_grow};
+use crate::batch_dual::{
+    DualCfg, DualPeer, LiveDraft, dual_shrink_pool, finish_admit_grow, prefill_key,
+};
 use crate::draft_vocab::DraftVocabState;
 use crate::dual::DualState;
 use crate::spec_len::{CostModel, SpecLen, SpecStats};
@@ -598,6 +600,16 @@ impl BatchMtp<'_> {
 
     /// Advances the head prefilling sequence by one chunk.
     fn prefill_step(&mut self) -> Result<(), Error> {
+        let order = self.cfg.prefill_order;
+        if order > 0 || self.cfg.line_rows > 0 {
+            let arrivals = &self.slot_arrival;
+            let line_rows = self.cfg.line_rows;
+            self.prefilling.make_contiguous().sort_by_key(|s| {
+                let rem = s.request.tokens.len().saturating_sub(s.pos);
+                let arrival = arrivals.get(s.slot as usize).copied().unwrap_or(0);
+                prefill_key(order, rem, arrival, s.slot, line_rows)
+            });
+        }
         let seq = self.prefilling.pop_front().expect("prefill seq");
         let slot = seq.slot;
         let res = self.run_prefill_seq(seq);

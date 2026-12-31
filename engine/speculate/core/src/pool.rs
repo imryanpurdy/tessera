@@ -11,6 +11,36 @@ use crate::suffix::SuffixCfg;
 use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::{Error, ExactAdopt, Hooks, Kept, Lanes, Request, Sink};
 
+/// Remaining-row threshold for short-first prefill ordering.
+pub(crate) const SHORT_PREFILL_ROWS: usize = 1024;
+/// Upper bound on `spec:line_rows` accepted on the wire and host.
+pub const MAX_LINE_ROWS: usize = 1_048_576;
+
+/// Sort key for chunked prefill ordering policies.
+pub fn prefill_key(
+    order: usize,
+    rem: usize,
+    arrival: u64,
+    slot: u32,
+    line_rows: usize,
+) -> (bool, usize, u64, u32) {
+    let capped = if line_rows > 0 {
+        rem.min(line_rows)
+    } else {
+        rem
+    };
+    match order {
+        1 => (false, 0, arrival, slot),
+        2 => (
+            rem >= SHORT_PREFILL_ROWS,
+            if rem < SHORT_PREFILL_ROWS { capped } else { 0 },
+            arrival,
+            slot,
+        ),
+        _ => (false, capped, 0, slot),
+    }
+}
+
 /// Paged drafter peer synchronized with target kept KV growth.
 pub trait KeptPeer {
     fn peer_lanes(&self) -> Option<&Lanes>;
@@ -318,6 +348,8 @@ pub struct Policy {
     pub chain_cfg: [usize; 3],
     /// Maximum active batch size eligible for draft chaining (`0` = unlimited).
     pub chain_max_batch: usize,
+    /// Boot-only cap on remaining-row sort key (`0` disables, non-live).
+    pub line_rows: usize,
     /// Confidence percent threshold for wide draft block selection.
     pub wide_conf: usize,
 }
@@ -353,6 +385,7 @@ impl Policy {
             | ((self.wide_conf.min(100) as u32) << 24);
         w.u32(packed);
         w.u32(self.chain_max_batch.min(u32::MAX as usize) as u32);
+        w.u64(self.line_rows.min(MAX_LINE_ROWS) as u64);
     }
 
     pub fn decode(r: &mut Reader) -> Option<Self> {
@@ -369,6 +402,7 @@ impl Policy {
         let headroom = usize::try_from(r.u64()?).ok()?;
         let packed = r.u32()?;
         let chain_max_batch = r.u32()? as usize;
+        let line_rows = usize::try_from(r.u64()?).ok()?;
         let blocks = (packed & 0xff) as usize;
         let conf = ((packed >> 8) & 0xff) as usize;
         let refill = ((packed >> 16) & 0xff) as usize;
@@ -380,6 +414,7 @@ impl Policy {
             || conf > 100
             || refill > 1
             || wide_conf > 100
+            || line_rows > MAX_LINE_ROWS
         {
             return None;
         }
@@ -399,6 +434,7 @@ impl Policy {
             headroom,
             chain_cfg: [blocks, conf, refill],
             chain_max_batch,
+            line_rows,
             wide_conf,
         })
     }

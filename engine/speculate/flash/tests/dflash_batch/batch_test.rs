@@ -363,7 +363,7 @@ fn batch_dflash_knobs() {
     let boot: std::collections::BTreeSet<&str> = "batch_depth dflash_overlap ttt_lr ttt_every \
         beam_passes beam_width beam_chain_conf beam_fork_gap tree_budget tree_width tree_depth \
         tree_temp tree_gumbel_tau tree_gumbel_mix tree_min_prob tree_cost_prune wide_block \
-        dual_dwell dual_margin"
+        dual_dwell dual_margin line_rows"
         .split_whitespace()
         .collect();
     let mut seen = std::collections::BTreeSet::new();
