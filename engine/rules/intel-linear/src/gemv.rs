@@ -18,6 +18,8 @@ const INTEL_LACKS: &[Backend] = Backend::Intel.others();
 const GUESS: f64 = 1.0e-12;
 const SG_COUNT: usize = 8;
 const MXFP8_V2_KILL: &str = "TESSERA_DISABLE_GEMV_MXFP8_V2";
+// Keep every uint k-loop increment below u32::MAX.
+const MAX_K: usize = (u32::MAX - 1024) as usize;
 
 #[allow(
     clippy::disallowed_methods,
@@ -269,7 +271,7 @@ fn gemv_source(
 #[launch(
     name = self.kind.info().2,
     sizes = [self.m, self.n, self.k],
-    work = self.m * self.n * self.k,
+    work = gemv_work(self),
     guess = GUESS,
     accepts = gemv_accepts,
     emits = gemv_emits,
@@ -305,6 +307,22 @@ struct IntelGemv {
     v2: bool,
     maxm: usize,
     chunk: usize,
+}
+
+fn gemv_work_checked(m: usize, n: usize, k: usize) -> Option<usize> {
+    m.checked_mul(n)?.checked_mul(k)
+}
+
+fn gemv_work(k: &IntelGemv) -> f64 {
+    k.m as f64 * k.n as f64 * k.k as f64
+}
+
+fn gemv_shape_ok(m: usize, n: usize, k: usize) -> bool {
+    m <= u32::MAX as usize
+        && n <= u32::MAX as usize
+        && n.checked_mul(256).is_some()
+        && k <= MAX_K
+        && gemv_work_checked(m, n, k).is_some()
 }
 
 fn gemv_needs(k: &IntelGemv) -> Needs {
@@ -350,7 +368,13 @@ fn gemv_load(k: &IntelGemv, _: usize) -> Option<Load> {
     let groups = k.sched.groups(k.n, k.kind, k.split, k.chunk);
     let x_elem = if k.x_bf16 { 2 } else { 4 };
     let y_elem = if k.y_bf16 { 2 } else { 4 };
-    let mut reads = vec![k.form.bytes(k.n * k.k) as f64, (x_elem * k.m * k.k) as f64];
+    let weight = k.n.checked_mul(k.k)?;
+    let x = k.m.checked_mul(k.k)?;
+    let out = k.m.checked_mul(k.n)?;
+    for len in [weight, x, out, k.n, k.m] {
+        let _ = len.checked_mul(4)?;
+    }
+    let mut reads = vec![k.form.bytes(weight) as f64, (x.checked_mul(x_elem)?) as f64];
     push_epi_reads(&mut reads, k.mode, k.y_bf16, k.m, k.n);
     let step_k = if k.kind.scaled() { 512 } else { 128 };
     let trip = Ops {
@@ -369,11 +393,11 @@ fn gemv_load(k: &IntelGemv, _: usize) -> Option<Load> {
     };
     let base_trips = k.k.div_ceil(step_k) as f64 / div as f64;
     Some(Load {
-        threads: groups * threads,
+        threads: groups.checked_mul(threads)?,
         group: threads,
         trips: base_trips,
         reads,
-        written: (y_elem * k.m * k.n) as f64,
+        written: (out.checked_mul(y_elem)?) as f64,
         flight: 1024.0,
         group_bytes: k.sched.smem(k.kind, k.split, k.chunk, k.reg, k.maxm, k.v2) as f64,
         trip,
@@ -493,6 +517,9 @@ fn check_gemv(tree: &Tree, mat: T) -> Option<Result<GemvSite, String>> {
         return None;
     }
     let m = elems / k;
+    if !gemv_shape_ok(m, n, k) {
+        return Some(Err(format!("intel_gemv invalid shape: m={m} n={n} k={k}")));
+    }
     let target = tessera_lower::plan_target(tree, m);
     let tune = Tune::at(&tree.knobs, target);
     if m == 0 || m > tune.max_m() {
@@ -577,6 +604,10 @@ fn check_gemv(tree: &Tree, mat: T) -> Option<Result<GemvSite, String>> {
     } else {
         Sched::WideM
     };
+    // Unscaled vload8 rows need eight-element aligned strides.
+    if !kind.scaled() && !k.is_multiple_of(8) {
+        return None;
+    }
     // Defer MXFP8 and shallow-K wide-N BF16 to XMX.
     let mm_min = tune.mxfp8_mm_min_m();
     if (kind == GemvForm::Mxfp8
@@ -621,17 +652,25 @@ fn propose_intel_gemv(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     // `match_cuda_site` handles bf16 fused epilogues via `store_epi_1`.
     let (site, epi) = match_cuda_site(tree, at, gemv_site)?;
     let (m, n, k) = (site.m, site.n, site.k);
+    let y_bf16 = if epi.mode == 0 {
+        site.y_bf16
+    } else {
+        epi.y_bf16
+    };
+    // Per-output epilogue operands share `Y_BF16`.
+    if epi.other.is_some() && !per_col(epi.mode) && epi.o_bf16 != y_bf16 {
+        return None;
+    }
+    if !gemv_shape_ok(m, n, k) {
+        return None;
+    }
     let kernel = IntelGemv {
         m,
         n,
         k,
         mode: epi.mode,
         x_bf16: site.x_bf16,
-        y_bf16: if epi.mode == 0 {
-            site.y_bf16
-        } else {
-            epi.y_bf16
-        },
+        y_bf16,
         sched: site.sched,
         kind: site.kind,
         form: site.form,
@@ -641,10 +680,12 @@ fn propose_intel_gemv(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         maxm: site.maxm,
         chunk: site.chunk,
     };
+    let out = m.checked_mul(n)?;
+    gemv_load(&kernel, out)?;
     let mut reads = vec![Read::Node(site.x), Read::Node(site.w)];
     reads.extend(epi.other.map(Read::Node));
     reads.extend(epi.bias2.map(Read::Node));
-    Some(vec![Draft::new(kernel, reads, site.m * site.n)])
+    Some(vec![Draft::new(kernel, reads, out)])
 }
 
 fn why_gemv(tree: &Tree, at: T) -> Option<String> {

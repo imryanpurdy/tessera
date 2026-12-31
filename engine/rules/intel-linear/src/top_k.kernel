@@ -50,5 +50,5 @@ __kernel void intel_top_k(
         }
         if (lane == t && top != 0u) pick = first + win;
     }
-    if (lane < k) out[row * k + lane] = pick;
+    if (lane < k) out[(ulong)row * k + lane] = pick;
 }
