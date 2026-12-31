@@ -7,13 +7,14 @@ use tessera_graph::DimName::Rows;
 use tessera_graph::Graph;
 use tessera_lower::form::{F32_FORM, Pins, named};
 use tessera_lower::{Backend, Plan, Shape, Source};
+use tessera_sites::Coded;
 
 use super::picked::{metric, ze_info};
 use super::picked_fold_host::{
     Cfg, FOLD_BM, FOLD_BOOK, FOLD_K2, build_all, clang_ready, host_dir, run_cfg, run_cfg_dump,
 };
 use crate::PICKED_ENTRY;
-use crate::picked::PICKED_FOLD_KILL;
+use crate::picked::{PICKED_FOLD_KILL, check_picked};
 use crate::picked_fold_meta;
 use crate::testutil::{b70_preset, intel_src};
 
@@ -303,4 +304,44 @@ pub fn check_fold_kill_probe(g: &Graph) {
         names.iter().any(|n| n.contains("fold")),
         "the chip entry must ship the fold: {names:?}"
     );
+}
+
+fn bounds_coded(picks: usize, n: usize, k: usize) -> Coded {
+    Coded {
+        rows: picks,
+        n,
+        k,
+        count: 8,
+        repeat: 1,
+        first: 0,
+        su_first: 0,
+        sv_first: 0,
+        turned: false,
+        post: 0,
+        cap: 0.0,
+        form: named("trellis_k4_mul1").unwrap(),
+        x_bf16: false,
+        y_bf16: false,
+        o_bf16: false,
+    }
+}
+
+/// Checks `check_picked` declines empty and overflowing shapes.
+pub fn check_picked_bounds() {
+    for (picks, n, k) in [(1, 0, 128), (1, 128, 0), (0, 128, 128)] {
+        assert!(check_picked(&bounds_coded(picks, n, k), 1).is_none());
+    }
+    for (count, repeat, stripes) in [(0, 1, 1), (1, 0, 1), (1, 1, 0)] {
+        let mut site = bounds_coded(2, 256, 512);
+        site.count = count;
+        site.repeat = repeat;
+        assert!(check_picked(&site, stripes).is_none());
+    }
+    let huge = u32::MAX as usize;
+    assert!(check_picked(&bounds_coded(huge, huge, huge), 1).is_none());
+    let over_u32 = u32::MAX as usize + 1;
+    for (picks, n, k) in [(over_u32, 128, 128), (1, over_u32, 128), (1, 128, over_u32)] {
+        assert!(check_picked(&bounds_coded(picks, n, k), 1).is_none());
+    }
+    assert!(check_picked(&bounds_coded(2, 256, 512), 1).is_some());
 }

@@ -158,6 +158,7 @@ harness_test!(picked_variant_fits => tu::picked_variant_fits);
 harness_test!(picked_pair_codebook_bits => tu::picked_pair_codebook_bits);
 harness_test!(picked_block_read_parity => tu::picked_block_read_parity);
 harness_test!(picked_dead_early_out => tu::picked_dead_early_out);
+harness_test!(picked_bad_shapes => tu::check_picked_bounds);
 harness_test!(fold_k3_bits => tu::fold_k3_bits);
 harness_test!(fold_k3_narrow => tu::fold_k3_narrow);
 harness_test!(fold_k3_fits => tu::fold_k3_fits);

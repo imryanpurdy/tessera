@@ -120,7 +120,7 @@ pub(crate) fn picked_stripes(
     // Callers cap the grid axis with `picked_stripe_cap(rows)`.
     let base_rows = repeat.max(1);
     let blocks = (k >> 7).max(1);
-    let groups = (n / BLOCK).max(1) * base_rows;
+    let groups = (n / BLOCK).max(1).saturating_mul(base_rows);
     // Blocks per stripe from the per-group weight budget.
     let per_block = PICKED_BLOCK_BYTES.saturating_mul(k2 as usize).max(1);
     let per_stripe = (tune.group_bytes() / per_block).max(1);
@@ -171,6 +171,47 @@ pub(crate) fn picked_stripe_cap(picks: usize) -> usize {
     (65535 / picks.max(1)).max(1)
 }
 
+/// Check picked sizes and launch products.
+pub(crate) fn check_picked(site: &Coded, stripes: usize) -> Option<()> {
+    if site.rows == 0
+        || site.n == 0
+        || site.k == 0
+        || site.repeat == 0
+        || site.count == 0
+        || stripes == 0
+    {
+        return None;
+    }
+    let max = u32::MAX as usize;
+    if [
+        site.rows,
+        site.n,
+        site.k,
+        site.count,
+        site.first,
+        site.repeat,
+    ]
+    .into_iter()
+    .any(|value| value > max)
+    {
+        return None;
+    }
+    let picks_n = site.rows.checked_mul(site.n)?;
+    picks_n.checked_mul(site.k)?;
+    (site.n / BLOCK)
+        .checked_mul(site.rows)?
+        .checked_mul(stripes)?
+        .checked_mul(THREADS)?;
+    site.su_first.checked_mul(site.k)?;
+    site.sv_first.checked_mul(site.n)?;
+    site.rows.checked_mul(site.k)?;
+    4usize.checked_mul(site.rows)?;
+    site.rows.checked_mul(stripes)?;
+    let split = stripes.checked_mul(picks_n)?;
+    4usize.checked_mul(split)?;
+    Some(())
+}
+
 /// One picked decode site and its reads.
 struct Site {
     x: T,
@@ -198,6 +239,10 @@ struct Site {
 
 fn site_at(tree: &Tree, at: T) -> Option<Site> {
     let (site, reads) = Coded::find_capped(tree, at, BLOCK)?;
+    if site.count == 0 || site.n == 0 || site.k == 0 {
+        return None;
+    }
+    check_picked(&site, 1)?;
     // Off ships no draft from this rule.
     if !picked_on(tree, site.rows) {
         return None;
@@ -227,6 +272,7 @@ fn site_at(tree: &Tree, at: T) -> Option<Site> {
     let tune = PickedTune::at(&tree.knobs, target);
     let stripes =
         picked_stripes(&tune, site.k, site.n, site.repeat, k2).min(picked_stripe_cap(site.rows));
+    check_picked(&site, stripes)?;
     let tokens = site_tokens(tree, reads[2], site.rows, site.repeat);
     Some(Site {
         x: reads[0],
@@ -257,7 +303,7 @@ fn site_at(tree: &Tree, at: T) -> Option<Site> {
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     sizes = [self.picks, self.n, self.k],
-    work = self.picks * self.n * self.k,
+    work = self.picks as f64 * self.n as f64 * self.k as f64,
     guess = 1.0e-12,
     name = PICKED_ENTRY,
     accepts = picked_accepts,
@@ -343,7 +389,7 @@ fn picked_load(k: &IntelPicked, _: usize) -> Option<Load> {
     let sizes = [k.picks, k.n, k.k, k.repeat, 1];
     Some(Load {
         written: ye * k.picks as f64 * k.n as f64,
-        ..picked_cost(k.form, sizes, k.k2, k.x_bf16, &turn)
+        ..picked_cost(k.form, sizes, k.k2, k.x_bf16, &turn)?
     })
 }
 
@@ -354,18 +400,25 @@ fn picked_cost(
     k2: u32,
     x_bf16: bool,
     turn: &[usize],
-) -> Load {
+) -> Option<Load> {
+    if repeat == 0 || stripes == 0 {
+        return None;
+    }
     let xe = if x_bf16 { 2.0 } else { 4.0 };
+    let elements = picks as f64 * k as f64 * n as f64;
     let mut reads = vec![
-        form.bytes(picks * k * n) as f64,
+        form.bytes(0) as f64 + elements * form.element_bytes(),
         xe * (picks / repeat) as f64 * k as f64,
-        (4 * picks) as f64,
+        4.0 * picks as f64,
     ];
     for &width in turn {
-        reads.push((4 * picks * width) as f64);
+        reads.push(4.0 * picks as f64 * width as f64);
     }
-    Load {
-        threads: (n / BLOCK) * picks * stripes * THREADS,
+    Some(Load {
+        threads: (n / BLOCK)
+            .checked_mul(picks)?
+            .checked_mul(stripes)?
+            .checked_mul(THREADS)?,
         group: THREADS,
         trips: (k / BLOCK / stripes) as f64,
         trip: picked_trip(),
@@ -373,7 +426,7 @@ fn picked_cost(
         // Four prefetched tiles stay outstanding while the batch decodes.
         flight: picked_flight(k2),
         ..Load::default()
-    }
+    })
 }
 
 /// Per-thread work of one 128-channel block.
@@ -393,7 +446,7 @@ fn picked_trip() -> Ops {
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     sizes = [self.picks, self.n, self.k],
-    work = self.picks * self.n * self.k,
+    work = self.picks as f64 * self.n as f64 * self.k as f64,
     guess = 1.0e-12,
     name = split_meta(self).1,
     accepts = split_accepts,
@@ -472,8 +525,8 @@ fn split_load(k: &IntelPickedSplit, _: usize) -> Option<Load> {
     };
     let sizes = [k.picks, k.n, k.k, k.repeat, k.stripes];
     Some(Load {
-        written: (4 * k.stripes * k.picks * k.n) as f64,
-        ..picked_cost(k.form, sizes, k.k2, k.x_bf16, &turn)
+        written: 4.0 * k.stripes as f64 * k.picks as f64 * k.n as f64,
+        ..picked_cost(k.form, sizes, k.k2, k.x_bf16, &turn)?
     })
 }
 
@@ -481,7 +534,7 @@ fn split_load(k: &IntelPickedSplit, _: usize) -> Option<Load> {
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     sizes = [self.picks, self.n],
-    work = self.picks * self.n,
+    work = self.picks as f64 * self.n as f64,
     guess = 1.0e-13,
     name = picked_meta(self.k2, self.book, self.stripes, self.tile_read, self.narrow).red,
     accepts = match input {
@@ -539,18 +592,23 @@ fn red_launches(k: &IntelPickedRed, step: &Step) -> Vec<Launch> {
 }
 
 fn red_load(k: &IntelPickedRed, _: usize) -> Option<Load> {
+    let outs = k.picks.checked_mul(k.n)?;
+    4usize.checked_mul(k.stripes)?.checked_mul(outs)?;
+    4usize.checked_mul(outs)?;
     Some(Load {
-        threads: (k.n / BLOCK) * k.picks * THREADS,
+        threads: (k.n / BLOCK).checked_mul(k.picks)?.checked_mul(THREADS)?,
         flight: 64.0,
-        ..red_cost(k.stripes, k.picks * k.n, k.turn.is_some(), k.y_bf16)
+        ..red_cost(k.stripes, outs, k.turn.is_some(), k.y_bf16)
     })
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let s = site_at(tree, at)?;
+    let picks_n = s.picks.checked_mul(s.n)?;
     let [suh, svh] = s.turn.unwrap_or([s.x, s.x]);
     let reads = vec![Read::Node(s.x), Read::Node(s.w), Read::Node(s.ids)];
     if s.stripes > 1 {
+        let split_len = s.stripes.checked_mul(picks_n)?;
         let split = IntelPickedSplit {
             picks: s.picks,
             n: s.n,
@@ -588,11 +646,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             split_reads.push(Read::Node(suh));
         }
         return Some(vec![
-            Draft::new(split, split_reads, s.stripes * s.picks * s.n),
+            Draft::new(split, split_reads, split_len),
             Draft::new(
                 red,
                 vec![Read::Draft(0), Read::Node(svh), Read::Node(s.ids)],
-                s.picks * s.n,
+                picks_n,
             ),
         ]);
     }
@@ -619,7 +677,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         reads.push(Read::Node(suh));
         reads.push(Read::Node(svh));
     }
-    Some(vec![Draft::new(kernel, reads, s.picks * s.n)])
+    Some(vec![Draft::new(kernel, reads, picks_n)])
 }
 
 tessera_device::device_rule!(INTEL_LACKS, "intel_trellis_picked", propose);
