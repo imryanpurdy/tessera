@@ -249,7 +249,7 @@ P2P_FN void write_slice(
             Fp8Blk f1 = pack_src_fp8(src, (p << 1) + 1u, aligned, io_bf16);
             store_fp8_pair(dst, p, f0, f1);
         }
-        if ((b1 & 1u) != 0u && (p1 << 1) < b1 && tid == 0u) {
+        if (b0 < b1 && (b1 & 1u) != 0u && tid == 0u) {
             store_fp8_blk(dst, b1 - 1u, pack_src_fp8(src, b1 - 1u, aligned, io_bf16));
         }
 #else
@@ -463,7 +463,7 @@ P2P_FN void add_pair(
                     store_fp8_out(f1, dst_buf, (p << 1) + 1u, aligned_dst, io_bf16);
                 }
             }
-            if ((b1 & 1u) != 0u && (p1 << 1) < b1 && tid == 0u) {
+            if (b0 < b1 && (b1 & 1u) != 0u && tid == 0u) {
                 Fp8Blk f = add_fp8_one(peer, in_ptr, b1 - 1u, aligned_in, round_in, io_bf16, in_wire);
                 store_fp8_blk(remote, b1 - 1u, f);
                 if (out_wire) store_fp8_local(dst_buf, b1 - 1u, f);
@@ -667,7 +667,7 @@ P2P_FN void rs_send(
             Fp8Blk f1 = add_fp8_one(peer, src, (p << 1) + 1u, aligned_src, false, io_bf16, false);
             store_fp8_pair(remote, p, f0, f1);
         }
-        if ((b1 & 1u) != 0u && (p1 << 1) < b1 && tid == 0u) {
+        if (b0 < b1 && (b1 & 1u) != 0u && tid == 0u) {
             store_fp8_blk(remote, b1 - 1u, add_fp8_one(peer, src, b1 - 1u, aligned_src, false, io_bf16, false));
         }
 #else
@@ -750,7 +750,7 @@ P2P_FN void rs_finish(
             store_fp8_out(f0, dst, bi0, aligned_dst, io_bf16);
             store_fp8_out(f1, dst, bi1, aligned_dst, io_bf16);
         }
-        if ((b1 & 1u) != 0u && (p1 << 1) < b1 && tid == 0u)
+        if (b0 < b1 && (b1 & 1u) != 0u && tid == 0u)
             fin_fp8_blk(rem1, self_slot, peer0, peer1, src, dst, b1 - 1u, aligned_src, aligned_dst, io_bf16);
 #else
         for (u32 b = (lo4 >> 2) + tid; b < (hi4 >> 2); b += nt)
@@ -854,7 +854,7 @@ P2P_FN void ag_copy(
                 store_fp8_out(f1, dst, (p << 1) + 1u, aligned_dst, io_bf16);
             }
         }
-        if ((b1 & 1u) != 0u && (p1 << 1) < b1 && tid == 0u) {
+        if (b0 < b1 && (b1 & 1u) != 0u && tid == 0u) {
             ag_fp8_one(remote, peer, dst, b1 - 1u, aligned_dst, io_bf16, true, write_dst);
         }
 #else

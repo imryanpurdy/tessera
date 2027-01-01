@@ -214,3 +214,33 @@ fn ce_drains_every_hit() {
         assert_eq!(drains, expected);
     }
 }
+
+#[test]
+fn fp8_tail_guards() {
+    let ops = include_str!("ops.kernel");
+    assert!(!ops.contains("(p1 << 1) < b1"));
+    let guard = "if (b0 < b1 && (b1 & 1u) != 0u && tid == 0u)";
+    assert_eq!(ops.matches(guard).count(), 5);
+    // Check Intel FP8 head-pair-tail hits every block once.
+    for hi in 0u32..=12 {
+        for lo in 0u32..=hi {
+            let mut hits = [0u32; 13];
+            let mut b0 = lo;
+            if (b0 & 1) != 0 && b0 < hi {
+                hits[b0 as usize] += 1;
+                b0 += 1;
+            }
+            for p in (b0 >> 1)..(hi >> 1) {
+                hits[(p << 1) as usize] += 1;
+                hits[((p << 1) + 1) as usize] += 1;
+            }
+            if b0 < hi && (hi & 1) != 0 {
+                hits[(hi - 1) as usize] += 1;
+            }
+            for (idx, &hit) in hits.iter().enumerate() {
+                let want = u32::from((lo as usize..hi as usize).contains(&idx));
+                assert_eq!(hit, want, "lo={lo} hi={hi} idx={idx}");
+            }
+        }
+    }
+}
