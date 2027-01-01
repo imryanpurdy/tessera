@@ -186,3 +186,8 @@ fn fold_kill_switch() {
 fn fold_kill_probe() {
     tu::check_fold_kill_probe(&fold_graph());
 }
+
+#[test]
+fn moe_plan_mix() {
+    assert!(!tu::moe_plan("trellis_mix_pmcgx").steps.is_empty());
+}

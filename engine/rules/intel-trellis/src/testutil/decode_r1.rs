@@ -281,7 +281,7 @@ pub fn ocloc_ze_info_gates() {
 }
 
 /// Lowers a turned 4-expert top-2 MoE graph pinned to `form`.
-pub(crate) fn moe_plan(form: &str) -> tessera_lower::Plan {
+pub fn moe_plan(form: &str) -> tessera_lower::Plan {
     use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK};
     use tessera_graph::{
         Act, DType, Dim, DimName, Entry, EntryKind, Graph, NodeId, Op, Output, PathSeg, Port, Role,

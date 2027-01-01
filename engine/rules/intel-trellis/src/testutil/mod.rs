@@ -7,7 +7,6 @@ mod picked_fold;
 mod picked_fold_host;
 mod route;
 
-pub(crate) use decode_r1::moe_plan;
 pub use decode_r1::*;
 pub use multi_host::ocloc_multi_gate;
 pub use picked::*;
