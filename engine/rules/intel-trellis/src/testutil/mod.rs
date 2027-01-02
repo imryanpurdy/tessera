@@ -661,7 +661,7 @@ pub fn names_of(plan: &tessera_lower::Plan) -> Vec<&'static str> {
 /// One scalar argument of a launch.
 fn arg_u32(launch: &Launch, i: usize) -> u32 {
     match &launch.args[i] {
-        Arg::Value(bytes) => u32::from_le_bytes(bytes.as_slice().try_into().expect("four bytes")),
+        Arg::Value(bytes) => u32::from_ne_bytes(bytes.as_slice().try_into().expect("four bytes")),
         _ => panic!("arg {i} is not a scalar"),
     }
 }

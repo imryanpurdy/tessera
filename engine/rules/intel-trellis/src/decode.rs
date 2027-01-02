@@ -84,6 +84,11 @@ fn turn_read(turned: bool, step: &Step, i: usize) -> Arg {
     step.read(if turned { i } else { 0 })
 }
 
+/// Rejects zero width and sizes past `u32`.
+pub(crate) fn dims_ok(m: usize, n: usize, k: usize) -> bool {
+    n > 0 && [m, n, k].iter().all(|&v| u32::try_from(v).is_ok())
+}
+
 /// One launch: `head`, the output, sizes, then flags.
 fn launch(k: &dyn Kernel, step: &Step, head: Vec<Arg>, sizes: &[usize], flags: u32) -> Vec<Launch> {
     let mut args = head;
@@ -421,6 +426,15 @@ fn check_dense(tree: &Tree, at: T) -> Option<Result<IntelDense, String>> {
             site.form.name()
         )));
     };
+    if k2 > 8 {
+        return Some(Err(format!("k2={k2} exceeds the 32-word tile loader")));
+    }
+    if !dims_ok(site.m, site.n, site.k) {
+        return Some(Err(format!(
+            "dims {}x{}x{} do not fit a launch",
+            site.m, site.n, site.k
+        )));
+    }
     let cap = DenseTune::of(&tree.knobs).max_rows().min(MAX_ROWS);
     if site.m > cap {
         return Some(Err(format!("m={} is above max_rows={cap}", site.m)));

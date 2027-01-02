@@ -279,3 +279,108 @@ pub fn ocloc_ze_info_gates() {
     assert_eq!(count(&info, red, "spill_mem_size"), 0, "red spill");
     assert_eq!(count(&info, red, "scratch_mem_size"), 0, "red scratch");
 }
+
+/// Lowers a turned 4-expert top-2 MoE graph pinned to `form`.
+pub fn moe_plan(form: &str) -> tessera_lower::Plan {
+    use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK};
+    use tessera_graph::{
+        Act, DType, Dim, DimName, Entry, EntryKind, Graph, NodeId, Op, Output, PathSeg, Port, Role,
+        Row, Select, Shape as GShape, Stage, TensorType, View,
+    };
+    use tessera_lower::form::{F32_FORM, named};
+    use tessera_lower::{Device, Pins, lower};
+    use tessera_testkit::graphs::push_node;
+
+    let f = named(form).expect("form");
+    let pins = Pins::default().pin("gate", f).pin("up", f).pin("down", f);
+    let dev = Device::default()
+        .on(super::b70_preset())
+        .pinned(pins.activations(F32_FORM).outputs(F32_FORM));
+    let mut g = Graph::new(vec![
+        Dim::bounded(Rows, 32),
+        Dim::fixed(Experts, 4),
+        Dim::fixed(TopK, 2),
+        Dim::fixed(Hidden, 512),
+        Dim::fixed(Ffn, 256),
+    ]);
+    let xt = TensorType::new([Rows, Hidden], DType::F32);
+    let it = TensorType::new([Rows, TopK], DType::U32);
+    let wt = TensorType::new([Rows, TopK], DType::F32);
+    let x = push_node(&mut g, Op::Input { entry: 0, port: 0 }, vec![], xt.clone());
+    let ids = push_node(&mut g, Op::Input { entry: 0, port: 1 }, vec![], it.clone());
+    let wts = push_node(&mut g, Op::Input { entry: 0, port: 2 }, vec![], wt.clone());
+    let s1 = vec![Rows.into(), 1u64.into(), Hidden.into()];
+    let x1 = push_node(
+        &mut g,
+        Op::View(View::Reshape(GShape(s1.clone()))),
+        vec![x],
+        TensorType::new(s1, DType::F32),
+    );
+    let exp = Op::View(View::Expand {
+        axis: 1,
+        to: TopK.into(),
+    });
+    let sl = push_node(
+        &mut g,
+        exp,
+        vec![x1],
+        TensorType::new([Rows, TopK, Hidden], DType::F32),
+    );
+    let project = |g: &mut Graph, nm: &str, x: NodeId, [k, n]: [DimName; 2]| {
+        let st = TensorType::new([Rows, TopK, k], DType::F32);
+        let ot = TensorType::new([Rows, TopK, n], DType::F32);
+        let mut weight = |name: String, d: GShape| {
+            let (id, ty) = (g.weights.len() as u32, TensorType::new(d, DType::F32));
+            g.weights.push(tessera_graph::Weight {
+                path: vec![PathSeg::Field(name)],
+                ty: ty.clone(),
+            });
+            push_node(g, Op::Weight(id), vec![], ty)
+        };
+        let w = weight(nm.into(), [Experts, n, k].into());
+        let su = weight(format!("{nm}_su"), [Experts, k].into());
+        let sv = weight(format!("{nm}_sv"), [Experts, n].into());
+        let ga = Op::Select(Select::Gather);
+        let pk = push_node(
+            g,
+            ga.clone(),
+            vec![w, ids],
+            TensorType::new([Rows, TopK, n, k], DType::F32),
+        );
+        let sup = push_node(g, ga.clone(), vec![su, ids], st.clone());
+        let mul = Op::Row(Row(vec![Stage::Mul]));
+        let xs = push_node(g, mul.clone(), vec![x, sup], st.clone());
+        let wht = Op::Row(Row(vec![Stage::Hadamard { block: 128 }]));
+        let xr = push_node(g, wht.clone(), vec![xs], st);
+        let mm = push_node(g, Op::Matmul, vec![xr, pk], ot.clone());
+        let yr = push_node(g, wht, vec![mm], ot.clone());
+        let svp = push_node(g, ga, vec![sv, ids], ot.clone());
+        push_node(g, mul, vec![yr, svp], ot)
+    };
+    let gate = project(&mut g, "gate", sl, [Hidden, Ffn]);
+    let up = project(&mut g, "up", sl, [Hidden, Ffn]);
+    let mt = TensorType::new([Rows, TopK, Ffn], DType::F32);
+    let act = push_node(
+        &mut g,
+        Op::Row(Row(vec![Stage::Act(Act::Silu)])),
+        vec![gate],
+        mt.clone(),
+    );
+    let mid = push_node(&mut g, Op::Row(Row(vec![Stage::Mul])), vec![act, up], mt);
+    let dn = project(&mut g, "down", mid, [Ffn, Hidden]);
+    let out = push_node(&mut g, Op::Mix(1), vec![dn, wts], xt.clone());
+    let port = |role, ty| Port { role, ty };
+    g.entries.push(Entry {
+        kind: EntryKind::Forward,
+        inputs: vec![
+            port(Role::Tokens, xt),
+            port(Role::Picks, it),
+            port(Role::Tokens, wt),
+        ],
+        outputs: vec![Output {
+            role: Role::Logits,
+            node: out,
+        }],
+    });
+    lower(&g, 0, &[(Rows, 4)], &dev).expect("plan")
+}
